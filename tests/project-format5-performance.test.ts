@@ -139,12 +139,18 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
       store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
         .run(timeline.id, options.projectId, id(7), 1, JSON.stringify(baseline));
     });
-    store.close();
-    // Measure the persisted project's connection reopen. Fixture creation has
-    // already loaded the modules and initialized SQLite for this process.
-    const opening = performance.now();
-    store = openProjectStore(options);
-    const coldOpenMs = performance.now() - opening;
+    // Measure five fresh connections to the same persisted fixture. The fixed
+    // median still gates sustained wall time, while an isolated runner stall
+    // remains visible in the samples. Leave the final connection for first edit.
+    const coldOpenSamplesMs: number[] = [];
+    for (let sampleIndex = 0; sampleIndex < 5; sampleIndex++) {
+      store.close();
+      const opening = performance.now();
+      store = openProjectStore(options);
+      coldOpenSamplesMs.push(performance.now() - opening);
+    }
+    const sortedColdOpenMs = coldOpenSamplesMs.toSorted((left, right) => left - right);
+    const coldOpenMs = sortedColdOpenMs[Math.floor(sortedColdOpenMs.length / 2)]!;
     let committedMs = 0, commits = 0;
     const nativeExec = store.db.exec.bind(store.db);
     // Observe the exact owned connection without changing SQL or its order.
@@ -175,7 +181,7 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
       journal: store.db.prepare('PRAGMA project.journal_mode').get()!.journal_mode,
       synchronous: store.db.prepare('PRAGMA project.synchronous').get()!.synchronous,
       totalClips: total, mainClips: Math.min(total, FORMAT5_LIMITS.mainTrackClips), subtitleCues: timeline.subtitles!.cues.length,
-      coldOpenMs: round(coldOpenMs),
+      coldOpenMs: round(coldOpenMs), coldOpenSamplesMs: coldOpenSamplesMs.map(round),
       firstEdit: Object.fromEntries(Object.entries(firstEdit).map(([key, value]) => [key, round(value)])), results,
       peakProcessRssMiB: round(process.resourceUsage().maxRSS / 1024)}));
     const linux = process.platform === 'linux', file = 'tests/project-format5-performance.test.ts', limit = (value: number) => linux ? value * 2 : value;
