@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chmodSync,closeSync,existsSync,fstatSync,ftruncateSync,openSync,readFileSync,readdirSync,statSync,writeFileSync,writeSync} from 'node:fs';
+import {chmodSync,closeSync,existsSync,fstatSync,ftruncateSync,openSync,readFileSync,readdirSync,statSync,writeSync} from 'node:fs';
 import {mkdir,mkdtemp,copyFile,readFile,readdir,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -22,7 +22,7 @@ import {isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowl
 import {timelineDeliveryContentDisposition} from '../packages/contracts/src/timeline-delivery.ts';
 import {readTimelineDeliveryDownload} from '../packages/business/src/timeline-delivery-read.ts';
 import {readOwnedTimelineAsset} from '../packages/business/src/timeline-sources.ts';
-import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
+import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
@@ -222,53 +222,50 @@ test('an unrecoverable legacy exFAT video receipt stops local publication retrie
  const projectDir=path.join(volume.mount,'project');await mkdir(projectDir);
  const projectFile=path.join(projectDir,'project.mioon');createProjectFile(projectFile);
  const source=await sourceFile(volume.root),payload=await readFile(source);
- const store=openServerTestStore({projectFile,locate:()=>({localDir:path.join(volume.root,'local'),cacheDir:path.join(volume.root,'cache'),
+ const open=()=>openServerTestStore({projectFile,locate:()=>({localDir:path.join(volume.root,'local'),cacheDir:path.join(volume.root,'cache'),
   tempDir:path.join(volume.root,'scratch')})},path.join(volume.root,'app'));
+ let store=open();
  const calls={submit:0,poll:0,download:0};
  const provider:Provider={id:'ark',capabilities:{models:['fixture'],inputModes:['text'],aspectRatios:['9:16'],durations:[4],configured:true,enabled:true,mock:false},
   submit:async()=>{calls.submit++;return{providerJobId:'original-result'};},poll:async()=>{calls.poll++;return{status:'succeeded'};},reconcile:async()=>null,
   download:async(_id,destination)=>{calls.download++;await copyFile(source,destination);}};
- const providers=new Map([['ark',provider]]),services=createServices(store,providers);
+ const providers=new Map([['ark',provider]]);
+ let services=createServices(store,providers);
  let worker:ReturnType<typeof startWorker>|undefined;
  try{
   const project=row(await services.call('project.create',{name:'Legacy video publication'}));
   const shot=row(await services.call('shot.create',{projectId:project.id,title:'Frozen output',prompt:'Synthetic blue rectangle',duration:4}));
   const request={shotId:shot.id,expectedRevision:shot.revision,providerId:'ark',requestId:randomUUID()};
   const accepted=row(await services.call('generation.submit',request)),jobId=String(accepted.id);
-  let final='',receiptFile='';
+  let legacy:ReturnType<typeof leaveLegacyPublication>|undefined;
   const remove=setProjectOutputPublicationTestHooks(store,{fault(point,proof){
    if(point!=='after_intent'||proof.owner.id!==jobId)return;
-   final=path.join(projectDir,proof.relativePath);receiptFile=path.join(store.tempDir,'publications',`${proof.publicationId}.json`);
-   const intent=JSON.parse(readFileSync(receiptFile,'utf8')) as Record<string,unknown>;
-   const fd=openSync(final,'wx');
-   try{
-    const empty=outputFileIdentity(fstatSync(fd,{bigint:true}));
-    writeFileSync(fd,payload);
-    const allocated=outputFileIdentity(fstatSync(fd,{bigint:true}));
-    const targetIdentity=empty.ino!==allocated.ino?empty:{...empty,ino:'-1'};
-    writeFileSync(receiptFile,JSON.stringify({...intent,phase:'copying',mode:'copy',targetIdentity}));
-   }finally{closeSync(fd);}
+   legacy=leaveLegacyPublication(store,proof,payload.subarray(0,-1));
    throw Error('Stop with the legacy receipt before allowing the next worker pass');
   }});
   try{worker=startWorker(store,services,providers);await worker.tick();await worker.tick();}finally{remove();await worker?.stop();worker=undefined;}
-  assert.ok(final&&receiptFile);
+  assert.ok(legacy);
+  legacy.assertRetained(false);
   assert.deepEqual(calls,{submit:1,poll:1,download:1});
-  const before=outputFileIdentity(statSync(final,{bigint:true}));
   const pending=row(await services.call('job.get',{jobId}));
   assert.equal(pending.status,'downloading');
   services.saveJob(store.get('jobs',jobId) as JobRecord,{nextPollAt:0});
+  await services.drain();
+  store.close();
+  store=open();
+  services=createServices(store,providers);
   worker=startWorker(store,services,providers);await worker.tick();await worker.tick();
   const finished=row(await services.call('job.get',{jobId}));
   assert.equal(finished.status,'failed');
+  assert.equal(finished.phase,'output_publication_failed');
   assert.equal(row(finished.error).code,'INVALID_MEDIA');
+  assert.match(String(row(finished.error).message),/原任务留下的文件身份不符.*已保留文件/u);
   assert.equal(row(finished.error).retryable,false);
   assert.equal(finished.requestId,request.requestId);
   assert.deepEqual(calls,{submit:1,poll:1,download:1});
   assert.equal(store.list('assets').length,0);assert.equal(store.list('versions').length,0);
-  assert.deepEqual(outputFileIdentity(statSync(final,{bigint:true})),before);
-  assert.deepEqual(readFileSync(final),payload);
-  assert.equal(JSON.parse(readFileSync(receiptFile,'utf8')).failure,'target-identity');
   assert.equal(row(await services.call('generation.submit',request)).id,jobId);
+  legacy.assertRetained();
  }finally{await worker?.stop();await services.drain();store.close();}
 });
 

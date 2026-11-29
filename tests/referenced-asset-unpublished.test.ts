@@ -21,12 +21,13 @@ import {run} from '../packages/business/src/media.ts';
 import {mediaMtimeMs} from '../packages/business/src/media-reference/fingerprint.ts';
 import {registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
-import {publishProjectOutput} from '../packages/business/src/project-output-publication.ts';
+import {publishProjectOutput, setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
 import {createProjectServiceApplication} from '../packages/business/src/project-service-application.ts';
 import {createProjectStore} from '../packages/business/src/project-file/store.ts';
 import {PROJECT_UNPUBLISHED_MEDIA_LIMITS as LIMITS, readProjectUnpublishedMediaSnapshot} from '../packages/business/src/referenced-asset-unpublished.ts';
 import {png} from './helpers/timeline-image-fixtures.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
 
 const options = {beforeEffect() {}};
 const invalid = {code: 'MEDIA_LIST_PATH_INVALID', status: 400, message: '无法安全读取项目素材列表', details: {}};
@@ -231,6 +232,44 @@ test('unregistered prepared receipts are not treated as complete even when their
   const f = fixture(t), publication = f.published(1, 'prepared');
   f.store.db.prepare('DELETE FROM assets WHERE id=?').run(publication.asset.id); unlinkSync(publication.file);
   await assert.rejects(readProjectUnpublishedMediaSnapshot(f.store, options), invalid);
+});
+
+test('a v0.5.0 exFAT import residue refuses repeated publication without registering or replacing the file', {timeout: 120_000}, async t => {
+  const volume = await mountProjectVolumeFixture(t, 'exFAT');
+  if (!volume) return;
+  const f = fixture(t, volume.mount), {importer} = runtime(f), bytes = png();
+  const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+  const upload = {projectId: f.store.projectId, requestId: randomUUID(), name: 'Legacy upload',
+    mimeType: 'image/png', dataBase64: bytes.toString('base64')};
+  const intent = {...f.intent(), digest: digest(JSON.stringify(assetImportSchema.parse(upload)))};
+  const importReceipt = f.receipt(intent, `${digest(upload.requestId)}.json`);
+  const originalImportReceipt = readFileSync(importReceipt);
+  const stageFile = path.join(f.receipts, `${intent.assetId}.png`);
+  writeFileSync(stageFile, bytes, {mode: 0o600});
+  let legacy: ReturnType<typeof leaveLegacyPublication> | undefined;
+  const stop = Error('Reproduce the v0.5.0 import copy identity mismatch');
+  const clear = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+    if (point !== 'after_intent') return;
+    legacy = leaveLegacyPublication(f.store, proof, bytes.subarray(0, -1));
+    throw stop;
+  }});
+  try {
+    // This upload has already passed codec admission. Seed the real
+    // publication intent directly so the recovery test needs no FFmpeg tool.
+    await assert.rejects(publishProjectOutput(f.store, {owner: {kind: 'import', id: intent.assetId, requestId: upload.requestId,
+      inputHash: intent.digest}, assetId: intent.assetId, targetKind: 'assets', stageFile,
+      mimeType: 'image/png', sha256: digest(bytes), sizeBytes: bytes.length, displayName: upload.name}), stop);
+  } finally {clear();}
+  assert.ok(legacy);
+  legacy.assertRetained(false);
+  for (let replay = 0; replay < 2; replay++) {
+    await assert.rejects(importer(upload), {code: 'INVALID_MEDIA', status: 409,
+      message: /原任务留下的文件身份不符.*已保留文件/u, details: {publicationFailure: 'target-identity'}});
+    assert.deepEqual(readFileSync(importReceipt), originalImportReceipt);
+    assert.deepEqual(readFileSync(stageFile), bytes);
+    assert.equal(f.store.list('assets', f.store.projectId).length, 0);
+    legacy.assertRetained();
+  }
 });
 
 for (const format of ['host volume', 'exFAT'] as const) test(`a substituted proof on ${format} cannot roll back another upload`, async t => {

@@ -420,6 +420,8 @@ jobs:
           node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32' \
             tests/project-output-publication.test.ts tests/project-output-crash-recovery.test.ts \
             tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a v0\.5\.0 exFAT (image|import) residue' \
+            tests/image-generation-recovery.test.ts tests/referenced-asset-unpublished.test.ts
 
       - name: Test the reviewed macOS desktop group
         id: desktop

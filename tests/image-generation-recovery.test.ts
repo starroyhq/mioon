@@ -3,7 +3,7 @@ import type {TypedStore, TypedServices, TypedCall} from './helpers/strict-servic
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, unlinkSync, renameSync,
+import {mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, unlinkSync, renameSync,
   symlinkSync, lstatSync, existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -11,14 +11,19 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as pause} from 'node:timers/promises';
-import {openStore} from '../packages/business/src/project-file/test-store.ts';
+import {openServerTestStore, openStore} from '../packages/business/src/project-file/test-store.ts';
+import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
+import {FORMAT5_HISTORY_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
+import {setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
 import {ownsStoreLock} from '../packages/business/src/store-runtime.ts';
 import {createServices} from '../packages/business/src/services.ts';
-import {renderMockImagePng} from '../packages/business/src/images/png.ts';
-import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../packages/contracts/src/images.ts';
+import {renderMockImagePng, validatePng} from '../packages/business/src/images/png.ts';
+import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS, imageGroupResponseSchema, imageTaskResponseSchema} from '../packages/contracts/src/images.ts';
 import {mediaReferenceSchema} from '../packages/contracts/src/media-reference.ts';
 import {errorView} from './helpers/test-error.ts';
 import {schemaObjects, withoutForeignKeys, withoutProcessTargetRevisions} from './helpers/project-database.ts';
+import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
+import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 interface RecoveryInput {projectId: string; name: string; providerId: string; model: string; prompt: string;
   options: Record<string, unknown>; requestId: string; [key: string]: unknown}
@@ -88,6 +93,101 @@ async function fixture(t: import('node:test').TestContext, {autoRun = true, gene
   return f;
 }
 const state = (f: RecoveryFixture, id: string, expected: string) => until(async () => {const value = await f.get(id); return value.state === expected && value;}, `${id} -> ${expected}`);
+
+test('a v0.5.0 exFAT image residue ends local recovery and preserves the existing format 5 project', {timeout: 120_000}, async t => {
+  const volume = await mountProjectVolumeFixture(t, 'exFAT');
+  if (!volume) return;
+  const projectDir = path.join(volume.mount, 'image-project'), projectFile = path.join(projectDir, 'Film.mioon');
+  mkdirSync(projectDir);
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION}), bytes = await png();
+  const metadata = {...await validatePng(bytes), isMock: true, providerRequestId: null, usage: null};
+  const open = () => openServerTestStore({projectFile, locate: () => ({localDir: path.join(volume.root, 'local'),
+    cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'scratch')})}, path.join(volume.root, 'app'));
+  let calls = 0, store = open();
+  const start = () => createServices(store, new Map(), {env: {}, imageOptions: {generate: async (_input, {beforeDispatch}) => {
+    calls++;
+    assert.ok(typeof beforeDispatch === 'function');
+    beforeDispatch();
+    return {bytes, metadata};
+  }}});
+  let services = start();
+  const reopen = async () => {
+    await services.drain();
+    store.close();
+    store = open();
+    services = start();
+  };
+  const get = async (taskId: string) => imageTaskResponseSchema.parse(await services.call('image.task.get', {projectId, taskId}));
+  const imageRow = (id: string) => store.db.prepare('SELECT input, snapshot, stagedReceipt FROM image_tasks WHERE id=?').get(id);
+  const format = () => ({
+    project: store.db.prepare('PRAGMA project.user_version').get()?.user_version,
+    history: store.db.prepare('SELECT version FROM main.schema_version').get()?.version,
+    schema: schemaObjects(store.db).filter(value => value.schema !== 'temp'),
+  });
+  const projectStamp = () => store.db.prepare('SELECT projectId,contentSequence,contentToken FROM project.project_file').get()!;
+  try {
+    await services.call('project.create', {name: 'Legacy recovery'});
+    const request = inputFor(projectId);
+    let legacy: ReturnType<typeof leaveLegacyPublication> | undefined;
+    const remove = setProjectOutputPublicationTestHooks(store, {fault(point, proof) {
+      if (point !== 'after_intent' || proof.owner.kind !== 'image') return;
+      legacy = leaveLegacyPublication(store, proof, bytes);
+      throw Error('Reproduce the v0.5.0 copy identity mismatch');
+    }});
+    let accepted: ReturnType<typeof imageTaskResponseSchema.parse>;
+    let local: ReturnType<typeof imageTaskResponseSchema.parse>;
+    try {
+      accepted = imageTaskResponseSchema.parse(await services.call('image.generate', request));
+      local = await until(async () => {const current = await get(accepted.id); return current.state === 'local_result_error' && current;}, 'legacy image local result');
+    } finally {remove();}
+    assert.ok(legacy);
+    legacy.assertRetained(false);
+    assert.equal(local.errorCode, 'IMAGE_RESULT_INVALID');
+    const originalRow = imageRow(accepted.id), originalFormat = format(), originalStamp = projectStamp();
+    assert.ok(originalRow?.stagedReceipt);
+    assert.equal(originalFormat.project, FORMAT5_PROJECT_SCHEMA_VERSION);
+    assert.equal(originalFormat.history, FORMAT5_HISTORY_SCHEMA_VERSION);
+
+    await reopen();
+    assert.deepEqual(await get(accepted.id), local);
+    assert.deepEqual(await services.call('image.generate', request), accepted);
+    const recovery = {projectId, taskId: accepted.id, expectedRevision: local.revision, requestId: randomUUID()};
+    const recoveryAck = imageTaskResponseSchema.parse(await services.call('image.task.recoverResult', recovery));
+    assert.equal(recoveryAck.state, 'persisting');
+    const finished = await until(async () => {const current = await get(accepted.id); return current.state === 'failed' && current;}, 'terminal old image recovery');
+    assert.equal(finished.errorCode, 'IMAGE_OUTPUT_RECOVERY_FAILED');
+    assert.equal(finished.versionId, null);
+    assert.equal(finished.dispatched, true);
+    assert.equal(finished.revision, recoveryAck.revision + 1);
+    const group = imageGroupResponseSchema.parse(await services.call('image.group.get', {projectId, groupId: accepted.groupId}));
+    assert.equal(group.activeTaskId, null);
+    assert.equal(group.headVersionId, null);
+    assert.deepEqual(imageRow(accepted.id), originalRow);
+    assert.deepEqual(format(), originalFormat);
+    const finishedStamp = projectStamp();
+    assert.equal(finishedStamp.projectId, originalStamp.projectId);
+    assert.ok(Number(finishedStamp.contentSequence) > Number(originalStamp.contentSequence), 'releasing the group is a normal project edit');
+    assert.equal(count(store.db, 'assets'), 0);
+    assert.equal(count(store.db, 'image_versions'), 0);
+    assert.equal(calls, 1);
+    legacy.assertRetained();
+
+    await reopen();
+    assert.deepEqual(await get(accepted.id), finished);
+    assert.deepEqual(await services.call('image.task.recoverResult', recovery), recoveryAck);
+    assert.deepEqual(await services.call('image.generate', request), accepted);
+    await assert.rejects(services.call('image.task.recoverResult', {...recovery, requestId: randomUUID(), expectedRevision: finished.revision}),
+      {code: 'IMAGE_OUTPUT_RECOVERY_FAILED', message: /无法核实原任务的文件身份。已有文件已保留/u});
+    assert.deepEqual(imageRow(accepted.id), originalRow);
+    assert.deepEqual(format(), originalFormat);
+    assert.deepEqual(projectStamp(), finishedStamp);
+    assert.equal(calls, 1);
+    legacy.assertRetained();
+  } finally {
+    await services.drain();
+    store.close();
+  }
+});
 
 test('synthetic exception before request receipt rolls back all admission rows and dispatch remains zero', async t => {
   const f = await fixture(t), before = snapshot(f.store.db), input = f.input();
