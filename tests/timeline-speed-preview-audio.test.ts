@@ -13,7 +13,8 @@ import {continuousAudioPlanSchema} from '../packages/contracts/src/timeline-audi
 import {timelineProcessingResponseSchemas} from '../packages/contracts/src/timeline-processing.ts';
 import {processingApplication} from '../packages/business/src/timeline-processing/scheduler.ts';
 import {speedExportClipPlan} from '../packages/business/src/timeline-speed-export-plan.ts';
-import {prepareTimelineSpeedAudio, timelineReverseAudioClock, type TimelineSpeedAudioSource} from '../packages/business/src/timeline-speed-export-audio.ts';
+import {prepareTimelineSpeedAudio, renderTimelineSpeedAudioPcmIntoBuffer, timelineReverseAudioClock,
+  type TimelineSpeedAudioSource} from '../packages/business/src/timeline-speed-export-audio.ts';
 import {withTimelineReverseAudio, type TimelineReverseProxyPort} from '../packages/business/src/timeline-speed-export-proxy.ts';
 import {run} from '../packages/business/src/media-runtime.ts';
 import {createProjectStore} from '../packages/business/src/project-file/store.ts';
@@ -118,11 +119,11 @@ async function fixture(t: test.TestContext, timelines: readonly ReturnType<typeo
   });
   if (realReverse) services.activateBackground();
   const input = {projectId, timelineId, expectedRevision: 1, startFrame: 0};
+  const audioSource: TimelineSpeedAudioSource = reverse || realReverse ? {file: reversedFile, streamIndex: 'a:0', reversed: reverseClock}
+    : {file: source, streamIndex: 'a:0'};
   const render = async (index = 0): Promise<Buffer> => {
     const clip = clips[index]!, plan = speedExportClipPlan(clip, 30);
     const destination = path.join(root, `export-${index}.f32le`);
-    const audioSource: TimelineSpeedAudioSource = reverse || realReverse ? {file: reversedFile, streamIndex: 'a:0', reversed: reverseClock}
-      : {file: source, streamIndex: 'a:0'};
     const result = await prepareTimelineSpeedAudio({timing: clip.timing, plan, source: audioSource, destination},
       {openOwnedFile: file => open(file, 'wx', 0o600)});
     if (freeze) {assert.equal(result, null); return Buffer.alloc(clip.durationFrames * bytesPerFrame);}
@@ -152,7 +153,7 @@ async function fixture(t: test.TestContext, timelines: readonly ReturnType<typeo
     return services.audioPreview.consumeSource({...input, startFrame: start, planHash: plan.planHash,
       clipId: match.clipId, sourceHash: match.sourceHash}, {consume: async ({pcm}) => pcm});
   };
-  return {render, readContinuous, readLegacyPlan, readLegacy, audioWindows, counts: () => ({leases, releases}),
+  return {render, readContinuous, readLegacyPlan, readLegacy, audioSource, audioWindows, counts: () => ({leases, releases}),
     services, projectId, timelineId, assetId, sha256, clips};
 }
 
@@ -178,6 +179,22 @@ test('preview PCM and SP-E render the same output samples through both real serv
     }
     if ('reverse' in options) {const {leases, releases} = f.counts(); assert.ok(leases >= 2); assert.equal(leases, releases);}
   });
+});
+
+test('private reverse preview PCM still checks the effect fence after copying the silent tail', async t => {
+  const f = await fixture(t, [speedTiming(constant(10), sourceFrames, 'reverse')], {reverse: true});
+  const clip = f.clips[0]!, plan = speedExportClipPlan(clip, 30);
+  const expected = await f.render();
+  const pcm = Buffer.alloc(expected.length, 0xff);
+  // The last byte belongs to padding written after the decoder has closed.
+  assert.equal(expected.at(-1), 0);
+  const withdrawn = new Error('Reverse proxy authority withdrawn');
+  const input = {timing: clip.timing, plan, source: f.audioSource};
+  await assert.rejects(renderTimelineSpeedAudioPcmIntoBuffer(input, {
+    beforeEffect() {if (pcm.at(-1) === 0) throw withdrawn;},
+  }, pcm), withdrawn);
+  assert.deepEqual(pcm, expected, 'The fully copied window must still pass an effect check before it can escape');
+  await assert.rejects(renderTimelineSpeedAudioPcmIntoBuffer(input, {}, pcm.subarray(8)), {code: 'AUDIO_PREVIEW_INVALID_PCM'});
 });
 
 test('the continuous mix adds same-file, same-window clips with distinct timing; V1 rejects ambiguous prepared descriptors', async t => {

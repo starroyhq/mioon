@@ -5,7 +5,8 @@ import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-
 import {compileTimelineSpeedExportClips, type CompiledTimelineSpeedExportClip} from '../../contracts/src/timeline-speed-export.ts';
 import {checkMediaEffect} from './media-runtime.ts';
 import {probeTimelineSource} from './timeline-sources.ts';
-import {renderTimelineSpeedAudioPcm, timelineReverseAudioClock, type TimelineSpeedAudioSource} from './timeline-speed-export-audio.ts';
+import {invalidSpeedPreviewPcm, renderTimelineSpeedAudioPcmIntoBuffer, timelineReverseAudioClock,
+  type TimelineSpeedAudioSource} from './timeline-speed-export-audio.ts';
 import {withTimelineReverseAudio, type TimelineReverseProxyPort} from './timeline-speed-export-proxy.ts';
 import {speedExportMappingError} from './timeline-speed-export-plan.ts';
 
@@ -32,8 +33,6 @@ interface PreviewSpeedOptions {
 }
 const samplesPerFrame = AUDIO_PREVIEW_LIMITS.samplesPerFrame;
 const bytesPerSampleFrame = AUDIO_PREVIEW_LIMITS.channels * AUDIO_PREVIEW_LIMITS.bytesPerSample;
-const invalidPcm = () => Object.assign(new Error('The retimed preview PCM does not match its saved output window.'),
-  {code: 'AUDIO_PREVIEW_INVALID_PCM'});
 
 /** Read a bounded output-coordinate window; the continuous export sample clock
  * retains the preceding WSOLA context and the unrounded tail. */
@@ -42,7 +41,7 @@ export async function renderAudioPreviewSpeedWindow(timed: CompiledTimelineSpeed
   const {timing, clipId, plan, mapHash} = timed;
   const fence = (): void => checkMediaEffect(options.beforeEffect, options.signal);
   fence();
-  if (to - from > AUDIO_PREVIEW_LIMITS.windowFrames) throw invalidPcm();
+  if (to - from > AUDIO_PREVIEW_LIMITS.windowFrames) throw invalidSpeedPreviewPcm();
   const selected = trimTimeMap(plan, from, to);
   if (!selected.ok) throw speedExportMappingError(clipId, selected.code);
   const sampleFrames = selected.value.durationFrames * samplesPerFrame;
@@ -51,13 +50,9 @@ export async function renderAudioPreviewSpeedWindow(timed: CompiledTimelineSpeed
   if (timing.profile === 'timeline-freeze-v1') return pcm;
 
   const render = async (source: TimelineSpeedAudioSource, beforeEffect = fence): Promise<Buffer> => {
-    let offset = 0;
-    const rendered = await renderTimelineSpeedAudioPcm({timing, plan: selected.value, source},
-      {signal: options.signal, beforeEffect}, () => async chunk => {
-        if (offset + chunk.length > pcm.byteLength) throw invalidPcm();
-        offset += chunk.copy(pcm, offset);
-      });
-    if (rendered !== sampleFrames || offset !== pcm.byteLength) throw invalidPcm();
+    const rendered = await renderTimelineSpeedAudioPcmIntoBuffer({timing, plan: selected.value, source},
+      {signal: options.signal, beforeEffect}, pcm);
+    if (rendered !== sampleFrames) throw invalidSpeedPreviewPcm();
     return pcm;
   };
   const sourceWindow = timeMapSourceWindowForOutput(plan);
@@ -67,7 +62,7 @@ export async function renderAudioPreviewSpeedWindow(timed: CompiledTimelineSpeed
     // with an audio clock different from its video origin or attached artwork.
     const streams = await probeTimelineSource(file, {signal: options.signal, beforeEffect: fence, beforeSpawn: fence});
     if (!streams.hasAudio || streams.audioStreamIndex == null || streams.duration === null ||
-        streams.duration > AUDIO_PREVIEW_LIMITS.sourceSeconds || sourceWindow.value.endFrame > (sourceFrameCount(streams.duration) ?? 0)) throw invalidPcm();
+        streams.duration > AUDIO_PREVIEW_LIMITS.sourceSeconds || sourceWindow.value.endFrame > (sourceFrameCount(streams.duration) ?? 0)) throw invalidSpeedPreviewPcm();
     return render({file, streamIndex: streams.audioStreamIndex, videoStreamIndex: streams.videoStreamIndex});
   }
   const audioWindow = timelineReverseAudioClock(selected.value, timing);
