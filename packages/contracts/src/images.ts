@@ -11,6 +11,7 @@ import {IMAGE_EDIT_SOURCE_BOUNDS,IMAGE_EDIT_SOURCE_MIME_TYPES,IMAGE_EDIT_OUTPUT_
 // Fixed image profiles; a provider label or local enable flag is never approval
 // to send. Live acceptance additionally requires an immutable user review.
 export const IMAGE_PROVIDER_IDS=Object.freeze(['mock','openai','openai-compatible','comfy-local']);
+export const IMAGE_OUTPUT_RECOVERY_FAILED = 'IMAGE_OUTPUT_RECOVERY_FAILED';
 export const IMAGE_MODELS=Object.freeze({mock:'mock-image-v1',openai:'gpt-image-2.5-flare-2026-09-08'});
 // Source bounds are the union of every edit profile; each model's own limits
 // are checked against its profile (image-edit-profiles.ts).
