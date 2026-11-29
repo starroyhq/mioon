@@ -34,5 +34,10 @@ test('MP requested operations are exposed and user-only exceptions cannot become
  for(const operation of ['canvas.copy.snapshot','scene.cuts.save','scene.shots.undo','scene.task.cancel','subject.variants.list','subject.variants.get','subject.variants.retry','subject.variants.undo','previs.thumbnail.get','previs.thumbnail.set','project.version.save','project.version.list','project.version.preview','frame.task.cancelQueued','image.task.cancelQueued','task.disposition.archiveCompleted','asset.import','asset.media.status.list','asset.media.location.list','image.service.list','image.review.list','image.review.get'])assert.ok(tools.has(operation),operation);
  for(const operation of MCP_USER_ONLY_OPERATIONS){assert.equal(tools.has(operation),false,operation);assert.equal(isMcpOperationAllowed(operation),false,operation);}
  for(const operation of ['canvas.copy.snapshot','asset.media.location.list','image.service.list']){assert.ok(Object.hasOwn(publicOperationSchemas,operation),operation);assert.equal(isMcpOperationAllowed(operation),true,operation);}
+ for(const operation of ['project.format.upgrade','project.format.upgrade.get']){
+  assert.ok(Object.hasOwn(publicOperationSchemas,operation),operation);
+  assert.equal(isMcpOperationAllowed(operation),true,operation);
+  assert.equal(tools.has(operation),false,operation);
+ }
  for(const tool of listAgentTaskTools(true))assert.doesNotMatch(tool.operation,/credential|secret|apiKey/u);
 });

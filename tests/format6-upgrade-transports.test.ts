@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtemp, readFile, realpath, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import type {Readable} from 'node:stream';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {promisify} from 'node:util';
@@ -160,7 +161,7 @@ test('CLI and MCP report the upgrade requirement and only upgrade after an expli
     const get = (projectId: string) => client.rpc<SavedProject>('project.get', {projectId});
     const transport = new StdioClientTransport({command: process.execPath,
       args: [path.join(repo, 'apps/mcp/src/index.ts')], cwd: repo, env, stderr: 'pipe'});
-    transport.stderr?.on('data', () => {});
+    (transport.stderr as Readable | null)?.resume();
     await mcp.connect(transport);
     const operations = [...(await mcp.listTools()).tools];
     const confirmTool = operations.find(tool => tool.name === 'project_format_upgrade');
