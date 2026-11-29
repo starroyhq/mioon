@@ -190,12 +190,6 @@ test('identity and repeated identical speed edits are zero-write operations', t 
 });
 
 test('integer project clocks persist through two-times speed, default freeze, replay and history', async t => {
-  const previous = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
-  t.after(() => {
-    if (previous === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previous;
-  });
   for (const fps of TIMELINE_FPS) await t.test(`${fps} fps`, t => {
     const store = fixture(t, fps), api = editor(store);
     const before = saved(store);
@@ -233,12 +227,6 @@ test('integer project clocks persist through two-times speed, default freeze, re
 });
 
 test('native and Mio placement project a standalone range inward on all four project clocks', async t => {
-  const previous = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
-  t.after(() => {
-    if (previous === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previous;
-  });
   for (const [fps, inFrame, length] of [[24, 1, 23], [25, 1, 24], [30, 1, 30], [60, 2, 60]] as const) {
     await t.test(`${fps} fps`, t => {
       const store = fixture(t, fps), api = editor(store);

@@ -21,7 +21,7 @@ import {ensureProjectRow} from './project-initialization.ts';
 
 /** One create path for the app RPC and trusted desktop control. Selecting a
  * location does not skip project-row initialization or ownership checks. */
-export function createInitializedProject({manager, registry, directories, identity, assertProjectFile, format4, targetFormat, format6Development = false}: {
+export function createInitializedProject({manager, registry, directories, identity, assertProjectFile, format4, targetFormat}: {
   readonly manager: ProjectHostManager;
   readonly registry: ProjectRegistryPort;
   readonly directories: AppDirectories;
@@ -29,12 +29,11 @@ export function createInitializedProject({manager, registry, directories, identi
   readonly assertProjectFile: (file: string) => void;
   readonly format4?: Format4Options;
   readonly targetFormat?: ProjectFileFormat;
-  readonly format6Development?: boolean;
 }) {
   return async (input: ProjectEntryCreateInput): Promise<{readonly registration: RecentProject; readonly project: unknown}> => {
     const {timelineFps} = input;
-    if (timelineFps !== undefined && (!format6Development || targetFormat !== FORMAT6_PROJECT_SCHEMA_VERSION || !isTimelineFps(timelineFps))) {
-      throw new AppError('VALIDATION_ERROR', '项目帧率仅可为开发模式的新建格式 6 项目设置。', 400);
+    if (timelineFps !== undefined && (targetFormat !== FORMAT6_PROJECT_SCHEMA_VERSION || !isTimelineFps(timelineFps))) {
+      throw new AppError('VALIDATION_ERROR', '无法为这个新项目设置帧率。', 400);
     }
     // Reject private application targets before creating any folder or file.
     assertProjectFile(input.projectFile ?? path.join(input.parentDir ?? directories.projectsDir, 'project.mioon'));

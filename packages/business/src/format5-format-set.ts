@@ -22,7 +22,7 @@ import {applySequenceEditTimelineDelta} from './format5-sequence-sync.ts';
 import {sequenceEditEnvelopeOperationName, SEQUENCE_EDIT_CONTRACT_VERSION} from '../../contracts/src/sequence-edit.ts';
 import type {
   SequenceEditEnvelope, SequenceEditErrorCode, SequenceEditExpectedTarget, SequenceEditFormatIntent,
-  SequenceEditStateDelta, SequenceEditSubtitleProfileChange, SequenceEditTimelineDelta,
+  SequenceEditReceipt, SequenceEditStateDelta, SequenceEditSubtitleProfileChange, SequenceEditTimelineDelta,
 } from '../../contracts/src/sequence-edit.ts';
 import type {Format5Clip, Format5Timeline} from '../../contracts/src/project-format5.ts';
 import {assertFormat6TimelineFpsEditable, setEmptyFormat6TimelineFpsInside, type ProjectStore} from './project-file/store.ts';
@@ -152,8 +152,9 @@ export function previewTimelineFormat(store: ProjectStore, input: {requestId: st
   }
 }
 
-export function runTimelineFormatSync(store: ProjectStore, envelope: SequenceEditEnvelope): {
-  readonly ok: true; readonly actionId: string; readonly operation: string; readonly patch: unknown; readonly receipt: unknown;
+export function runTimelineFormatSync(store: ProjectStore, envelope: SequenceEditEnvelope,
+  {recordReceiptInside}: {readonly recordReceiptInside?: (receipt: SequenceEditReceipt) => void} = {}): {
+  readonly ok: true; readonly actionId: string; readonly operation: string; readonly patch: unknown; readonly receipt: SequenceEditReceipt;
 } | SequenceEditPreviewFailure {
   if (!isFormat5(store)) return envelope.formatIntent?.operation.kind === 'timeline-fps'
     ? {...failure('SEQUENCE_EDIT_CONTRACT_INVALID'), reason: 'FORMAT_REQUIRED'} : failure('SEQUENCE_EDIT_CONTRACT_INVALID');
@@ -207,6 +208,7 @@ export function runTimelineFormatSync(store: ProjectStore, envelope: SequenceEdi
     };
     const patch = {version: SEQUENCE_EDIT_CONTRACT_VERSION, before: plan.before, after: plan.after};
     const stored = writeSequenceEditAction(store, {envelope, patch, receipt});
+    recordReceiptInside?.(stored);
     return {ok: true, actionId: envelope.actionId, operation: stored.operation, patch, receipt: stored};
   });
 }

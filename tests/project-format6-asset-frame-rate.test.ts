@@ -16,7 +16,6 @@ import {testEnv} from './helpers/test-env.ts';
 import {startServer} from './helpers/test-server.ts';
 import {png} from './helpers/timeline-image-fixtures.ts';
 
-const clockGate = 'MIOON_FORMAT6_DEV';
 const token = 'synthetic-format-six-source-rate-token';
 
 test('source rate uses the selected video average and preserves unknown without a guessed fallback', () => {
@@ -32,18 +31,12 @@ test('source rate uses the selected video average and preserves unknown without 
   assert.deepEqual(originalVideoFrameRate(exactRate), {numerator: 24000, denominator: 1001, nearestInteger: 24});
 });
 
-test('real format 6 RPCs carry exact source video rates and project reads have an explicit unknown', {timeout: 60_000}, async t => {
+test('project RPCs carry exact source video rates and project reads have an explicit unknown', {timeout: 60_000}, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-source-frame-rate-'));
-  const priorGate = process.env[clockGate];
-  process.env[clockGate] = '1';
-  t.after(() => {
-    if (priorGate === undefined) delete process.env[clockGate];
-    else process.env[clockGate] = priorGate;
-    rmSync(root, {recursive: true, force: true});
-  });
+  t.after(() => rmSync(root, {recursive: true, force: true}));
 
   const dataDir = path.join(root, 'application');
-  const options = {dataDir, port: 0, token, localDraftChannel: 'development' as const};
+  const options = {dataDir, port: 0, token};
   let server = await startServer({...options, projectFormatForTest: undefined});
   try {
     const project = await server.projectEntries.create({name: 'Source rates', timelineFps: 30});
@@ -118,12 +111,7 @@ test('real format 6 RPCs carry exact source video rates and project reads have a
     assert.deepEqual((await prepare()).find(({id}) => id === missing.id)?.videoFrameRate, missing.videoFrameRate);
     assert.equal((await getAssets()).find(({id}: {id: string}) => id === missing.id)?.videoFrameRate, null);
 
-    delete process.env[clockGate];
-    for (const rows of [await getAssets(), await inspect(), await list(), await prepare()]) {
-      for (const row of rows) assert.ok(!Object.hasOwn(row, 'videoFrameRate'));
-    }
     await server.close();
-    process.env[clockGate] = '1';
     const verified = openProjectStore({projectFile: project.projectFile, allowFormat6: true,
       locate: id => projectLocation(serverAppDirectories(dataDir), id)});
     try {assert.equal(projectAssetImportAssetDigest(verified.get('assets', missing.id)), oldAssetDigest);}
@@ -131,7 +119,11 @@ test('real format 6 RPCs carry exact source video rates and project reads have a
     server = await startServer({...options, projectFormatForTest: FORMAT5_PROJECT_SCHEMA_VERSION});
     const legacy = await server.projectEntries.create({name: 'Format 5 control'});
     const legacyAsset = await rpc(legacy.projectId, 'asset.import', videos[0]!.input);
-    assert.ok(!Object.hasOwn(legacyAsset, 'videoFrameRate'));
-    assert.ok(!(await rpc(legacy.projectId, 'project.get')).assets.some((row: Record<string, unknown>) => Object.hasOwn(row, 'videoFrameRate')));
+    // The editor needs the source rate to offer a frame-rate change before
+    // the user decides whether to upgrade the project.
+    assert.deepEqual(legacyAsset.videoFrameRate, videos[0]!.asset.videoFrameRate);
+    const legacyView = await rpc(legacy.projectId, 'project.get');
+    assert.equal(legacyView.projectFormatVersion, FORMAT5_PROJECT_SCHEMA_VERSION);
+    assert.deepEqual(legacyView.assets.find(({id}: {id: string}) => id === legacyAsset.id)?.videoFrameRate, legacyAsset.videoFrameRate);
   } finally {await server.close();}
 });

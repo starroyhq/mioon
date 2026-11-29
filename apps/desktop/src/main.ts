@@ -82,7 +82,7 @@ import { createDesktopWindowAppearance, desktopWindowBackground } from './window
 import { createDesktopAppearanceCache } from './desktop-appearance-cache.ts';
 import { createProjectEntryDesktopHost } from './project-entry-desktop-host.ts';
 import type {ProjectEntryDesktopOwner,ProjectEntryLocationAdmission} from './project-entry-desktop-host.ts';
-import { PROJECT_ENTRY_DESKTOP_CHANNEL, PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT } from '../../../packages/contracts/src/project-entry-desktop.ts';
+import { PROJECT_ENTRY_DESKTOP_CHANNEL, PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT, PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS } from '../../../packages/contracts/src/project-entry-desktop.ts';
 import type {ProjectLocationFacts} from '../../../packages/contracts/src/project-entry-desktop.ts';
 import { configureDesktopWindowsProjectVolume, probeDesktopProjectLocation } from './project-location-probe.ts';
 import type { WindowsProjectVolumeReader } from './project-location-probe.ts';
@@ -953,6 +953,7 @@ async function start(projectsToRestore?: readonly RestartProject[]): Promise<Des
       chooseSaveFile:(owner,input)=>ownedPanel(owner,async()=>{const result=await dialog.showSaveDialog(owner.window,{message:input.message,defaultPath:path.join(app.getPath('documents'),input.suggestedName+'.mioon'),filters:[{name:nt('native.projectFileFilter'),extensions:['mioon']}],properties:['showOverwriteConfirmation','createDirectory']});return result.canceled?null:result.filePath??null;}),
       probeLocation:input=>probeDesktopProjectLocation(input),admitLocation:admit,
       notifyPendingOpen:(owner,notice)=>{if(owner.isCurrent())owner.window.webContents.send(PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT,notice);},
+      notifyFormatUpgradeProgress:(owner,progress)=>{if(owner.isCurrent())owner.window.webContents.send(PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS,progress);},
       ...(process.platform==='darwin'?{openPrivacySettings:async()=>locationHelp.openPrivacySettings()}:{}),
       revealVerifiedPath:(_owner,file)=>locationHelp.revealVerifiedPath(file),
       adoptPrepared:(prepared,waitForReady,origin)=>ownedWindowHost.adoptPrepared(prepared,waitForReady,origin),

@@ -26,7 +26,7 @@ import type {AgentTaskTools,PreparedAgentTaskTool} from './task-tools-v2.ts';
 import {MIO_PROJECT_FILE_IMPORT_OPERATION,MIO_PROJECT_FILE_IMPORT_TOOL,mioProjectFileImportResultSchema} from '../../../contracts/src/mio-project-import.ts';
 import type {ProjectAssetImportLookup} from '../referenced-asset-project-import.ts';
 import {isMioCanvasOperation} from '../../../contracts/src/mio-canvas.ts';
-import {agentTaskExplicitTargets,agentTaskChangeWasModified,agentTaskUndoTargets,isAgentTaskChangeReversible,projectAgentTaskUndo} from './task-tools-v2.ts';
+import {agentTaskExplicitTargets,agentTaskChangeWasModified,agentTaskUndoTargets,isAgentTaskChangeReversible,MioFormatUpgradeRejection,projectAgentTaskUndo} from './task-tools-v2.ts';
 import {agentTaskGenerationAspectFeedback} from './task-tool-errors-v2.ts';
 import {setAgentTaskEffectGate,resumeAgentTaskJobs,stopAgentTaskJobs} from './task-effects-v2.ts';
 import {AGENT_CREDENTIAL_ACQUIRE,sanitizeAgentCredentialResult,sanitizeAgentSettingsResult} from './settings.ts';
@@ -271,7 +271,24 @@ function safeSnapshot(value:AgentTaskSnapshot,store:Store):AgentTaskSnapshot {
   const copy=structuredClone(value),readTarget=agentTaskDisplayTargetReader(store,value.run.projectId);delete copy.run.context;
   const conflict=copy.run.status==='paused'&&['conflict','editing'].includes(copy.run.pauseReason??''),flagged=copy.steps.filter(step=>record(step.data)&&step.data.backgroundInvalidated===true),pending=copy.steps.filter(step=>step.kind==='tool'&&['intent','awaiting_approval'].includes(step.status)).at(-1);
   const skippedSteps=new Set(copy.run.skippedTargets?.map(item=>item.stepId)??[]);
-  copy.steps=copy.steps.map(step=>{const retry=scheduledProviderRetry(step);if(retry)step.providerRetryAttempt=retry.attempt;if(record(step.data)&&typeof step.data.goalRepairSourceModelStepId==='string')step.repair={sourceModelStepId:step.data.goalRepairSourceModelStepId};if(record(step.data)&&step.data.backgroundApprovalRequired===true){step.approvalRequired=true;if(Array.isArray(step.data.dispatchApprovalTargets))step.targets=step.data.dispatchApprovalTargets as unknown as AgentTaskTarget[];}const backgroundConflict=flagged.includes(step);step.display=projectAgentTaskStepDisplay(step,readTarget,skippedSteps.has(step.id)||conflict&&(backgroundConflict||flagged.length===0&&step===pending));if(step.display&&conflict&&backgroundConflict)step.display.conflict=true;delete step.request;delete step.data;if(step.kind==='model'&&record(step.result))step.result={text:typeof step.result.text==='string'?step.result.text:'',toolCalls:json(step.result.toolCalls??[])};return step;});
+  copy.steps=copy.steps.map(step=>{
+    const retry=scheduledProviderRetry(step);
+    if(retry)step.providerRetryAttempt=retry.attempt;
+    if(record(step.data)&&typeof step.data.goalRepairSourceModelStepId==='string')step.repair={sourceModelStepId:step.data.goalRepairSourceModelStepId};
+    if(record(step.data)&&step.data.backgroundApprovalRequired===true){
+      step.approvalRequired=true;
+      if(Array.isArray(step.data.dispatchApprovalTargets))step.targets=step.data.dispatchApprovalTargets as unknown as AgentTaskTarget[];
+    }
+    const backgroundConflict=flagged.includes(step);
+    step.display=projectAgentTaskStepDisplay(step,readTarget,skippedSteps.has(step.id)||conflict&&(backgroundConflict||flagged.length===0&&step===pending));
+    if(step.display&&conflict&&backgroundConflict)step.display.conflict=true;
+    if(step.status==='awaiting_approval'&&record(step.data)&&record(step.data.formatUpgrade))
+      step.result={formatUpgrade:{required:true,approval:'once',automaticBackup:true}};
+    delete step.request;
+    delete step.data;
+    if(step.kind==='model'&&record(step.result))step.result={text:typeof step.result.text==='string'?step.result.text:'',toolCalls:json(step.result.toolCalls??[])};
+    return step;
+  });
   const undoPreview=projectAgentTaskUndo(store,value.run.projectId,value.changes);
   copy.changes=copy.changes.map(change=>{
     Object.assign(change,undoPreview.get(change.id));
@@ -342,7 +359,7 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
     const explicit=step.toolCall?agentTaskExplicitTargets(step.toolCall.name,step.toolCall.arguments,journal.run(step.runId).projectId).map(target=>({...target,revision:0})):[];
     return [...dispatchTargets(step),...references.map(value=>{const parsed=agentTaskTargetSchema.safeParse(value);if(!parsed.success)throw agentTaskFailure('AGENT_TASK_STORAGE_UNAVAILABLE');return parsed.data;}),...explicit];
   }
-  const approvalDigest=(step:AgentTaskStep):string=>createHash('sha256').update(JSON.stringify({call:step.toolCall,targets:step.targets,tier:step.tier,...(record(step.data)&&Array.isArray(step.data.dispatchApprovalTargets)?{dispatchTargets:step.data.dispatchApprovalTargets}:{}),...(record(step.data)&&step.data.rulesProposal!==undefined?{rulesProposal:step.data.rulesProposal}:{}),...(record(step.data)&&step.data.projectFileImport!==undefined?{projectFileImport:step.data.projectFileImport}:{}),...(record(step.data)&&typeof step.data.canvasCopyProof==='string'?{canvasCopyProof:step.data.canvasCopyProof}:{}),...(record(step.data)&&typeof step.data.canvasProof==='string'?{canvasProof:step.data.canvasProof,canvasArchiveImpact:step.data.canvasArchiveImpact}:{}),...(record(step.data)&&step.data.speedPlan!==undefined?{speedPlan:step.data.speedPlan}:{})})).digest('hex');
+  const approvalDigest=(step:AgentTaskStep):string=>createHash('sha256').update(JSON.stringify({call:step.toolCall,targets:step.targets,tier:step.tier,...(record(step.data)&&Array.isArray(step.data.dispatchApprovalTargets)?{dispatchTargets:step.data.dispatchApprovalTargets}:{}),...(record(step.data)&&step.data.rulesProposal!==undefined?{rulesProposal:step.data.rulesProposal}:{}),...(record(step.data)&&step.data.projectFileImport!==undefined?{projectFileImport:step.data.projectFileImport}:{}),...(record(step.data)&&typeof step.data.canvasCopyProof==='string'?{canvasCopyProof:step.data.canvasCopyProof}:{}),...(record(step.data)&&typeof step.data.canvasProof==='string'?{canvasProof:step.data.canvasProof,canvasArchiveImpact:step.data.canvasArchiveImpact}:{}),...(record(step.data)&&step.data.speedPlan!==undefined?{speedPlan:step.data.speedPlan}:{}),...(record(step.data)&&step.data.formatUpgrade!==undefined?{formatUpgrade:step.data.formatUpgrade}:{})})).digest('hex');
   const approved=(step:AgentTaskStep):boolean=>record(step.data)&&step.data.approvalDigest===approvalDigest(step);
   /** The user's answer becomes the question's tool result. It is input, never an approval. */
   function answerResult(step:AgentTaskStep,request:{choices:number[];text?:string}):AgentTaskJson{
@@ -442,6 +459,8 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
     if(prepared.canvasCopy&&(!record(step.data)||step.data.canvasCopyProof!==prepared.canvasCopy.proof))throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
     if(prepared.canvas&&(!record(step.data)||step.data.canvasProof!==prepared.canvas.proof))throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
     if(prepared.sequence?.speedPlan&&(!record(step.data)||!isDeepStrictEqual(step.data.speedPlan,prepared.sequence.speedPlan)))
+      throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
+    if(prepared.formatUpgrade&&(!record(step.data)||!isDeepStrictEqual(step.data.formatUpgrade,prepared.formatUpgrade)))
       throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
     if((prepared.forceApproval||journal.effectiveModes(run.projectId,run.conversationId)[prepared.risk]==='confirm'||step.status==='awaiting_approval')&&!approved(step))throw agentTaskFailure('AGENT_TASK_APPROVAL_REQUIRED');
     journal.assertTargets(run.projectId,prepared.targets);
@@ -543,6 +562,7 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
         return journal.updateStep(runId,step.id,{status:'rejected',result:{error:{code:'VALIDATION_ERROR',message}},error:{code:'VALIDATION_ERROR',message}});
       }
       const retainedSpeedPlan=record(step.data)?step.data.speedPlan:undefined;
+      const retainedFormatUpgrade=record(step.data)?step.data.formatUpgrade:undefined;
       prepared=toolset().prepare({projectId:run.projectId,operation:call.name,input:call.arguments,locale:taskResponseLocale(run.context),canvasRequester:{runId,stepId:step.id},retainedSpeedPlan,...(call.name===AGENT_TASK_TOOLS_LOAD_NAME?{toolLoadMode:sourceTaskModelToolLoadMode(protocol,source.request)}:{}),beforeTargetRead:target=>assertNotSkipped(journal.run(runId),[{...target,revision:0}])});
       if(prepared.operation===MIO_PROJECT_FILE_IMPORT_OPERATION){
         const initial=prepared,stepId=step.id;
@@ -573,12 +593,16 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
         conflicts=prepared.targets;
         throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
       }
+      if(retainedFormatUpgrade!==undefined&&!isDeepStrictEqual(retainedFormatUpgrade,prepared.formatUpgrade)){
+        conflicts=prepared.targets;
+        throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
+      }
       const canvasEvidence=canvas?{canvasProof:canvas.proof,...(canvas.input.operation==='archive'?{canvasArchiveImpact:json({
         ...canvas.impact,shotIds:canvas.impact.shots.map(shot=>shot.id),selected:canvas.input.targets,
       })}:{})}:{};
       const speedEvidence:Record<string,AgentTaskJson>=speedPlan?
         {speedPlan:json(speedPlan),speedImpact:json(prepared.sequence?.summary?.speed)}:{};
-      step=journal.updateStep(runId,step.id,{targets:prepared.targets,tier:prepared.risk,data:{...(record(step.data)?step.data:{}),referencedTargets:json(prepared.referencedTargets??prepared.targets),...(prepared.proposal===undefined?{}:{rulesProposal:prepared.proposal}),...(prepared.projectFileImport===undefined?{}:{projectFileImport:json(prepared.projectFileImport)}),...(prepared.canvasCopy?{canvasCopyProof:prepared.canvasCopy.proof}:{}),...canvasEvidence,...speedEvidence}});
+      step=journal.updateStep(runId,step.id,{targets:prepared.targets,tier:prepared.risk,data:{...(record(step.data)?step.data:{}),referencedTargets:json(prepared.referencedTargets??prepared.targets),...(prepared.proposal===undefined?{}:{rulesProposal:prepared.proposal}),...(prepared.projectFileImport===undefined?{}:{projectFileImport:json(prepared.projectFileImport)}),...(prepared.canvasCopy?{canvasCopyProof:prepared.canvasCopy.proof}:{}),...(prepared.formatUpgrade?{formatUpgrade:json(prepared.formatUpgrade)}:{}),...canvasEvidence,...speedEvidence}});
       conflicts=modelConflictingTargets(prepared,source);if(conflicts.length)throw agentTaskFailure('AGENT_TASK_TARGET_CHANGED');
       journal.assertTargets(run.projectId,prepared.targets);
       const serviceIssue=toolset().generationServiceIssue(prepared);
@@ -616,6 +640,17 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
     }catch(error){
       if(closed)return null;const failure=code(error);
       if(storageError(error))failStorage(error);
+      if(error instanceof MioFormatUpgradeRejection){
+        const failure={code:error.code,message:error.message},failedStepId=step.id;
+        return store.tx(()=>{
+          const finished=journal.updateStep(runId,failedStepId,{status:'failed',error:failure,result:{error:{
+            ...failure,details:json(error.details),mutationOutcome:'not_applied',
+            ...(error.retryable===undefined?{}:{retryable:error.retryable}),
+          },formatUpgrade:{status:error.upgradeApplied?'upgraded':'not_applied'}}});
+          invalidateRestOfBatch(runId,finished);
+          return finished;
+        });
+      }
       // A retained canvas proposal can become invalid before preparation can
       // even rebuild its proof (archived target, dependent edit or active job).
       if(record(step.data)&&typeof step.data.canvasProof==='string'&&['CANVAS_EDIT_CONFLICT','CANVAS_EDIT_BLOCKED'].includes(failure)&&
@@ -1087,7 +1122,22 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
         if(request.action==='approve'&&isProjectStore(store)&&step.toolCall?.name==='mioon_project_rules_set')return {state:'completed',approvedRules:{stepId:step.id,proposalDigest:approvalDigest(step)}};
       }else if(request.action==='resolve_unknown'){
         if(!request.stepId)throw agentTaskFailure('AGENT_TASK_INVALID');const step=journal.step(request.stepId);if(step.runId!==runId||step.status!=='unknown')throw agentTaskFailure('AGENT_TASK_UNKNOWN_RESULT');
-        if(step.toolCall?.name===MIO_PROJECT_FILE_IMPORT_TOOL){
+        if(record(step.data)&&record(step.data.formatUpgrade)){
+          const outcome=toolset().recoverFormatUpgrade({projectId,runId,stepId:step.id});
+          if(outcome?.status==='applied'&&request.resolution==='accept_result'){
+            const receipt=outcome.receipt;
+            const result={status:receipt.status,actionId:receipt.actionId,affected:receipt.affected,
+              history:{position:receipt.history.position,revision:receipt.history.revision},formatUpgrade:{status:'applied'}};
+            journal.updateStep(runId,step.id,{status:'completed',result:json(result)});
+          }else if(outcome?.status==='action-rejected'||outcome?.status==='action-not-applied'&&request.resolution==='discard'){
+            const rejected=outcome.status==='action-rejected'?outcome.error
+              :{code:'UNKNOWN_NOT_APPLIED',message:'项目已升级，原剪辑操作没有生效。'};
+            const finished=journal.updateStep(runId,step.id,{status:'failed',
+              result:json({error:{...rejected,mutationOutcome:'not_applied'},formatUpgrade:{status:'upgraded'}}),
+              error:{code:rejected.code,message:rejected.message}});
+            invalidateRestOfBatch(runId,finished);
+          }else throw agentTaskFailure('AGENT_TASK_UNKNOWN_RESULT');
+        }else if(step.toolCall?.name===MIO_PROJECT_FILE_IMPORT_TOOL){
           const proof=projectImportResolution;if(!proof)throw agentTaskFailure('AGENT_TASK_UNKNOWN_RESULT');proof.assertCurrent();
           if(proof.outcome==='applied'&&request.resolution==='accept_result'){
             const result=mioProjectFileImportResultSchema.parse({registration:'reused',assetId:proof.asset.id,asset:proof.asset});

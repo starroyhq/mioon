@@ -9,7 +9,7 @@ import {projectFileError} from './errors.ts';
 import {FORMAT6_PROJECT_SCHEMA_VERSION} from './schema/databases.ts';
 
 type ProjectSchema = 'main' | 'project';
-const supports = (feature: string) => feature === TIMELINE_FPS_READER_FEATURE && process.env.MIOON_FORMAT6_DEV === '1';
+const supports = (feature: string) => feature === TIMELINE_FPS_READER_FEATURE;
 const invalid = () => projectFileError('PROJECT_INVALID', {database: 'project', reason: 'metadata'});
 
 function requirements(projectData: unknown): string[] {

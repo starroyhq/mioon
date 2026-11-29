@@ -30,12 +30,6 @@ test('a future format-6 project is rejected before open, import, copy, history a
   const token = 'synthetic-project-reader-token', dataDir = path.join(root, 'app');
   const selection = path.join(root, 'selected'), destination = path.join(root, 'destination');
   mkdirSync(selection); mkdirSync(destination);
-  const previous = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
-  t.after(() => {
-    if (previous === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previous;
-  });
   let inspect!: InspectApplication, backupAttempts = 0;
   const server = await startServer({dataDir, port: 0, token, localDraftChannel: 'development', projectFormatForTest: undefined,
     inspectApplication: observer => {inspect = observer;},

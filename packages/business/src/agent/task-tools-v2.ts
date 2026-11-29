@@ -8,7 +8,10 @@ import {publicOperationSchemas} from '../../../contracts/src/public-operations.t
 import {subjectVariantSnapshotSchema,SUBJECT_VARIANT_LIMITS} from '../../../contracts/src/subject-variants.ts';
 import {createProjectVersions} from '../project-versions/service.ts';
 import {readTimelineHeaderStorage,readTimelineStorage,timelineStorageFormat} from '../project-file/timeline-storage.ts';
-import {FORMAT6_PROJECT_SCHEMA_VERSION} from '../project-file/schema/databases.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../project-file/schema/databases.ts';
+import {confirmFormat6OnDemand, previewFormat6OnDemand, readFormat6UpgradeStatus} from '../project-file/format6-on-demand.ts';
+import type {ProjectFormatUpgradeAction, ProjectFormatUpgradePreview, ProjectFormatUpgradeStatus} from '../../../contracts/src/project-format-upgrade.ts';
+import {runTimelineFormatSync} from '../format5-format-set.ts';
 import {previsThumbnailPublicSchemas} from '../../../contracts/src/previs.ts';
 import {prepareParityThumbnail,executeParityThumbnail,executeSubjectVariantRetry} from './task-parity-actions-v2.ts';
 import {isMioCanvasCopyOperation,mioCanvasCopyOperations} from '../../../contracts/src/mio-canvas-copy.ts';
@@ -64,7 +67,7 @@ import {AGENT_TASK_GOAL_SET_PARAMETERS,normalizeAgentTaskGoals} from './task-goa
 import {taskEffectOrigin,withTaskEffectOrigin,setAgentTaskJobOriginRunner,setAgentTaskJobDispatchRecorder,setAgentTaskJobTargetGate,assertAgentTaskBindingEffect,isAgentTaskEffectBlocked} from './task-effects-v2.ts';
 import {createAgentTaskJournal} from './task-journal-v2.ts';
 import type {AgentTaskJournal} from './task-journal-v2.ts';
-import {isProjectStore} from '../project-file/store.ts';
+import {isProjectStore,timelineFpsChangeEligibilityBlock} from '../project-file/store.ts';
 import {assertProjectStore} from '../store-runtime.ts';
 import {createMioRecords,assertMioChangeFits} from './mio-records.ts';
 import {createMioJournal} from './mio-journal.ts';
@@ -275,11 +278,28 @@ export function agentTaskExplicitTargets(operation:string,input:unknown,projectI
 }
 export interface AgentTaskToolDefinition {name:string;operation:string;description:string;parameters:unknown;risk:AgentTaskTier;receipt:string;recovery:string;undo:string;unavailableReason?:string}
 interface MioSpeedPlanEvidence {readonly digest:string;readonly allocation:SequenceEditAllocation}
+interface MioFormatUpgradeEvidence {
+ readonly requestId:string;
+ readonly preview:ProjectFormatUpgradePreview;
+ readonly action:ProjectFormatUpgradeAction;
+ readonly locale?:AgentTaskLocale;
+}
+/** Known result of the original request. The project can be upgraded even
+ * when the confirmed edit itself was rejected. */
+export class MioFormatUpgradeRejection extends AppError {
+ readonly upgradeApplied:boolean;
+ readonly retryable?:boolean;
+ constructor(code:string,message:string,details:unknown,upgradeApplied:boolean,retryable?:boolean) {
+  super(code,message,409,details);
+  this.upgradeApplied=upgradeApplied;
+  this.retryable=retryable;
+ }
+}
 export interface MioSequencePreparation {readonly plan:MioSequencePlan|MioSequenceUndoPlan;readonly action:string;readonly summary?:MioSequencePlan['summary'];readonly speedPlan?:MioSpeedPlanEvidence}
 /** Loadable sequence group operations share the one bounded expansion path. */
 const MIO_SEQUENCE_WRITE_OPERATIONS:ReadonlySet<string>=new Set<string>(MIO_SEQUENCE_GROUP_OPERATIONS);
 const isMioSequenceWriteOperation=(operation:string):boolean=>MIO_SEQUENCE_WRITE_OPERATIONS.has(operation);
-export interface PreparedAgentTaskTool {projectId:string;operation:string;input:Value;risk:AgentTaskTier;targets:AgentTaskTarget[];referencedTargets?:AgentTaskTarget[];before:Snapshot;frameTransaction?:true;forceApproval?:boolean;proposal?:AgentTaskJson;projectFileImport?:ProjectAssetImportPreparation;canvas?:MioCanvasPreparation;canvasCopy?:MioCanvasCopyPreparation;sequence?:MioSequencePreparation;generatedTargets?:{kind:string;id:string}[]}
+export interface PreparedAgentTaskTool {projectId:string;operation:string;input:Value;risk:AgentTaskTier;targets:AgentTaskTarget[];referencedTargets?:AgentTaskTarget[];before:Snapshot;frameTransaction?:true;forceApproval?:boolean;proposal?:AgentTaskJson;projectFileImport?:ProjectAssetImportPreparation;canvas?:MioCanvasPreparation;canvasCopy?:MioCanvasCopyPreparation;sequence?:MioSequencePreparation;generatedTargets?:{kind:string;id:string}[];formatUpgrade?:MioFormatUpgradeEvidence}
 export interface AgentTaskToolContext {runId:string;stepId:string;requestId:string;signal?:AbortSignal;beforeEffect:()=>void;recordInside:(result:AgentTaskJson,changes?:TaskChangeInput[])=>void;appendChangesInside?:(changes:TaskChangeInput[])=>void}
 export interface AgentTaskUndoContext {requestId?:string;beforeEffect:()=>void;beforeCompensation?:()=>void;recordInside:(change:AgentTaskChange)=>void;retainInside:(change:AgentTaskChange,reason:string)=>void;expectedTargets?:AgentTaskTarget[]}
 export interface AgentTaskLocalRecovery {outcome:'not_applied';reason:'read_only'|'atomic_receipt_absent'}
@@ -418,10 +438,10 @@ function retainedCanvasDependency(store:Store,projectId:string,entries:ChangeEnt
  }
  return deleted.length>0&&hasRetainedCanvasDependency(store.db,projectId,deleted);
 }
-function mioSpeedReceiptForChange(store:Store,change:AgentTaskChange){
+function mioTimingReceiptForChange(store:Store,change:AgentTaskChange){
  if(change.operation!=='sequence.tool.timeline'||!isProjectStore(store)||change.projectId!==store.projectId)return null;
  const saved=findSequenceEditReceipt(store,change.stepId);
- return saved&&(saved.receipt.operation==='timeline.clip.setSpeed'||saved.receipt.operation==='timeline.clip.freeze')?saved:null;
+ return saved&&['timeline.clip.setSpeed','timeline.clip.freeze','timeline.fps.set'].includes(saved.receipt.operation)?saved:null;
 }
 function undoDependencies(store:Store,change:AgentTaskChange,current:Snapshot,entries:ChangeEntry[]):UndoDisposition{
  if(change.operation===MIO_PROJECT_FILE_IMPORT_OPERATION){
@@ -517,7 +537,7 @@ export function projectAgentTaskUndo(store:Store,projectId:string,changes:AgentT
    continue;
   }
   let disposition=blocked||expected.some(target=>canvasPreviewTargets.has(key(target.kind,target.id)))?'blocked':undoDisposition(store,change,current,expected,revision,claimed);
-  const speedReceipt=mioSpeedReceiptForChange(store,change);
+  const speedReceipt=mioTimingReceiptForChange(store,change);
   if(speedReceipt){
    // The actual compensation uses the sequence inverse patch. Simulate its
    // cursor for contiguous speed steps while keeping the per-target checks.
@@ -540,7 +560,7 @@ export function projectAgentTaskUndo(store:Store,projectId:string,changes:AgentT
 /** Recheck supersession within the same transaction as its journal record. */
 export function agentTaskChangeWasModified(store:Store,change:AgentTaskChange,expected:AgentTaskTarget[]):boolean{
  assertProjectStore(store);
- if(isMioCanvasOperation(change.operation)||isMioCanvasCopyOperation(change.operation)||mioSpeedReceiptForChange(store,change))return false;
+ if(isMioCanvasOperation(change.operation)||isMioCanvasCopyOperation(change.operation)||mioTimingReceiptForChange(store,change))return false;
  return undoDisposition(store,change,snapshot(store,change.projectId),expected,target=>readRevision(store,change.projectId,target.kind,target.id),target=>!!store.db.prepare(`SELECT 1 FROM ${mioTable(store.db,'claims')} WHERE projectId=? AND kind=? AND targetId=?`).get(change.projectId,target.kind,target.id))==='retain';
 }
 function canvasUndoTargets(expected:readonly AgentTaskTarget[]):Array<CanvasTarget&{revision:number}>{
@@ -654,10 +674,7 @@ import {findSequenceEditReceipt,readSequenceEditHistoryEntry} from '../format5-e
 import {readFrozenFormat5GenerationInputs} from '../format5-reference-inputs.ts';
 import type {MioSequencePlan,MioSequenceUndoPlan} from '../format5-mio-sequence.ts';
 import {explainSequenceEditFailure,MioSequencePreviewRejection,sequenceEditCommitError,SequenceEditCommitRejection} from '../format5-sequence-preview-errors.ts';
-const format6TimelineParameters=AGENT_TASK_TOOL_SCHEMAS['sequence.tool.timeline'] as {anyOf: readonly (Value & {properties: Value & {kind: {const: string}}})[]};
-const format5TimelineParameters={...format6TimelineParameters,
- anyOf:format6TimelineParameters.anyOf.filter(branch=>branch.properties.kind.const!=='fps-set')};
-export const listAgentTaskTools=(frameTransaction=false,format5=false,format6Development=false):AgentTaskToolDefinition[]=>{
+export const listAgentTaskTools=(frameTransaction=false,format5=false):AgentTaskToolDefinition[]=>{
  const definitions=listDiagnosticAgentTaskTools().filter(tool=>tool.operation!=='project.notes.set').map(tool=>{
   if(tool.name===AGENT_TASK_TOOLS_LOAD_NAME)return {...tool,parameters:format5?AGENT_TASK_FORMAT5_TOOLS_LOAD_PARAMETERS:frameTransaction?AGENT_TASK_FORMAT4_TOOLS_LOAD_PARAMETERS:AGENT_TASK_TOOLS_LOAD_PARAMETERS};
   // The scene may name a subject per mannequin/prop only in a format-5
@@ -683,7 +700,7 @@ export const listAgentTaskTools=(frameTransaction=false,format5=false,format6Dev
   {name:'mioon_sequence_reference_edit',operation:'sequence.tool.reference',description:'按需加载的格式 5 引用线动作：素材引用线连接、改角色、断开、整组排序（第一条参考图是主图）。服务器预览 envelope 后按审批提交。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.reference'],risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the sequence again; only retry the same request after an unknown result',undo:'Mio undo by actionId'},
   {name:'mioon_sequence_subject_edit',operation:'sequence.tool.subject',description:'按需加载的格式 5 主体动作：主体绑定创建/跟随锁定/断开/恢复、主体卡建卡/删卡。服务器预览 envelope 后按审批提交。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.subject'],risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the sequence again; only retry the same request after an unknown result',undo:'Mio undo by actionId'},
   {name:'mioon_sequence_previs_edit',operation:'sequence.tool.previs',description:'按需加载的格式 5 预演动作：预演节点新建、预演场景保存（人偶/道具可带主体）。服务器预览 envelope 后按审批提交。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.previs'],risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the sequence again; only retry the same request after an unknown result',undo:'Mio undo by actionId'},
-  {name:'mioon_sequence_timeline_edit',operation:'sequence.tool.timeline',description:'按需加载的格式 5 时间线动作：画幅切换、按场景切开、字幕增改删、台词增改删、轨道增改、素材入轨（assetRange 可用 asset.range.get 的 30 fps 素材范围）、分离声音、在剪辑里生成（主轨占位/其他轨游离镜头，生成每次费用确认）。已启用变速的格式 6 项目支持片段变速和定格。'+(format6Development?'剪辑的帧号按 timeline.inspect 返回的项目 fps 换算。首次添加片段或字幕前可用 fps-set 选择 24、25、30 或 60 fps。':'')+'服务器预览 envelope 后按审批提交。',parameters:format6Development?format6TimelineParameters:format5TimelineParameters,risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the sequence again; only retry the same request after an unknown result',undo:'Mio undo by actionId'},
+  {name:'mioon_sequence_timeline_edit',operation:'sequence.tool.timeline',description:'按需加载的时间线动作：画幅切换、按场景切开、字幕增改删、台词增改删、轨道增改、素材入轨（assetRange 可用 asset.range.get 的 30 fps 素材范围）、分离声音、在剪辑里生成（每次确认费用）、片段变速和定格。剪辑帧号按 timeline.inspect 的项目帧率换算。首次添加片段或字幕前可用 fps-set 选择 24、25、30 或 60 fps。旧项目首次变速、定格或改帧率需要由用户确认升级。宿主先备份并升级项目，再执行已确认的剪辑操作。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.timeline'],risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the original request and its receipts; do not repeat an unknown result',undo:'Mio undo by actionId'},
   {name:'mioon_sequence_clip_edit',operation:'sequence.tool.clip',description:'按需加载的格式 5 片段动作：变换/转场/增益/淡入淡出/颜色/音频角色/音量包络/名称、兼容素材替换、主轨片段复制成新镜头。主轨镜头替换需指定该镜头拥有或已采纳的版本。服务器预览 envelope 后按审批提交。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.clip'],risk:'local_reversible',receipt:'durable sequence receipt with impact counts',recovery:'read the sequence again; only retry the same request after an unknown result',undo:'Mio undo by actionId'},
   {name:'mioon_sequence_undo',operation:'sequence.tool.undo',description:'撤销当前 Mio 自己的一步格式 5 动作。只在本步仍是历史栈顶时生效；游标变化返回冲突，不会重复补偿。用户 Ctrl+Z 与 Mio 撤销共用逆补丁验证。',parameters:AGENT_TASK_TOOL_SCHEMAS['sequence.tool.undo'],risk:'local_reversible',receipt:'durable sequence receipt',recovery:'read sequence/history again',undo:'unavailable'});
   // FR-G: one format-5 clip's current sound becomes a new project audio asset.
@@ -737,23 +754,22 @@ function withoutMockGeneration(tool:AgentTaskToolDefinition):AgentTaskToolDefini
  return tool;
 }
 
-export function listAgentTaskToolsForChannel(mockAllowed:boolean,{diagnostic=false,frameTransaction=false,format5=false,format6Development=false}:{diagnostic?:boolean;frameTransaction?:boolean;format5?:boolean;format6Development?:boolean}={}):AgentTaskToolDefinition[]{
- const tools=diagnostic?listDiagnosticAgentTaskTools():listAgentTaskTools(frameTransaction,format5,format6Development);
+export function listAgentTaskToolsForChannel(mockAllowed:boolean,{diagnostic=false,frameTransaction=false,format5=false}:{diagnostic?:boolean;frameTransaction?:boolean;format5?:boolean}={}):AgentTaskToolDefinition[]{
+ const tools=diagnostic?listDiagnosticAgentTaskTools():listAgentTaskTools(frameTransaction,format5);
  return mockAllowed?tools:tools.map(withoutMockGeneration);
 }
 
-export function createAgentTaskTools({store,services,policyStore=testProjectAppLibrary(store)?.agentPolicy,journal:injectedJournal,rules:injectedRules,projectMedia,projectImport}:{store:Store;rules?:MioProjectRules;projectMedia?:MioProjectMediaPort;projectImport?:MioProjectImportPort;services:OrdinaryServices;policyStore?:AgentPolicyStore;journal?:AgentTaskJournal}){
+export function createAgentTaskTools({store,services,policyStore=testProjectAppLibrary(store)?.agentPolicy,journal:injectedJournal,rules:injectedRules,projectMedia,projectImport,withFormatUpgrade}:{store:Store;rules?:MioProjectRules;projectMedia?:MioProjectMediaPort;projectImport?:MioProjectImportPort;services:OrdinaryServices;policyStore?:AgentPolicyStore;journal?:AgentTaskJournal;withFormatUpgrade?:<T>(run:()=>T)=>T}){
  assertProjectStore(store);
  const frameProject=usesTimelineFrameTransaction(store.db);
  const format5=isFormat5Project(store);
- const format6Development=format5&&process.env.MIOON_FORMAT6_DEV==='1'&&timelineStorageFormat(store.db,'project')===FORMAT6_PROJECT_SCHEMA_VERSION;
  const canvasCopy=frameProject&&isProjectStore(store)?createMioCanvasCopy(store):null;
  const catalogProfile=format5?'format5':frameProject?'format4':'native';
  const {generationAvailability}=services;
- const list=()=>listAgentTaskToolsForChannel(generationAvailability.mockAllowed,{frameTransaction:frameProject,format5,format6Development});
+ const list=()=>listAgentTaskToolsForChannel(generationAvailability.mockAllowed,{frameTransaction:frameProject,format5});
  const diagnosticList=()=>{const base=listAgentTaskToolsForChannel(generationAvailability.mockAllowed,{diagnostic:true});
   if(!format5)return base;
-  const sequenceOnly=listAgentTaskTools(false,true,format6Development).filter(tool=>['sequence.tool.edit','sequence.tool.undo',
+  const sequenceOnly=listAgentTaskTools(false,true).filter(tool=>['sequence.tool.edit','sequence.tool.undo',
     ...MIO_SEQUENCE_GROUP_OPERATIONS.filter(operation=>operation!=='sequence.tool.edit'),
     'sequence.inspect','sequence.board.get','sequence.generation-inputs.get'].includes(tool.operation));
   return [...base,...sequenceOnly];};
@@ -900,6 +916,7 @@ export function createAgentTaskTools({store,services,policyStore=testProjectAppL
   function prepareMioSequence(operation:MioSequenceGroupOperation|'sequence.tool.undo',projectId:string,input:unknown,
    locale?:AgentTaskLocale,stepId?:string,retainedSpeedPlan?:unknown):PreparedAgentTaskTool{
   if(!format5||!isProjectStore(store))fail('AGENT_TASK_TOOL_FORBIDDEN','格式 5 序列工具只用于当前格式 5 项目');
+  if(projectId!==store.projectId)fail('AGENT_TASK_INVALID_TARGET','剪辑操作不属于当前项目');
   const before=snapshot(store,projectId);
   const targets:AgentTaskTarget[]=[];
   // Sequence endpoints share a board ID space, but shot and node revisions
@@ -955,6 +972,23 @@ export function createAgentTaskTools({store,services,policyStore=testProjectAppL
    if(action.kind==='previs-scene-set')add('node',action.nodeId);
    if(action.kind==='generate'&&action.placement.kind==='main'&&action.placement.beforeClipId)add('timeline_clip',action.placement.beforeClipId);
    const speed=action.kind==='clip-speed'||action.kind==='freeze-frame';
+   const needsFormatUpgrade=(speed||action.kind==='fps-set')&&timelineStorageFormat(store.db,'project')===FORMAT5_PROJECT_SCHEMA_VERSION;
+   const requestId=((speed||needsFormatUpgrade||action.kind==='copy-as-new-shot')&&stepId) || randomUUID();
+   let formatUpgrade:MioFormatUpgradeEvidence|undefined;
+   if(needsFormatUpgrade){
+    const preview=previewFormat6OnDemand(store);
+    if(!preview)fail('AGENT_TASK_STATE_CONFLICT','无法核对当前项目的升级预览');
+    if(action.kind==='fps-set'){
+     const reason=timelineFpsChangeEligibilityBlock(store,'edit');
+     if(reason)throw new MioSequencePreviewRejection('TIMELINE_FPS_LOCKED','此时间线的帧率已固定。',409,{reason});
+     if(before[key('timeline',projectId)]?.value.fps===action.fps)
+      throw new MioSequencePreviewRejection('SEQUENCE_EDIT_NOOP','时间线已使用此帧率。',409,{});
+     formatUpgrade={requestId,preview,action:{kind:'timeline-fps',fps:action.fps},...(locale?{locale}:{})};
+     return {projectId,operation,input:parsed.data as unknown as Value,risk:'local_reversible',targets,before,
+      forceApproval:true,formatUpgrade};
+    }
+    if(speed)formatUpgrade={requestId,preview,action,...(locale?{locale}:{})};
+   }
    let allocation:SequenceEditAllocation|undefined;
    if(speed&&retainedSpeedPlan!==undefined){
     const retained=sequenceEditAllocationSchema.safeParse(object(retainedSpeedPlan)?retainedSpeedPlan.allocation:undefined);
@@ -962,9 +996,8 @@ export function createAgentTaskTools({store,services,policyStore=testProjectAppL
     allocation=retained.data;
    }
    // Speed and copy keep the same identity during the initial preview and approval.
-   const requestId=(speed||action.kind==='copy-as-new-shot')&&stepId?stepId:randomUUID();
    const plan=previewMioSequenceAction(store,projectId,requestId,action,{origin:'mio',locale,
-    ...(speed?{speedStep:{actionId:requestId,allocation}}:{})});
+    ...(speed?{speedStep:{actionId:requestId,allocation}}:{}),...(formatUpgrade?{forFormatUpgrade:true}:{})});
    // A generate action creates a shot and a placeholder clip inside this same
    // step. They have no pre-edit target row, so record their identities for the
    // runtime to resolve after the effect; the job target gate then sees them.
@@ -998,6 +1031,7 @@ export function createAgentTaskTools({store,services,policyStore=testProjectAppL
    return {projectId,operation,input:parsed.data as unknown as Value,risk,targets,before,
      ...(forceApproval?{forceApproval:true}:{}),sequence:{plan,action:action.kind,summary:plan.summary,
       ...(speed?{speedPlan:{digest:plan.planDigest,allocation:plan.envelope.allocation}}:{})},
+     ...(formatUpgrade?{formatUpgrade}:{}),
      ...(generatedTargets.length?{generatedTargets}:{})};
   }
   const parsed=mioSequenceEditSchemas['sequence.tool.undo'].safeParse(input);
@@ -1222,7 +1256,90 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
   if(proof.input.projectId!==prepared.projectId||proof.input.requestId!==context.requestId)fail('AGENT_TASK_INVALID_TARGET','导入查证必须使用原步骤请求');
   return projectImport.lookup(proof,context);
  }
+ function executeFormatUpgrade(prepared:PreparedAgentTaskTool,context:AgentTaskToolContext){
+  const upgrade=prepared.formatUpgrade;
+  if(!upgrade||!withFormatUpgrade||!isProjectStore(store)||store.projectId!==prepared.projectId)
+   fail('AGENT_TASK_TOOL_FORBIDDEN','当前项目无法由 Mio 确认升级');
+  const projectStore=store;
+  const step=journal.step(context.stepId);
+  if(step.runId!==context.runId||step.status!=='dispatch_started'||context.requestId!==step.id
+   ||upgrade.requestId!==step.id||!object(step.data)||!isDeepStrictEqual(step.data.formatUpgrade,upgrade))
+   fail('AGENT_TASK_STATE_CONFLICT','项目升级缺少原步骤的确认');
+  context.beforeEffect();
+  context.signal?.throwIfAborted();
+  services.assertMutationAllowed();
+  let recorded=false;
+  let outcome:ProjectFormatUpgradeStatus;
+  try {
+   outcome=withFormatUpgrade(()=>confirmFormat6OnDemand(projectStore,{
+    projectId:prepared.projectId,requestId:upgrade.requestId,preview:upgrade.preview,action:upgrade.action,
+   },(action,requestId)=>{
+    context.beforeEffect();
+    context.signal?.throwIfAborted();
+    const fps=action.kind==='timeline-fps';
+    const approved=prepared.sequence?.speedPlan;
+    const plan=previewMioSequenceAction(projectStore,prepared.projectId,requestId,
+     fps?{kind:'fps-set',fps:action.fps}:action,{locale:upgrade.locale,
+      ...(fps?{formatStepId:step.id}:{speedStep:{actionId:step.id,allocation:approved?.allocation}})});
+    if(!fps){
+     const before=prepared.sequence?.plan as MioSequencePlan|undefined;
+     if(!approved||!before||!isDeepStrictEqual(plan.envelope.allocation,approved.allocation)
+      ||!isDeepStrictEqual(plan.envelope.impact,before.envelope.impact)
+      ||!isDeepStrictEqual(plan.envelope.baseline.targets,before.envelope.baseline.targets))
+      throw new AppError('SEQUENCE_EDIT_REVISION_CONFLICT','剪辑范围已经变化，请重新读取后再试。',409);
+    }
+    const recordReceiptInside=(receipt:SequenceEditReceipt):void=>{
+     const pending=journal.step(context.stepId);
+     journal.updateStep(context.runId,context.stepId,{data:{...(object(pending.data)?pending.data:{}),
+      upgradedEditDigest:receipt.inputDigest}});
+     const result=json({action:fps?'fps-set':action.kind,status:receipt.status,actionId:receipt.actionId,
+      affected:receipt.affected,history:{position:receipt.history.position,revision:receipt.history.revision},
+      ...(plan.summary.speed?{speed:plan.summary.speed}:{}),formatUpgrade:{status:'applied'}});
+     const after=snapshot(projectStore,prepared.projectId);
+     // The first non-default clock admits a reader requirement permanently.
+     // The reversible audit delta belongs only to the actual timeline edit.
+     const projectKey=key('project',prepared.projectId),project=after[projectKey];
+     if(fps&&project){
+      const readerFeatures=prepared.before[projectKey]?.value.requiredReaderFeatures;
+      if(readerFeatures===undefined)delete project.value.requiredReaderFeatures;
+      else project.value.requiredReaderFeatures=readerFeatures;
+     }
+     context.recordInside(result,changes(prepared,after));
+     recorded=true;
+    };
+    if(fps){
+     const result=runTimelineFormatSync(projectStore,plan.envelope,{recordReceiptInside});
+     if(!result.ok)throw sequenceEditCommitError(result,'帧率修改没有完成。',upgrade.locale);
+     return result.receipt;
+    }
+    return commitMioSequenceAction(projectStore,plan,{locale:upgrade.locale,recordSpeedReceiptInside:recordReceiptInside});
+   }));
+  }catch(error){
+   // A lost outer acknowledgement cannot invalidate the original sequence
+   // receipt and Mio completion committed together inside its transaction.
+   if(recorded){
+    const saved=journal.step(context.stepId);
+    if(saved.status==='completed'&&saved.result!==undefined)return {result:saved.result,changes:[],recorded:true};
+   }
+   if(error instanceof AppError&&error.code==='PROJECT_FORMAT_UPGRADE_FAILED')
+    throw new MioFormatUpgradeRejection(error.code,error.message,projectResult(error.details),false);
+   if(error instanceof AppError&&error.code==='PROJECT_FORMAT_UPGRADE_REQUIRED')
+    throw new MioFormatUpgradeRejection(error.code,'项目在确认后有改动，请重新读取后再试。',{},false);
+   throw error;
+  }
+  if(outcome.status==='action-rejected'){
+   const {code,message,details,retryable}=outcome.error;
+   throw new MioFormatUpgradeRejection(code,message,projectResult(details??{}),true,retryable);
+  }
+  if(outcome.status==='action-not-applied')
+   throw new MioFormatUpgradeRejection('UNKNOWN_NOT_APPLIED','项目已升级，原剪辑操作没有生效。',{},true);
+  const saved=journal.step(context.stepId);
+  if(outcome.status!=='applied'||saved.status!=='completed'||saved.result===undefined)
+   fail('AGENT_TASK_UNKNOWN_RESULT','项目升级或原剪辑操作需要查证');
+  return {result:saved.result,changes:[],recorded:true};
+ }
  async function execute(prepared:PreparedAgentTaskTool,context:AgentTaskToolContext):Promise<{result:AgentTaskJson;changes:TaskChangeInput[];recorded:boolean}>{
+  if(prepared.formatUpgrade)return executeFormatUpgrade(prepared,context);
   if(isMioFcpExportOperation(prepared.operation)&&(!format5||!isProjectStore(store)||store.projectId!==prepared.projectId))fail('AGENT_TASK_TOOL_FORBIDDEN','Final Cut Pro 导出只用于当前格式 5 项目');
   if(prepared.sequence){
    if(!format5||!isProjectStore(store)||store.projectId!==prepared.projectId)fail('AGENT_TASK_TOOL_FORBIDDEN','格式 5 序列工具只用于当前格式 5 项目');
@@ -1544,9 +1661,21 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
   return ['succeeded','failed','cancelled','cancelled_before_dispatch','cancelled_before_start'].includes(String(state))?projectResult(value):null;
  }
  function recoverWait(prepared:PreparedAgentTaskTool):AgentTaskJson|null{if(prepared.operation!=='task.wait')fail('AGENT_TASK_INVALID_TOOL','此步骤不是等待任务');return readWaitResult(prepared.projectId,prepared.input);}
+ function recoverFormatUpgrade(input:{projectId:string;runId:string;stepId:string}):ProjectFormatUpgradeStatus|null{
+  const step=journal.step(input.stepId);
+  if(!isProjectStore(store)||store.projectId!==input.projectId||step.runId!==input.runId||step.status!=='unknown'
+   ||!object(step.data)||!object(step.data.formatUpgrade)||step.data.formatUpgrade.requestId!==step.id||
+   step.toolCall?.name!=='mioon_sequence_timeline_edit')return null;
+  const outcome=readFormat6UpgradeStatus(store,step.id);
+  if(outcome.status!=='action-rejected')return outcome;
+  const details=projectResult(outcome.error.details);
+  return {...outcome,error:{code:outcome.error.code,message:outcome.error.message,
+   ...(object(details)?{details}:{}),...(outcome.error.retryable===undefined?{}:{retryable:outcome.error.retryable})}};
+ }
  function recoverLocalUnknown(input:{projectId:string;runId:string;stepId:string;requestId:string}):AgentTaskLocalRecovery|null{
   const run=journal.run(input.runId),step=journal.step(input.stepId);
   if(input.requestId!==step.id||run.projectId!==input.projectId||step.runId!==run.id||step.status!=='unknown'||step.result!==undefined||!step.toolCall)return null;
+  if(object(step.data)&&object(step.data.formatUpgrade))return null;
   // A dispatched step already has a validated name and tier. Its proof uses
   // the original request, even if the former targets are no longer live.
   const toolCall=step.toolCall,tool=list().find(item=>item.name===toolCall.name);
@@ -1644,13 +1773,16 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
    context.beforeEffect();const current=snapshot(store,change.projectId),expected=context.expectedTargets??agentTaskUndoTargets(change,new Map());
    if(!frameDependenciesMatch(change,current,expected))fail('AGENT_TASK_TARGET_CHANGED','画框依赖的片段或字幕已变化');
    for(const target of expected){if(readRevision(store,change.projectId,target.kind,target.id)!==target.revision)fail('AGENT_TASK_TARGET_CHANGED','目标在此项变化后已被修改');if(db.prepare(`SELECT 1 FROM ${mioTable(db,'claims')} WHERE projectId=? AND kind=? AND targetId=?`).get(change.projectId,target.kind,target.id))fail('AGENT_TASK_TARGET_CLAIMED','目标仍有未保存草稿');}
-   const speedReceipt=mioSpeedReceiptForChange(store,change);
+   const speedReceipt=mioTimingReceiptForChange(store,change);
    if(speedReceipt&&isProjectStore(store)){
     const source=journal.step(change.stepId);
-    if(source.runId!==change.runId||source.status!=='completed'||!object(source.data)||!object(source.data.speedPlan)||
+    const evidence=object(source.data)?source.data:undefined;
+    const digest=evidence&&object(evidence.formatUpgrade)?evidence.upgradedEditDigest
+      :evidence&&object(evidence.speedPlan)?evidence.speedPlan.digest:undefined;
+    if(source.runId!==change.runId||source.status!=='completed'||
        speedReceipt.receipt.status!=='applied'||speedReceipt.receipt.actionId!==change.stepId||
-       speedReceipt.inputDigest!==source.data.speedPlan.digest)
-     fail('AGENT_TASK_NOT_REVERSIBLE','无法核对原变速步骤的编辑回执');
+       speedReceipt.inputDigest!==digest)
+     fail('AGENT_TASK_NOT_REVERSIBLE','无法核对原步骤的剪辑回执');
     const requestId=`mio-speed-undo-${createHash('sha256').update(JSON.stringify([context.requestId??randomUUID(),change.stepId])).digest('hex')}`;
     const plan=prepareMioSequenceUndo(store,change.projectId,requestId,speedReceipt.receipt.actionId);
     context.beforeCompensation?.();
@@ -1719,6 +1851,6 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
   db.prepare(`UPDATE ${table} SET ${fields.map(field=>`"${field}"=?`).join(',')} WHERE ${descriptor.id}=? AND projectId=?`).run(...values,identity.id,projectId);
  }
 
- return {list,diagnosticList,generationServiceIssue,prepare,prepareProjectFileImport,lookupProjectFileImport,parameterFeedback,execute,undo,stageImport,wait:waitTask,recoverWait,recoverLocalUnknown,currentTargets,snapshot:(projectId:string)=>snapshot(store,projectId),dispose:()=>{canvasCopy?.dispose();removeObserver();removeFence();removeJobOrigins();removeDispatchRecorder();removeTargetGate();}};
+ return {list,diagnosticList,generationServiceIssue,prepare,prepareProjectFileImport,lookupProjectFileImport,parameterFeedback,execute,undo,stageImport,wait:waitTask,recoverWait,recoverLocalUnknown,recoverFormatUpgrade,currentTargets,snapshot:(projectId:string)=>snapshot(store,projectId),dispose:()=>{canvasCopy?.dispose();removeObserver();removeFence();removeJobOrigins();removeDispatchRecorder();removeTargetGate();}};
 }
 export type AgentTaskTools=ReturnType<typeof createAgentTaskTools>;

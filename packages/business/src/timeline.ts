@@ -225,13 +225,13 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   assertProjectStore(store);
   return put('timelines',newTimeline(projectId)) as TimelineRecord;
  }
- function read(projectId: string): TimelineRecord & {capabilities?:{speed:boolean}} {
+ function read(projectId: string): TimelineRecord & {capabilities?:{speed:boolean;speedRequiresUpgrade?:true}} {
   const timeline=ensure(projectId);
   const format=timelineStorageFormat(db,timelineStorageSchema(db));
   // Keep the released timeline record identical across legacy reads, writes
   // and replay; the newer editing surface owns the native capabilities field.
   return isSequenceProjectFormat(format)
-    ? {...timeline,capabilities:{speed:format===FORMAT6_PROJECT_SCHEMA_VERSION}}
+    ? {...timeline,capabilities:format===FORMAT6_PROJECT_SCHEMA_VERSION ? {speed:true} : {speed:false,speedRequiresUpgrade:true}}
     : timeline;
  }
  function newTimeline(projectId: string,preset: TimelinePreset=timelineOutputPreset(DEFAULT_TIMELINE_OUTPUT_PRESET) as TimelinePreset): TimelineRecord{
@@ -449,7 +449,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
     return JSON.parse(String(previous.response));
    }
    const frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);
-   if(process.env.MIOON_FORMAT6_DEV==='1'&&input.preflightSnapshotHash!==undefined&&
+   if(input.preflightSnapshotHash!==undefined&&
       timelineStorageFormat(db,timelineStorageSchema(db))===FORMAT6_PROJECT_SCHEMA_VERSION&&hash(frozen)!==input.preflightSnapshotHash)
     throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409);
    const createdAt=now();

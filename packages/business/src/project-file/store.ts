@@ -54,9 +54,13 @@ function hasTimelineContent(store: ProjectStore): boolean {
 }
 
 export function format6TimelineFpsChangeBlock(store: ProjectStore, mode: TimelineFpsChangeMode): TimelineFpsLockReason | 'FORMAT_REQUIRED' | undefined {
-  if (process.env.MIOON_FORMAT6_DEV !== '1' || store.db.prepare('PRAGMA project.user_version').get()?.user_version !== FORMAT6_PROJECT_SCHEMA_VERSION) {
+  if (store.db.prepare('PRAGMA project.user_version').get()?.user_version !== FORMAT6_PROJECT_SCHEMA_VERSION) {
     return 'FORMAT_REQUIRED';
   }
+  return timelineFpsChangeEligibilityBlock(store, mode);
+}
+
+export function timelineFpsChangeEligibilityBlock(store: ProjectStore, mode: TimelineFpsChangeMode): TimelineFpsLockReason | undefined {
   if (hasTimelineContent(store)) return 'TIMELINE_NOT_EMPTY';
   // Clip and cue revision rows survive normal removal and undo.
   if (mode === 'edit' && store.db.prepare(`SELECT 1 FROM project.agent_task_target_revisions_v2
@@ -77,7 +81,7 @@ export function format6TimelineFpsChangeBlock(store: ProjectStore, mode: Timelin
 export function assertFormat6TimelineFpsEditable(store: ProjectStore, mode: TimelineFpsChangeMode = 'edit'): void {
   const reason = format6TimelineFpsChangeBlock(store, mode);
   if (reason === 'FORMAT_REQUIRED') {
-    throw new AppError('SEQUENCE_EDIT_CONTRACT_INVALID', '修改帧率只适用于启用开发开关的格式 6 项目。', 409, {reason});
+    throw new AppError('SEQUENCE_EDIT_CONTRACT_INVALID', '修改帧率需要升级项目格式。', 409, {reason});
   }
   if (reason) timelineFpsLocked(reason);
 }

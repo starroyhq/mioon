@@ -15,6 +15,7 @@ export const projectEntryControlErrorSchema = z.object({
       'updateActivity', 'inspectCopy', 'observeSource', 'observeFormat', 'readOnlyFormat',
       'capabilities', 'mediaRelinkCandidate', 'mediaRelinkPreview', 'mediaRelinkApply',
       'mediaRelinkDiscard', 'fcpChooseDestination', 'fcpCompletedBundle',
+      'confirmFormatUpgrade', 'formatUpgradeStatus',
     ]).optional(),
     database: z.enum(['project', 'history', 'cache']).optional(),
     reason: z.string().max(100).optional(),
@@ -22,5 +23,7 @@ export const projectEntryControlErrorSchema = z.object({
     formatVersion: z.number().int().positive().optional(),
     supportedFormatVersion: z.number().int().positive().optional(),
     formatUpgrade: projectFormatUpgradePreviewSchema.optional(),
+    requiredBytes: z.number().int().safe().nonnegative().optional(),
+    availableBytes: z.number().int().safe().nonnegative().optional(),
   }).strict(),
 }).strict();

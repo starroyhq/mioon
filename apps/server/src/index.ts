@@ -19,13 +19,16 @@ import {mediaExecutable} from '@mioon/business/media-environment';
 import {inspectMediaTools} from '@mioon/business/media-tool-diagnostics';
 import {run as runMedia} from '@mioon/business/media-runtime';
 import {acquireWorkspaceLock} from '@mioon/business/workspace-lock';
-import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION,
+import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION,
   openProjectStore, projectReadFormatOptions, recoverProjectFile} from '@mioon/business/project-file/index';
 import type {Format4Options, ProjectFileFormat} from '@mioon/business/project-file/index';
 import {createProviderCatalog} from '@mioon/business/provider-registry';
 import {listImageProfiles} from '@mioon/business/images';
 import {AppError} from '@mioon/contracts';
 import {projectFormatUpgradeInputSchema} from '../../../packages/contracts/src/project-format-upgrade.ts';
+import {isProjectFormatUpgradePublicOperation, projectFormatUpgradePublicSchemas, projectFormatUpgradeOperation}
+  from '../../../packages/contracts/src/project-format-upgrade-public.ts';
+import {confirmFormat6OnDemand, readFormat6UpgradeStatus} from '../../../packages/business/src/project-file/format6-on-demand.ts';
 import {readPrivateFile, writePrivateFileAtomic, validateManagedFile, validatePrivateDirectory} from '@mioon/contracts/private-storage';
 import {calculateWorkspaceScope} from '../../../packages/contracts/src/workspace-scope.ts';
 import type {ProjectEntryControlPort} from '../../../packages/contracts/src/project-entry-native.ts';
@@ -52,7 +55,7 @@ import {bindProjectNativeAudio} from './project-host/native-audio.ts';
 import {composeApplicationRuntime} from './application-runtime.ts';
 import {createApplicationRpc} from './application-rpc.ts';
 import {createInitializedProject} from './project-host/create-project.ts';
-import {createProjectEntries} from './project-entries.ts';
+import {assertFormatUpgradeWindow, createProjectEntries, projectFormatUpgradeInUse} from './project-entries.ts';
 import type {ProjectRuntimeOptions} from './project-runtime.ts';
 import {createNodeProjectCatalogClient} from './project-catalog-client.ts';
 import type {ProjectCatalogClient} from './project-catalog-client.ts';
@@ -136,9 +139,9 @@ export interface ServerOptions {
   /** In-process shutdown fixture only; the default still performs the real
    * SQLite backup/copy. No request or environment can select this port. */
   projectBackupCopyForTest?: Parameters<typeof createProjectBackups>[0]['copy'];
-  /** Trusted test host target for fixed legacy fixtures; production always
-   * creates and upgrades to the current format. */
-  projectFormatForTest?: Exclude<ProjectFileFormat, typeof FORMAT6_PROJECT_SCHEMA_VERSION>;
+  /** Trusted test host target for fixed legacy fixtures. New projects use
+   * the release default unless this option is explicitly set. */
+  projectFormatForTest?: ProjectFileFormat;
   projectCopyBoundaryForTest?: Parameters<typeof createProjectCopies>[0]['onBoundary'];
   projectCopyActionBoundaryForTest?: Parameters<typeof createProjectCopies>[0]['onActionBoundary'];
   /** Main-owned OS trash and window admission, never supplied by HTTP/env. */
@@ -225,11 +228,10 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerIn
     const backgroundTasks = background;
     const backgroundHttp = createBackgroundTaskHttp(backgroundTasks);
     const assertProjectFile = createApplicationFileGuard(directories);
-    const format6Development = channel === 'development' && process.env.MIOON_FORMAT6_DEV === '1';
-    const targetFormat: ProjectFileFormat = options.projectFormatForTest ??
-      (format6Development ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION);
+    const targetFormat: ProjectFileFormat = options.projectFormatForTest ?? FORMAT6_PROJECT_SCHEMA_VERSION;
     const format4: Format4Options | undefined = targetFormat === FORMAT4_PROJECT_SCHEMA_VERSION ? {} : undefined;
     const readFormat = projectReadFormatOptions(targetFormat, format4);
+    const assertUpgradeMutationAllowed = createProjectServiceApplication(appLibrary, shutdown.signal).assertMutationAllowed;
     const backups = createProjectBackups({directories, registry: library.registry, identity: library.projectFileIdentity, assertProjectFile, outsidePaths: library.outsidePaths, copy: options.projectBackupCopyForTest, targetFormat});
     drainBackups = backups.drain;
     manager = createProjectHostManager({directories, registry: library.registry, identity: library.projectFileIdentity, taskIndex: library.taskIndex,
@@ -248,7 +250,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerIn
       openStore: options => { assertProjectFile(options.projectFile); return openProjectStore(options); },
       maintenance: {recoverProjectFile: file => { assertProjectFile(file); return recoverProjectFile(file, format4 ? {deferLegacyRecovery: true} : readFormat); }},
       recoverySnapshot: recover => assertProjectFile.withSnapshot(recover),
-      factory: async context => { const runtime = await composeHostedProject(context, appLibrary, app, options, selfPort, listeningPort, editingWindows); opened.set(context.projectId, runtime); return runtime; },
+      factory: async context => {
+        const withFormatUpgrade = <T>(run: () => T): T => {
+          context.signal.throwIfAborted();
+          if (targetFormat !== FORMAT6_PROJECT_SCHEMA_VERSION) throw new AppError('PROJECT_UPGRADE_UNAVAILABLE', '当前无法升级项目格式。', 409);
+          assertFormatUpgradeWindow(manager!, context.projectId, 1);
+          assertUpgradeMutationAllowed();
+          return run();
+        };
+        const runtime = await composeHostedProject(context, appLibrary, app, options, selfPort, listeningPort, editingWindows, withFormatUpgrade);
+        opened.set(context.projectId, runtime);
+        return runtime;
+      },
       onEvent: event => { try {backgroundTasks.onHostEvent(event);} finally {
         if ((event.type === 'closed' || event.type === 'open-failed') && event.projectId !== null) opened.delete(event.projectId);
       } },
@@ -274,7 +287,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerIn
     });
     if (token === undefined) { token = randomBytes(32).toString('hex'); writePrivateFileAtomic(tokenFile, token, {root, maxBytes: 4098, replace: false}); }
     const createProject = createInitializedProject({manager, registry: appLibrary.registry, directories,
-      identity: appLibrary.projectFileIdentity, assertProjectFile, format4, targetFormat, format6Development});
+      identity: appLibrary.projectFileIdentity, assertProjectFile, format4, targetFormat});
     const refreshSummaries = (): void => {
       for (const [id, runtime] of opened) {
         // A closing runtime can remain indexed while findMoved awaits I/O,
@@ -320,6 +333,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerIn
         return withNativeMedia(input.projectId,options,(port,fence)=>port.discard(input,fence));},
     };
     const projectEntries = createProjectEntries({manager, registry: appLibrary.registry, projectsDir: directories.projectsDir, copies, trash, assertProjectFile, nativeRelink, targetFormat, catalogClient,
+      assertUpgradeMutationAllowed,
       nativeFcpExportFor: runtime => runtime.project.services.fcpExport,
       catalogTimeoutMs: options.projectCatalogTimeoutMsForTest,
       updateActivity: () => {
@@ -411,6 +425,35 @@ export async function startServer(options: ServerOptions = {}): Promise<ServerIn
               throw new AppError('UNKNOWN_OPERATION', '未知操作', 404);
             }
             if (isLocalRecordOperation(field(rpcBody, 'operation'))) throw new AppError('VALIDATION_ERROR', '本机记录操作需要应用地址 /api/rpc', 400);
+            const operation = field(rpcBody, 'operation');
+            if (typeof operation === 'string' && isProjectFormatUpgradePublicOperation(operation)) {
+              const input = field(rpcBody, 'input');
+              const confirmation = operation === projectFormatUpgradeOperation
+                ? projectFormatUpgradePublicSchemas[operation].safeParse(input) : undefined;
+              const result = confirmation ?? projectFormatUpgradePublicSchemas[operation].safeParse(input);
+              if (!result.success) throw new AppError('VALIDATION_ERROR', '项目格式请求参数无效。', 400);
+              if (result.data.projectId !== route.projectId) throw projectIdMismatch(route.projectId);
+              if (!readFormat?.allowFormat6) throw new AppError('PROJECT_UPGRADE_UNAVAILABLE', '当前无法升级项目格式。', 409);
+              const lease = await projects.acquire(route.projectId, 'request').catch(error => {
+                if (error instanceof AppError && (error.code === 'PROJECT_LOCKED'
+                    || error.code === 'PROJECT_UNAVAILABLE' && field(error.details, 'reason') === 'PROJECT_LOCKED')) {
+                  throw projectFormatUpgradeInUse();
+                }
+                throw error;
+              });
+              try {
+                checkpoint(lease.signal);
+                if (lease.host.recovery) throw new AppError('PROJECT_HISTORY_DIVERGED', '请先处理本机记录。', 409);
+                const current = readFormat6UpgradeStatus(lease.host.store, result.data.requestId);
+                if (!confirmation?.success) return json(res, 200, {ok: true, data: current});
+                if (current.status === 'unknown') {
+                  assertFormatUpgradeWindow(projects, route.projectId, 0);
+                  assertUpgradeMutationAllowed();
+                }
+                const {confirm: _confirm, ...confirmed} = confirmation.data;
+                return json(res, 200, {ok: true, data: confirmFormat6OnDemand(lease.host.store, confirmed)});
+              } finally { lease.release(); }
+            }
           }
           const lease = await projects.acquire(route.projectId, 'request');
           activeProjectId = route.projectId;

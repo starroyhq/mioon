@@ -24,15 +24,11 @@ for (const format of [5, 6] as const) test(`format ${format} reads completed dir
   skip: format === 6 && !('FORMAT6_PROJECT_SCHEMA_VERSION' in projectFormats) ? 'Format 6 is not in this release branch' : false,
 }, async t => {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-mio-undo-readback-'));
-  const previousFormat6 = process.env.MIOON_FORMAT6_DEV;
-  if (format === 6) process.env.MIOON_FORMAT6_DEV = '1';
   const settings = await createTestAgentSettings({persistence: {load: async () => null, save: async () => {}}});
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   t.after(async () => {
     await server?.close();
     await settings.close();
-    if (previousFormat6 === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previousFormat6;
     await rm(root, {recursive: true, force: true});
   });
   await putTestAgentConfiguration(settings, {

@@ -12,8 +12,9 @@ import {readFormat5TimelineRecord} from '../packages/business/src/project-file/f
 import {FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createProjectStore, type ProjectStore} from '../packages/business/src/project-file/store.ts';
 import {createProjectVersions} from '../packages/business/src/project-versions/service.ts';
+import {projectFormatUpgradeFromError} from '../packages/contracts/src/project-format-upgrade.ts';
 import type {Format5Timeline} from '../packages/contracts/src/project-format5.ts';
-import {PROJECT_READER_UPDATE_REQUIRED, TIMELINE_FPS_READER_FEATURE} from '../packages/contracts/src/project-reader-requirements.ts';
+import {TIMELINE_FPS_READER_FEATURE} from '../packages/contracts/src/project-reader-requirements.ts';
 import type {SequenceEditHistoryView, SequenceEditReceipt} from '../packages/contracts/src/sequence-edit.ts';
 import type {TimelineFps} from '../packages/contracts/src/timeline-fps.ts';
 
@@ -26,9 +27,6 @@ function timeline(store: ProjectStore): Format5Timeline {
 }
 
 function fixture(t: test.TestContext, format: 5 | 6 = 6) {
-  const gate = 'MIOON_FORMAT6_DEV';
-  const prior = process.env[gate];
-  process.env[gate] = '1';
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-fps-edit-'));
   const projectFile = path.join(root, 'project.mioon');
   const projectId = randomUUID(), timelineId = randomUUID(), filmId = randomUUID(), trackId = randomUUID();
@@ -38,8 +36,6 @@ function fixture(t: test.TestContext, format: 5 | 6 = 6) {
   t.after(() => {
     store.close();
     rmSync(root, {recursive: true, force: true});
-    if (prior === undefined) delete process.env[gate];
-    else process.env[gate] = prior;
   });
   const initial: Format5Timeline = {
     id: timelineId, projectId, revision: 1, width: 1080, height: 1920, fps: 30, durationFrames: 0, createdAt: at, updatedAt: at,
@@ -133,25 +129,26 @@ test('crossing 30 fps via history retains reader requirements, including after s
   assert.deepEqual(restored.appliedChanges.find(change => change.table === 'projects'), projectChange);
   assert.deepEqual(requirements(), [TIMELINE_FPS_READER_FEATURE]);
   store.close();
-  delete process.env.MIOON_FORMAT6_DEV;
-  assert.throws(() => inspectProjectFormatReadOnly(projectFile, {allowFormat6: true}), {code: PROJECT_READER_UPDATE_REQUIRED});
+  assert.throws(() => inspectProjectFormatReadOnly(projectFile), {code: 'PROJECT_FORMAT_NEWER'});
 });
 
-test('clock changes use the development flag and format-6 storage even for an empty 30 fps project', t => {
-  const {preview, store} = fixture(t);
-  delete process.env.MIOON_FORMAT6_DEV;
-  const rejected = preview(24);
-  assert.ok('reason' in rejected);
-  assert.equal(rejected.reason, 'FORMAT_REQUIRED');
-  assert.equal(timeline(store).fps, 30);
-});
-
-test('format 5 rejects the FPS intent through the shared preview', t => {
-  const {preview, store} = fixture(t, 5);
-  const rejected = preview(25);
-  assert.ok('reason' in rejected);
-  assert.equal(rejected.reason, 'FORMAT_REQUIRED');
-  assert.equal(timeline(store).fps, 30);
+test('format 5 previews the required upgrade without altering the existing clock or file format', t => {
+  const {preview, store, projectId, service} = fixture(t, 5);
+  const before = timeline(store);
+  const history = service.history({projectId});
+  const noChange = preview(30);
+  assert.ok('code' in noChange && noChange.code === 'SEQUENCE_EDIT_NOOP');
+  assert.throws(() => preview(25), error => {
+    const upgrade = projectFormatUpgradeFromError(error);
+    assert.ok(upgrade);
+    assert.equal(upgrade.projectId, projectId);
+    assert.equal(upgrade.projectVersion, FORMAT5_PROJECT_SCHEMA_VERSION);
+    assert.equal(upgrade.targetProjectVersion, FORMAT6_PROJECT_SCHEMA_VERSION);
+    return true;
+  });
+  assert.deepEqual(timeline(store), before);
+  assert.deepEqual(service.history({projectId}), history);
+  assert.equal(store.db.prepare('PRAGMA project.user_version').get()?.user_version, FORMAT5_PROJECT_SCHEMA_VERSION);
 });
 
 test('clip and cue targets lock direct FPS changes even after those rows have gone', t => {

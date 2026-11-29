@@ -51,6 +51,11 @@ import {projectBackupSchemas,isProjectBackupOperation, isProjectBackupResponse} 
 import {isProjectVersionOperation, isProjectVersionResponse} from '../../contracts/src/project-version-operations.ts';
 import {generationImageServiceSchemas, isGenerationImageServiceResponse} from '../../contracts/src/generation-image-services.ts';
 import type {GenerationImageServiceOperation} from '../../contracts/src/generation-image-services.ts';
+import {projectFormatUpgradeFailureDetailsSchema, projectFormatUpgradeStatusSchema} from '../../contracts/src/project-format-upgrade.ts';
+import {
+  isProjectFormatUpgradePublicOperation, projectFormatUpgradeOperation, projectFormatUpgradePublicEffects,
+  projectFormatUpgradePublicSchemas, projectFormatUpgradeReadOperation,
+} from '../../contracts/src/project-format-upgrade-public.ts';
 
 export {schemas, descriptions, resolveConnection, effectAnnotations};
 export const VERSION = applicationPackage.version;
@@ -155,7 +160,16 @@ export function operationDefinition(operation: string): OperationDefinition {
   if (!Object.hasOwn(schemas, operation)) throw new ClientError('UNKNOWN_OPERATION', 'Unknown operation. Run schema to list available operations.');
   const shared = jsonSchema(operationSchemas[operation]);
   const inputSchema = isEntityAddressedOperation(operation) ? withProjectAddress(shared) : shared;
-  return {operation, toolName: operation.replaceAll('.', '_'), command: operation.replaceAll('.', ' '), description: operationDescriptions[operation] || operation, inputSchema, requiresRequestId: requiresField(inputSchema,'requestId'), effects: isAssetMediaOperation(operation) ? assetMediaEffects[operation] : isPrevisPublicationOperation(operation) ? previsPublicationEffects[operation] : operation==='image.service.list'?operationEffect('provider.list'):operation==='canvas.copy.snapshot'?{...operationEffect('provider.list'),idempotent:false,notes:'Reads bounded canvas metadata into a short-lived in-memory snapshot; no project, database or file writes.'}:operationEffect(operation)};
+  const effects = isProjectFormatUpgradePublicOperation(operation) ? projectFormatUpgradePublicEffects[operation]
+    : isAssetMediaOperation(operation) ? assetMediaEffects[operation]
+    : isPrevisPublicationOperation(operation) ? previsPublicationEffects[operation]
+    : operation === 'image.service.list' ? operationEffect('provider.list')
+    : operation === 'canvas.copy.snapshot' ? {...operationEffect('provider.list'), idempotent: false,
+      notes: 'Reads bounded canvas metadata into a short-lived in-memory snapshot; no project, database or file writes.'}
+    : operationEffect(operation);
+  return {operation, toolName: operation.replaceAll('.', '_'), command: operation.replaceAll('.', ' '),
+    description: operationDescriptions[operation] || operation, inputSchema,
+    requiresRequestId: requiresField(inputSchema, 'requestId'), effects};
 }
 /** Definition for the fixed built-in model catalog. Public CLI/MCP schema
  * discovery can evolve without changing Mio's reviewed request fingerprints. */
@@ -190,6 +204,7 @@ const submissionOperations = new Set([
   ...sequenceCommitOperations, 'generation.submit', 'job.retry', 'image.generate', 'image.review.prepare',
   'export.create', 'timeline.render',
   'clip.audio.export', 'export.fcpxml.start', 'export.premiere.start',
+  projectFormatUpgradeOperation,
 ]);
 const keyedMutationOperations = new Set<string>([
   ...LOCAL_MUTATION_OPERATIONS, ...TIMELINE_MUTATION_OPERATIONS, ...REFERENCE_MUTATION_OPERATIONS, ...IMAGE_MUTATION_OPERATIONS, ...FRAME_MUTATION_OPERATIONS, ...SCENE_MUTATION_OPERATIONS, ...PREVIS_MUTATION_OPERATIONS,
@@ -209,6 +224,8 @@ function uncertainRequestDetails(body: RpcBody | undefined): Record<string, unkn
   if (operation === 'image.review.prepare') requestId = (input.input as {requestId?: unknown} | undefined)?.requestId;
   if (sequenceCommitOperations.has(operation)) requestId = (input.envelope as {requestId?: unknown} | undefined)?.requestId;
   if (!keyedMutationOperations.has(operation) || typeof requestId !== 'string' || !requestId) return {operation};
+  if (operation === projectFormatUpgradeOperation) return {operation, projectId: input.projectId, requestId, submissionMayHaveSucceeded: true,
+    recovery: `Read the result with ${projectFormatUpgradeReadOperation} using the original projectId and requestId.`};
   return {operation, requestId, submissionMayHaveSucceeded: true,
     recovery: 'Replay the exact original input with the same requestId; do not invent a replacement ID.'};
 }
@@ -347,7 +364,10 @@ export function createClient(clientOptions: ClientOptions = {}): Client {
         const submission = reportSubmissionRejections && body && submissionOperations.has(body.operation);
         const outcome = failure.details as {mutationOutcome?: unknown; submissionMayHaveSucceeded?: unknown} | null | undefined;
         // A rejection of this attempt does not settle an earlier lost acknowledgement.
-        const definiteRejection = submission && response.status >= 400 && response.status < 500 &&
+        const upgradeFailure = body?.operation === projectFormatUpgradeOperation && response.status === 507 &&
+          failure.code === 'PROJECT_FORMAT_UPGRADE_FAILED' ? projectFormatUpgradeFailureDetailsSchema.safeParse(failure.details) : null;
+        const definiteRejection = submission &&
+          (response.status >= 400 && response.status < 500 || upgradeFailure?.success && upgradeFailure.data.reason === 'BACKUP_NO_SPACE') &&
           outcome?.mutationOutcome !== 'unknown' && outcome?.submissionMayHaveSucceeded !== true;
         const generationAspect = body?.operation === 'generation.submit' && Object.hasOwn(body.input, 'aspectSource');
         if (body && (generationAspect || (TIMELINE_MUTATION_OPERATIONS as readonly string[]).includes(body.operation) || (REFERENCE_MUTATION_OPERATIONS as readonly string[]).includes(body.operation) || (SUBJECT_MUTATION_OPERATIONS as readonly string[]).includes(body.operation))) {
@@ -436,6 +456,12 @@ export function createClient(clientOptions: ClientOptions = {}): Client {
       const result = projectBackupSchemas[operation].safeParse(input);
       if (!result.success) throw new ClientError('VALIDATION_ERROR', 'Invalid project backup arguments.', {details: {issues: result.error.issues}});
       parsed = result.data;
+    } else if (isProjectFormatUpgradePublicOperation(operation)) {
+      const result = projectFormatUpgradePublicSchemas[operation].safeParse(input);
+      if (!result.success || options.projectId !== undefined && options.projectId !== result.data.projectId) {
+        throw new ClientError('VALIDATION_ERROR', 'Invalid project format upgrade arguments.');
+      }
+      parsed = result.data;
     } else parsed = parse(operation as OperationName, input) as Record<string, unknown>;
     const {projectId, ...transportOptions} = options ?? {};
     const body: RpcBody = {operation, input: parsed};
@@ -444,6 +470,14 @@ export function createClient(clientOptions: ClientOptions = {}): Client {
     catch { throw new ClientError('VALIDATION_ERROR', 'This operation is addressed by its project: give the lowercase UUID projectId of the project that owns the record.'); }
     const envelope = (await request(resource, {...(operation === 'timeline.export.preflight' ? {timeoutMs: preflightTimeoutMs} : operation === 'timeline.export.samplePeak' ? {timeoutMs: samplePeakTimeoutMs} : operation === 'timeline.export.loudness' ? {timeoutMs: loudnessTimeoutMs} : operation === 'timeline.clip.loudness' ? {timeoutMs: clipLoudnessTimeoutMs} : operation === 'timeline.loudness.prepare' ? {timeoutMs: mixLoudnessTimeoutMs} : operation === 'timeline.loudness.apply' ? {timeoutMs: loudnessApplyTimeoutMs} : {}), ...transportOptions, body})) as {data?: unknown};
     const result = envelope.data;
+    if (isProjectFormatUpgradePublicOperation(operation)) {
+      const decoded = projectFormatUpgradeStatusSchema.safeParse(result);
+      if (!decoded.success || decoded.data.projectId !== parsed.projectId || decoded.data.requestId !== parsed.requestId ||
+          operation === projectFormatUpgradeOperation && decoded.data.status !== 'upgraded') {
+        throw new ClientError('BACKEND_PROTOCOL_ERROR', 'Invalid project format upgrade acknowledgement.', {details: uncertainRequestDetails(body)});
+      }
+      return decoded.data as T;
+    }
     if (isCanvasEditingOperation(operation)) {
       const decoded = canvasEditingResponses[operation].safeParse(result);
       if (!decoded.success || 'projectId' in decoded.data && decoded.data.projectId !== parsed.projectId) {

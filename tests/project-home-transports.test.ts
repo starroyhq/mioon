@@ -40,11 +40,7 @@ test('home summaries agree over HTTP and CLI while MCP rejects cross-project lis
 
 test('format 6 inspection and the recent-project summary return the saved clock across transports', {timeout:60000}, async t=>{
  const root=await mkdtemp(path.join(tmpdir(),'mioon-home-fps-wire-')), token='synthetic-home-fps-wire-token';
- const prior=process.env.MIOON_FORMAT6_DEV;
- process.env.MIOON_FORMAT6_DEV='1';
  t.after(async()=>{
-  if(prior===undefined)delete process.env.MIOON_FORMAT6_DEV;
-  else process.env.MIOON_FORMAT6_DEV=prior;
   await rm(root,{recursive:true,force:true});
  });
  const server=await startServer({dataDir:root,port:0,token,localDraftChannel:'development',projectFormatForTest:undefined});

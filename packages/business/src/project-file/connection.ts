@@ -31,7 +31,7 @@ import {SCHEMA_MANIFEST} from './schema/manifest.ts';
 import {historyManifestForVersion, projectManifestForVersion} from './schema/format-manifests.ts';
 import {addFormat4HistoryStructureInside, addFormat4ProjectStructureInside, addFormat4ReceiptExpiryInside, writeFormat4HistoryVersionInside, writeFormat4ProjectVersionInside} from './schema/format4-upgrade.ts';
 import {FORMAT4_INITIAL_HISTORY_MANIFEST} from './schema/history-v11-manifest.ts';
-import {createFormat4UpgradeBackup, FORMAT4_RESTORE_ACTIVE} from './format4-backup.ts';
+import {createFormat4UpgradeBackup, createFormatUpgradeBackupFromLockedFiles, FORMAT4_RESTORE_ACTIVE} from './format4-backup.ts';
 import {isAppLibraryHeld} from '../app-db/connection.ts';
 import {assertProjectTimelineGeometryProfile} from './schema/format4-geometry.ts';
 import {clearProjectProcessRevisions, HISTORY_UPGRADES} from './schema/history-upgrades.ts';
@@ -224,6 +224,26 @@ const existingFile = (file: string): string => `${pathToFileURL(file).href}?mode
  * reads a held file with fs: a second open fails before touching it. */
 const identityOf = (info: BigIntStats, file: string): string => info.ino ? `${info.dev}:${info.ino}` : `path:${file}`;
 type HeldFile = readonly [key: string, kind: DatabaseKind];
+type HeldBackupOptions = {readonly reportStorageFailures?: true; readonly includeHistory?: boolean};
+const heldFormat5UpgradeBackups = new WeakMap<DatabaseSync, {
+  readonly check: () => void;
+  readonly backup: (stamp: ContentStamp, options: HeldBackupOptions) => string;
+}>();
+
+export function assertHeldFormat5UpgradeSource(db: DatabaseSync): void {
+  const files = heldFormat5UpgradeBackups.get(db);
+  if (!files) throw new TypeError('Format upgrade requires an admitted format-5 connection');
+  files.check();
+}
+
+export function createHeldFormat5UpgradeBackup(db: DatabaseSync, stamp: ContentStamp, options: HeldBackupOptions = {}): string {
+  const files = heldFormat5UpgradeBackups.get(db);
+  if (!files || db.isTransaction) throw new TypeError('Backup requires the admitted format-5 connection outside a transaction');
+  files.check();
+  const backupId = files.backup(stamp, options);
+  files.check();
+  return backupId;
+}
 
 // ---------------------------------------------------------------------------
 // Creating
@@ -692,6 +712,7 @@ interface AttachedDatabases {
   readonly historyAdmission: ProjectHistoryAdmission;
   readonly held: readonly HeldFile[];
   readonly backupDescriptors: readonly number[];
+  readonly format5BackupSources?: Readonly<{project: number; history: number}>;
   readonly historyIdentity: {readonly directory: string; readonly db: string; readonly birthtimeMs: number};
 }
 
@@ -816,7 +837,7 @@ export function clearLockedFormat4RestoreCache(db: DatabaseSync): void {
 
 function attachDatabases(
   projectFile: string, projectKey: string, identity: ProjectFormatIdentity, historyFile: string, cacheFile: string,
-  staged?: StagedProjectConnectionOptions, format4?: Format4Options, approvedWithoutHistory?: Format4UpgradePreview,
+  staged?: StagedProjectConnectionOptions, format4?: Format4Options, approvedWithoutHistory?: Format4UpgradePreview, allowFormat6?: true,
 ): AttachedDatabases {
   const {projectId} = identity;
   let database: DatabaseKind = 'history';
@@ -825,6 +846,7 @@ function attachDatabases(
   const backupDescriptors: number[] = [];
   const oldProject = identity.formatVersion === PROJECT_FILE_SCHEMA_VERSION;
   const mayUpgrade = Boolean(format4 && oldProject && !staged);
+  const mayUpgradeFormat5 = allowFormat6 === true && identity.formatVersion === FORMAT5_PROJECT_SCHEMA_VERSION && !staged;
   try {
     if (!isRegularFileOrMissing(historyFile)) throw invalid('history', 'not-a-regular-file', projectId);
     const priorHistory = lstatSync(historyFile, {bigint: true, throwIfNoEntry: false});
@@ -835,6 +857,9 @@ function attachDatabases(
     if (!staged) assertNoFormat4Restore(path.dirname(historyFile), projectId);
     const db = openDatabase(historyFile);
     opened = db;
+    const format5HistorySource = mayUpgradeFormat5
+      ? pinBackupDescriptor(historyFile, identityOf(lstatSync(historyFile, {bigint: true}), historyFile), 'history') : undefined;
+    if (format5HistorySource !== undefined) backupDescriptors.push(format5HistorySource);
     lock(db);
     const historyKey = identityOf(lstatSync(historyFile, {bigint: true}), historyFile);
     if (priorHistory && historyKey !== identityOf(priorHistory, historyFile)) throw invalid('history', 'unusable', projectId);
@@ -848,7 +873,7 @@ function attachDatabases(
       if (states[0].projectId !== projectId) throw invalid('history', 'project-mismatch', projectId);
     }
     database = 'project';
-    const projectSource = mayUpgrade ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
+    const projectSource = mayUpgrade || mayUpgradeFormat5 ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
     if (projectSource !== undefined) backupDescriptors.push(projectSource);
     db.prepare(`ATTACH DATABASE ? AS ${PROJECT}`).run(existingFile(projectFile));
     lock(db);
@@ -1029,7 +1054,11 @@ function attachDatabases(
     const history = validateManagedFile(historyFile, {root: path.dirname(historyFile)});
     if (!directory || !history) throw invalid('history', 'unusable', projectId);
     if (history.ino && `${history.dev}:${history.ino}` !== held[1]![0]) throw invalid('history', 'unusable', projectId);
-    return {db, held, backupDescriptors, historyIdentity: {directory: privateStorageIdentity(directory), db: privateStorageIdentity(history), birthtimeMs: history.birthtimeMs}, historyState: historyAdmission.state, historyAdmission};
+    return {db, held, backupDescriptors,
+      ...(mayUpgradeFormat5 && projectSource !== undefined && format5HistorySource !== undefined
+        ? {format5BackupSources: {project: projectSource, history: format5HistorySource}} : {}),
+      historyIdentity: {directory: privateStorageIdentity(directory), db: privateStorageIdentity(history), birthtimeMs: history.birthtimeMs},
+      historyState: historyAdmission.state, historyAdmission};
   } catch (error) {
     try { opened?.close(); } catch {}
     finally {
@@ -1112,12 +1141,14 @@ function openConnection({projectFile: requested, locate, checkCopy, format4, all
     approvedWithoutHistory = preview;
   }
   for (const directory of [localDir, cacheDir, tempDir]) ensurePrivateDirectory(directory, {create: true});
-  const {db, held: files, backupDescriptors, historyState, historyAdmission, historyIdentity} = attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory);
+  const {db, held: files, backupDescriptors, format5BackupSources, historyState, historyAdmission, historyIdentity} =
+    attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory, allowFormat6);
   const {directory: directoryIdentity, db: historyFileIdentity, birthtimeMs: historyBirthtime} = historyIdentity;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
+    heldFormat5UpgradeBackups.delete(db);
     try { db.close(); }
     finally {
       try { for (const fd of backupDescriptors) closeSync(fd); }
@@ -1125,7 +1156,26 @@ function openConnection({projectFile: requested, locate, checkCopy, format4, all
     }
   };
   registerProjectFiles(db, files);
-  try { removeUnusedSuperJournals(localDir); }
+  try {
+    removeUnusedSuperJournals(localDir);
+    if (format5BackupSources) {
+      const check = (): void => {
+        const projectInfo = lstatSync(projectFile, {bigint: true, throwIfNoEntry: false});
+        const historyInfo = lstatSync(historyFile, {bigint: true, throwIfNoEntry: false});
+        const directory = validatePrivateDirectory(localDir);
+        if (!projectInfo?.isFile() || projectInfo.nlink !== 1n || identityOf(projectInfo, projectFile) !== projectKey)
+          throw projectFileMovedError(identity.projectId);
+        if (!historyInfo?.isFile() || historyInfo.nlink !== 1n || identityOf(historyInfo, historyFile) !== files[1]![0] ||
+            !directory || privateStorageIdentity(directory) !== directoryIdentity)
+          throw invalid('history', 'unusable', identity.projectId);
+      };
+      heldFormat5UpgradeBackups.set(db, {check, backup: ({contentSequence, contentToken}, {reportStorageFailures, includeHistory = true}) =>
+        createFormatUpgradeBackupFromLockedFiles({projectFile, localDir, expected: {projectId: identity.projectId, contentSequence, contentToken},
+          projectManifest: projectManifestForVersion(FORMAT5_PROJECT_SCHEMA_VERSION)!,
+          ...(includeHistory ? {historyFile, historyManifest: historyManifestForVersion(FORMAT5_HISTORY_SCHEMA_VERSION)!} : {}),
+          pinnedFiles: format5BackupSources, ...(reportStorageFailures ? {reportStorageFailures} : {})})});
+    }
+  }
   catch (error) { close(); throw error; }
   return {
     db, projectId: identity.projectId, projectFile, projectDir: path.dirname(projectFile), localDir, cacheDir, tempDir, historyState, historyAdmission,

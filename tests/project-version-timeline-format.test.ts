@@ -86,9 +86,6 @@ test('clip version restoration, undo and redo each retain readable output format
 });
 
 test('format 6 named restore keeps native history readable after restart and sequence undo/redo',async t=>{
- const prior=process.env.MIOON_FORMAT6_DEV;
- process.env.MIOON_FORMAT6_DEV='1';
- t.after(()=>{if(prior===undefined)delete process.env.MIOON_FORMAT6_DEV;else process.env.MIOON_FORMAT6_DEV=prior;});
  const f=await fixture(t,{format6:true}),{projectId}=f;
  const imported=await f.success('asset.import',{projectId,name:'Synthetic source.png',mimeType:'image/png',
   dataBase64:png({width:16,height:16,rgba:false,pixel:()=>[255,0,0]}).toString('base64')});

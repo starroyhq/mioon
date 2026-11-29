@@ -4,9 +4,11 @@ import {projectEntriesResponseSchema} from '../../../packages/contracts/src/proj
 import {projectCopyResponseSchema} from '../../../packages/contracts/src/project-copies.ts';
 import {projectEntryControlErrorSchema} from '../../../packages/contracts/src/project-entry-control-error.ts';
 import {projectDesktopFormatUpgradeResultSchema} from '../../../packages/contracts/src/project-entry-desktop.ts';
+import {PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS} from '../../../packages/contracts/src/project-entry-desktop.ts';
+import {projectFormatUpgradeProgressSchema, projectFormatUpgradeStatusSchema} from '../../../packages/contracts/src/project-format-upgrade.ts';
 interface PendingOpenTransport{
- on(channel:typeof PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT,listener:(event:unknown,value:unknown)=>void):void;
- removeListener(channel:typeof PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT,listener:(event:unknown,value:unknown)=>void):void;
+ on(channel:typeof PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT|typeof PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS,listener:(event:unknown,value:unknown)=>void):void;
+ removeListener(channel:typeof PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT|typeof PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS,listener:(event:unknown,value:unknown)=>void):void;
  context():Promise<{backendId:string;windowId:string;contextId:string}>;
 }
 export function createProjectEntriesDesktopBridge(invoke:(channel:typeof PROJECT_ENTRY_DESKTOP_CHANNEL,input:unknown)=>Promise<unknown>,pending?:PendingOpenTransport):ProjectEntriesDesktopBridge{
@@ -20,6 +22,14 @@ export function createProjectEntriesDesktopBridge(invoke:(channel:typeof PROJECT
    throw projectEntryControlErrorSchema.parse(value.error);
   }
   if(Object.keys(value).sort().join(',')!=='data,ok'||!('data'in value))throw new Error('Invalid project entry response');return value.data;
+ };
+ const subscribeFormatUpgradeProgress:NonNullable<ProjectEntriesDesktopBridge['subscribeFormatUpgradeProgress']>=listener=>{
+  if(!pending||typeof listener!=='function')throw new Error('Invalid project format progress subscription');
+  const receive=(_event:unknown,value:unknown)=>{
+   const validated=projectFormatUpgradeProgressSchema.safeParse(value);if(validated.success)listener(validated.data);
+  };
+  pending.on(PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS,receive);
+  return()=>{pending.removeListener(PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS,receive);};
  };
  const subscribePendingOpen:NonNullable<ProjectEntriesDesktopBridge['subscribePendingOpen']>=listener=>{
   if(!pending||typeof listener!=='function')throw new Error('Invalid pending project subscription');
@@ -57,11 +67,23 @@ export function createProjectEntriesDesktopBridge(invoke:(channel:typeof PROJECT
   },
   openSelectedFile:async()=>projectDesktopOpenResultSchema.parse(await request({action:'openSelectedFile'})),
   takePendingOpen:async()=>{const value=await request({action:'takePendingOpen'});return value===null?null:projectDesktopOpenResultSchema.parse(value);},
-  ...(pending?{subscribePendingOpen}:{}),
+  ...(pending?{subscribePendingOpen,subscribeFormatUpgradeProgress}:{}),
   openPrivacySettings:async()=>{if(await request({action:'openPrivacySettings'})!==null)throw new Error('Invalid project entry response');},
   reveal:async(input:Parameters<ProjectEntriesDesktopBridge['reveal']>[0])=>{if(await request({action:'reveal',...input})!==null)throw new Error('Invalid project entry response');},
   openOriginal:async(input:Parameters<ProjectEntriesDesktopBridge['openOriginal']>[0])=>projectDesktopOpenResultSchema.parse(await request({action:'openOriginal',...input})),
   currentLocation:async()=>projectDesktopLocationSchema.parse(await request({action:'currentLocation'})),
+  confirmFormatUpgrade:async(input:Parameters<NonNullable<ProjectEntriesDesktopBridge['confirmFormatUpgrade']>>[0])=>{
+   const {action:edit,...fields}=input;
+   const result=projectFormatUpgradeStatusSchema.parse(await request({action:'confirmFormatUpgrade',...fields,edit}));
+   if(result.projectId!==input.projectId||result.requestId!==input.requestId||result.status==='unknown'||result.status==='upgraded')
+    throw new Error('Invalid project format upgrade response');
+   return result;
+  },
+  formatUpgradeStatus:async(input:Parameters<NonNullable<ProjectEntriesDesktopBridge['formatUpgradeStatus']>>[0])=>{
+   const result=projectFormatUpgradeStatusSchema.parse(await request({action:'formatUpgradeStatus',...input}));
+   if(result.projectId!==input.projectId||result.requestId!==input.requestId)throw new Error('Invalid project format upgrade lookup');
+   return result;
+  },
   openRecent:async(input:Parameters<ProjectEntriesDesktopBridge['openRecent']>[0])=>projectDesktopRecentOpenResultSchema.parse(await request({action:'openRecent',...input})),
   resolveFormatUpgrade:async(input:Parameters<NonNullable<ProjectEntriesDesktopBridge['resolveFormatUpgrade']>>[0])=>projectDesktopFormatUpgradeResultSchema.parse(await request({action:'resolveFormatUpgrade',...input})),
   discardFormatUpgrade:async(input:Parameters<NonNullable<ProjectEntriesDesktopBridge['discardFormatUpgrade']>>[0])=>{if(await request({action:'discardFormatUpgrade',...input})!==null)throw new Error('Invalid project format response');},

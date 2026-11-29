@@ -2,6 +2,18 @@ import type {MessageCatalog } from '../types.ts';
 
 /** Localized operation prose only; operation names, schemas and effect contracts stay unchanged. */
 export const operationMessages = {
+  "operation.project.format.upgrade": {
+    "zh-Hans": "升级前会自动备份。升级不可撤销，Mioon 0.5 及更早版本将无法打开此项目。先询问用户，确认后传入原预览。结果不明时查询原请求。",
+    "zh-Hant": "升級前會自動備份。升級無法復原，Mioon 0.5 及更早版本將無法開啟此專案。先詢問使用者，確認後傳入原預覽。結果不明時查詢原請求。",
+    "en": "Back up the project automatically, then upgrade it. The upgrade cannot be undone, and Mioon 0.5 or earlier will no longer open the project. Ask the user first and pass the original preview after they confirm. Look up the original request if the outcome is unclear.",
+    "ja": "プロジェクトを自動でバックアップしてからアップグレードします。元には戻せず、Mioon 0.5 以前ではプロジェクトを開けなくなります。先にユーザーに確認し、承認後に元のプレビューを渡してください。結果が不明な場合は元のリクエストを照会してください。"
+  },
+  "operation.project.format.upgrade.get": {
+    "zh-Hans": "用原请求 ID 查看项目格式升级结果。响应不明时查询原回执。",
+    "zh-Hant": "用原請求 ID 查看專案格式升級結果。回應不明時查詢原回執。",
+    "en": "Read the project upgrade result by its original request ID. Look up the original receipt if the response is unclear.",
+    "ja": "元のリクエスト ID でプロジェクトのアップグレード結果を照会します。応答が不明な場合は元の受領結果を確認してください。"
+  },
   "operation.canvas.copy.snapshot": {
     "zh-Hans": "按白名单选择建立当前项目的有界画板复制快照，不返回快照内容",
     "zh-Hant": "依白名單選取建立目前專案的有限畫板複製快照，不傳回快照內容",

@@ -7,6 +7,7 @@ export type {CommitProjectAssetHashOptions, ProjectStore} from './store.ts';
 export {createProjectFile, isProjectDatabase, isProjectFileHeld, openProjectConnection, openStagedProjectConnection, inspectProjectFileReadOnly, inspectProjectFormatHeader, inspectProjectFormatReadOnly, PROJECT_JOURNAL_SIZE_LIMIT, projectFileRecoveryForHeld, projectReadFormatOptions, recoverProjectFile} from './connection.ts';
 export {restoreFormat4Backup} from './format4-restore.ts';
 export {previewFormat5Upgrade, previewSequenceFormatUpgrade, upgradeProjectFormatTo5, upgradeProjectSequenceFormat} from './format5-upgrade.ts';
+export {confirmFormat6OnDemand, previewFormat6OnDemand, readFormat6UpgradeStatus} from './format6-on-demand.ts';
 export type {Format5UpgradeBoundary, Format5UpgradeObservation, Format5UpgradeOptions, Format5UpgradeResult} from './format5-upgrade.ts';
 export type {Format4RestoreBoundary, RestoreFormat4BackupOptions} from './format4-restore.ts';
 export type {

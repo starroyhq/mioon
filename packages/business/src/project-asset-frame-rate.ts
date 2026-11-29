@@ -1,11 +1,11 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {originalVideoFrameRate, type ProbeResult} from './media-probe.ts';
-import {FORMAT6_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 
 export function exposesProjectAssetFrameRate(db: DatabaseSync, mimeType: unknown): boolean {
-  return process.env.MIOON_FORMAT6_DEV === '1' && typeof mimeType === 'string' && mimeType.startsWith('video/') &&
-    timelineRecordFormatOf(db) === FORMAT6_PROJECT_SCHEMA_VERSION;
+  return typeof mimeType === 'string' && mimeType.startsWith('video/') &&
+    isSequenceProjectFormat(timelineRecordFormatOf(db));
 }
 
 export function measuredProjectAssetFrameRate(db: DatabaseSync, mimeType: string, probe: ProbeResult) {

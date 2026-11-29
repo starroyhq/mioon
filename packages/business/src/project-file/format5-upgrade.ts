@@ -17,7 +17,7 @@ import {compareManifest, readSchemaManifest} from './schema/manifest-check.ts';
 import {FORMAT4_INITIAL_HISTORY_MANIFEST} from './schema/history-v11-manifest.ts';
 import {HISTORY_UPGRADES} from './schema/history-upgrades.ts';
 import type {SchemaManifest} from './schema/manifest-check.ts';
-import {inspectProjectFormatReadOnly, projectReadFormatOptions} from './connection.ts';
+import {createHeldFormat5UpgradeBackup, inspectProjectFormatReadOnly, projectReadFormatOptions} from './connection.ts';
 import type {OpenProjectConnectionOptions, ProjectLocation} from './connection.ts';
 import {createFormatUpgradeBackupFromLockedFiles} from './format4-backup.ts';
 import type {PreparedFormat5Conversion} from './format5-conversion-store.ts';
@@ -186,7 +186,8 @@ export function upgradeProjectSequenceFormat(target: SequenceProjectFormat,
   if (options.approveUpgrade?.(preview) !== true) throw upgradeRequired(preview);
   // A format-4 source opens under the released format-4 profile; a format-3
   // source stays on the legacy profile so the same conversion reads it directly.
-  const legacy = openProjectStore({...openOptions, ...(inspected.formatVersion === FORMAT4_PROJECT_SCHEMA_VERSION ? {format4: {}} : {})});
+  const legacy = openProjectStore({...openOptions, ...(inspected.formatVersion === FORMAT4_PROJECT_SCHEMA_VERSION ? {format4: {}} : {}),
+    ...(inspected.formatVersion === FORMAT5_PROJECT_SCHEMA_VERSION ? {allowFormat6: readProfile?.allowFormat6} : {})});
   if (!isProjectStore(legacy)) throw new TypeError('Project format upgrade requires the real kernel project store');
   let backupId: string | null = null, plan: Format5ConversionPlan | null = null;
   try {
@@ -200,13 +201,15 @@ export function upgradeProjectSequenceFormat(target: SequenceProjectFormat,
       : historyManifestForVersion(historyVersion) ?? HISTORY_UPGRADES.find(upgrade => upgrade.from.version === historyVersion)?.from;
     if (!projectManifest || historyVersion !== null && !historyManifest) throw invalid();
     options.onUpgradeBoundary?.('before-backup', observation(legacy));
-    backupId = createFormatUpgradeBackupFromLockedFiles({
-      projectFile: legacy.projectFile,
-      ...(historyManifest ? {historyFile: path.join(legacy.localDir, PROJECT_HISTORY_FILE)} : {}),
-      localDir: legacy.localDir,
-      expected: {projectId: legacy.projectId, ...stamp},
-      projectManifest, ...(historyManifest ? {historyManifest} : {}),
-    });
+    backupId = preview.projectVersion === FORMAT5_PROJECT_SCHEMA_VERSION
+      ? createHeldFormat5UpgradeBackup(legacy.db, stamp, {includeHistory: historyManifest !== undefined})
+      : createFormatUpgradeBackupFromLockedFiles({
+        projectFile: legacy.projectFile,
+        ...(historyManifest ? {historyFile: path.join(legacy.localDir, PROJECT_HISTORY_FILE)} : {}),
+        localDir: legacy.localDir,
+        expected: {projectId: legacy.projectId, ...stamp},
+        projectManifest, ...(historyManifest ? {historyManifest} : {}),
+      });
     options.onUpgradeBoundary?.('after-backup', observation(legacy));
     options.onUpgradeBoundary?.('before-conversion', observation(legacy));
     legacy.tx(() => {

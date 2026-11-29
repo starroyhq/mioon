@@ -139,8 +139,8 @@ test('sequence.inspect is a registered read operation with one format-5 tool', (
     (tools.find(tool => tool.operation === 'sequence.tool.timeline')!.parameters as {
       anyOf: Array<{properties: {kind: {const: string}}}>;
     }).anyOf.map(branch => branch.properties.kind.const);
-  assert.equal(timelineActionKinds(format5Tools).includes('fps-set'), false);
-  assert.equal(timelineActionKinds(listAgentTaskTools(false, true, true)).includes('fps-set'), true);
+  assert.equal(timelineActionKinds(format5Tools).includes('fps-set'), true);
+  assert.match(format5Tools.find(tool => tool.operation === 'sequence.tool.timeline')!.description, /确认升级/u);
   const groupTools = format5Tools.filter(item => item.operation.startsWith('sequence.tool.')
     && item.operation !== 'sequence.tool.edit' && item.operation !== 'sequence.tool.undo');
   assert.deepEqual(groupTools.map(item => item.name).sort(), ['mioon_sequence_board_edit',

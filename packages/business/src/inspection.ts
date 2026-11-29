@@ -477,7 +477,7 @@ function inspectionReader(db: DatabaseSync,projectId: string,{encodeCursor,decod
       if (!timeline) return null;
       if (!Array.isArray(timeline.tracks) || timeline.tracks.length > INSPECTION_LIMITS.tracks || !Array.isArray(timeline.clips) || timeline.clips.length > INSPECTION_LIMITS.clips) unavailable();
       const fps=timeline.fps;
-      const allowProjectFps=fps!==30&&format5&&process.env.MIOON_FORMAT6_DEV==='1'&&
+      const allowProjectFps=fps!==30&&format5&&
         timelineStorageFormat(db,'project')===FORMAT6_PROJECT_SCHEMA_VERSION;
       if(!isTimelineFps(fps)||!timelineOutputPreset(timeline,{allowProjectFps})) unavailable();
       if(Object.hasOwn(timeline,'subtitles')&&getTimelineSubtitleIssue(timeline.subtitles,timeline.durationFrames))unavailable();

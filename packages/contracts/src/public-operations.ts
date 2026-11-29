@@ -6,6 +6,7 @@ import {timelineFrameSetSchema} from './timeline-format.ts';
 import {previsThumbnailPublicSchemas} from './previs.ts';
 import {canvasEditingSchemas} from './canvas-editing.ts';
 import {generationImageServiceSchemas} from './generation-image-services.ts';
+import {projectFormatUpgradePublicSchemas, projectFormatUpgradePublicDescriptions} from './project-format-upgrade-public.ts';
 
 /** Authoritative public operation schemas. MCP applies its explicit user-only
  * exclusions; Mio separately admits operations through its reviewed catalog. */
@@ -14,10 +15,12 @@ import {generationImageServiceSchemas} from './generation-image-services.ts';
 const {'project.notes.set': _retiredNotesSchema, ...currentModelSchemas} = modelSchemas;
 const {'project.notes.set': _retiredNotesDescription, ...currentModelDescriptions} = modelDescriptions;
 export const publicOperationSchemas = {...currentModelSchemas, ...assetMediaPublicSchemas, ...s1PublicOperationSchemas, ...previsPublicationSchemas, ...previsThumbnailPublicSchemas,'timeline.format.set':timelineFrameSetSchema,
+  ...projectFormatUpgradePublicSchemas,
   'canvas.copy.snapshot':canvasEditingSchemas['canvas.copy.snapshot'],
   'image.service.list':generationImageServiceSchemas['image.service.list'],
 };
 export const publicOperationDescriptions = {...currentModelDescriptions, ...assetMediaDescriptions, ...s1PublicOperationDescriptions, ...previsPublicationDescriptions,
+  ...projectFormatUpgradePublicDescriptions,
   'canvas.copy.snapshot':'按白名单选择建立当前项目的有界画板复制快照，不返回快照内容',
   'image.service.list':'读取当前项目可用的图片服务及其公开配置元数据，不返回凭证',
   'generation.submit':'用稳定 requestId 向已配置的生成服务提交镜头任务',

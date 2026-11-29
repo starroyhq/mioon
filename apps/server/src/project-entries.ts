@@ -7,6 +7,8 @@ import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, inspectP
   isProjectFileHeld, projectFileError, projectReadFormatOptions, sameContentStamp} from '@mioon/business/project-file/index';
 import type {ProjectFileFormat} from '@mioon/business/project-file/index';
 import {readClosedProjectForFormatUpgrade} from '../../../packages/business/src/project-file/closed-copy.ts';
+import {confirmFormat6OnDemand, readFormat6UpgradeStatus} from '../../../packages/business/src/project-file/format6-on-demand.ts';
+import {applyFormatUpgradeEditorAction, assertOriginalFormatUpgradeAction} from '../../../packages/business/src/format5-sequence-edit-service.ts';
 import {isAppLibraryHeld, projectFileIdentity, sameProjectFileIdentity} from '@mioon/business/app-db/index';
 import {AppError} from '../../../packages/contracts/src/app-error.ts';
 import {projectEntriesResponseSchema, projectEntryIdentitySchema, projectEntryResponseSchema, PROJECT_ENTRY_LIMITS} from '../../../packages/contracts/src/project-entry.ts';
@@ -18,6 +20,7 @@ import {
   projectEntryMarkOpenedInputSchema, projectEntryReleaseInputSchema, projectEntryWindowSchema,
   projectEntrySaveAsInputSchema, projectEntryAdoptCopyInputSchema, projectEntrySourceObservationSchema,
   projectEntryObserveFormatInputSchema, projectEntryReadOnlyFormatSchema, projectFormatSourceSchema,
+  projectEntryConfirmFormatUpgradeInputSchema, projectEntryFormatUpgradeStatusInputSchema,
 } from '../../../packages/contracts/src/project-entry-native.ts';
 import type {ProjectFormatUpgradePreview} from '../../../packages/contracts/src/project-format-upgrade.ts';
 import {projectCopyInputSchema, projectCopyToInputSchema, projectTemplateInputSchema, projectCopySourceSchema} from '../../../packages/contracts/src/project-copies.ts';
@@ -40,6 +43,16 @@ import {createProjectCatalog} from './project-host/project-catalog.ts';
 import {catalogFileGeneration as generation} from './project-catalog-scan.ts';
 import type {ProjectCatalogClient} from './project-catalog-client.ts';
 import {matchesRegisteredInode, refreshRegisteredIdentity} from './project-host/registration-identity.ts';
+
+export function projectFormatUpgradeInUse(): AppError {
+  return new AppError('PROJECT_FORMAT_UPGRADE_FAILED', '项目正被另一个窗口占用。', 409, {reason: 'PROJECT_IN_USE'});
+}
+
+export function assertFormatUpgradeWindow(manager: Pick<ProjectHostManager, 'status'>, projectId: string,
+  maxWindowLeases: number): void {
+  const state = manager.status(projectId);
+  if (state?.state !== 'open' || state.paused || state.leases.window > maxWindowLeases) throw projectFormatUpgradeInUse();
+}
 
 interface WindowSlot<Runtime extends ProjectHostRuntime> {
   readonly key: string;
@@ -70,7 +83,7 @@ export function projectEntryWithinRoot(root: string, file: string): boolean {
 
 /** A production capability owned by one server instance. Neither its window
  * bindings nor its path-taking methods are registered as HTTP operations. */
-export function createProjectEntries<Runtime extends ProjectHostRuntime>({manager, registry, projectsDir, channel, signal, readScope, createProject, refreshSummaries, markRecentOpened, copies, trash, assertProjectFile, copyOriginal, nativeRelink, nativeFcpExportFor, templates, targetFormat = FORMAT5_PROJECT_SCHEMA_VERSION, catalogClient, catalogTimeoutMs, updateActivity}: {
+export function createProjectEntries<Runtime extends ProjectHostRuntime>({manager, registry, projectsDir, channel, signal, readScope, createProject, refreshSummaries, markRecentOpened, copies, trash, assertProjectFile, assertUpgradeMutationAllowed, copyOriginal, nativeRelink, nativeFcpExportFor, templates, targetFormat = FORMAT5_PROJECT_SCHEMA_VERSION, catalogClient, catalogTimeoutMs, updateActivity}: {
   readonly manager: ProjectHostManager<Runtime>;
   readonly registry: ProjectRegistryPort;
   readonly projectsDir: string;
@@ -84,6 +97,7 @@ export function createProjectEntries<Runtime extends ProjectHostRuntime>({manage
   readonly templates?: readonly ProjectDesktopTemplate[];
   readonly copies?: Pick<ProjectCopies, 'duplicate' | 'saveAs' | 'replay' | 'adoptCopy' | 'copyTo' | 'instantiateTemplate' | 'replayAction'>;
   readonly assertProjectFile?: ApplicationFileGuard;
+  readonly assertUpgradeMutationAllowed?: () => void;
   readonly catalogClient?: ProjectCatalogClient;
   readonly catalogTimeoutMs?: number;
   readonly copyOriginal?: (candidate:{projectId:string;projectFile:string}) => RecentProject|null;
@@ -314,6 +328,12 @@ export function createProjectEntries<Runtime extends ProjectHostRuntime>({manage
     if (!service) throw unavailable();
     return service;
   };
+  const formatStoreForWindow = (projectId: string, windowId: string, contextId: string) => {
+    scope();
+    const slot = windows.get(windowId), lease = slot?.lease;
+    if (slot?.readyContextId !== contextId || !lease || lease.signal.aborted || lease.host.projectId !== projectId || lease.host.recovery) throw unavailable();
+    return lease.host.store;
+  };
   const nativeFcpExport: NativeFcpExportControlPort | undefined = channel !== 'web' && nativeFcpExportFor ? {
     async chooseDestination(raw, options) {
       const {windowId, ...input} = parse(fcpChooseDestinationControlInputSchema, raw);
@@ -384,6 +404,31 @@ export function createProjectEntries<Runtime extends ProjectHostRuntime>({manage
       if (upgrade && (upgrade.projectFile !== pinned || upgrade.preview.projectId !== selected.projectId)) throw invalid();
       return bind(selected.windowId, 'id:' + selected.projectId + (pinned === undefined ? '' : ':path:' + pinned) + (upgrade ? ':upgrade:' + JSON.stringify(upgrade) : ''),
         () => manager.acquire(selected.projectId, 'window', {projectFile: pinned, deferRecent: selected.deferRecent, formatUpgrade: upgrade?.preview, fileIdentity: upgrade?.identity}), pinned, selected.deferRecent);
+    },
+    confirmFormatUpgrade: (raw, progress) => {
+      const {windowId, contextId, ...input} = parse(projectEntryConfirmFormatUpgradeInputSchema, raw);
+      const store = formatStoreForWindow(input.projectId, windowId, contextId);
+      if (!format6 || !assertUpgradeMutationAllowed) throw unavailable();
+      const firstConfirmation = readFormat6UpgradeStatus(store, input.requestId).status === 'unknown';
+      if (firstConfirmation) {
+        assertFormatUpgradeWindow(manager, input.projectId, 1);
+        assertOriginalFormatUpgradeAction(store, input.requestId, input.action);
+        assertUpgradeMutationAllowed();
+      }
+      try {
+        return confirmFormat6OnDemand(store, input, (action, requestId) => applyFormatUpgradeEditorAction(store, action, requestId),
+          () => progress?.({projectId: input.projectId, requestId: input.requestId, phase: 'upgrading'}));
+      } catch (error) {
+        if (firstConfirmation && readFormat6UpgradeStatus(store, input.requestId).status === 'action-not-applied') {
+          throw new AppError('PROJECT_ENTRY_OUTCOME_UNKNOWN', '请查询刚才的操作结果。', 409,
+            {requestId: input.requestId, operation: 'confirmFormatUpgrade'});
+        }
+        throw error;
+      }
+    },
+    formatUpgradeStatus: raw => {
+      const {projectId, requestId, windowId, contextId} = parse(projectEntryFormatUpgradeStatusInputSchema, raw);
+      return readFormat6UpgradeStatus(formatStoreForWindow(projectId, windowId, contextId), requestId);
     },
     markOpened: input => {
       scope();

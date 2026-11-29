@@ -114,12 +114,6 @@ test('a trusted future format 6 template cannot publish or register a project on
   const sourceBefore = readFileSync(f.projectFile), historyBefore = readFileSync(f.historyFile);
   const target = path.join(f.root, 'target'), dataDir = path.join(f.root, 'app');
   mkdirSync(target);
-  const previousGate = process.env.MIOON_FORMAT6_DEV;
-  t.after(() => {
-    if (previousGate === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previousGate;
-  });
-  process.env.MIOON_FORMAT6_DEV = '1';
   let application!: <T>(read: (db: DatabaseSync) => T) => T;
   const token = 'synthetic-future-template-authentication';
   const server = await startServer({dataDir, projectsDir: path.join(f.root, 'projects'), port: 0, token,

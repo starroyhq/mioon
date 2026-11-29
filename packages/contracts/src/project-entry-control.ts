@@ -1,6 +1,6 @@
 import {z} from 'zod';
 import {isNormalizedAbsolutePath} from './media-reference.ts';
-import {projectEntryAcquireInputSchema,projectEntryPrepareAcquireInputSchema,projectEntryCreateInputSchema,projectEntryOpenPathInputSchema,projectEntryMarkOpenedInputSchema,projectEntryReleaseInputSchema,projectEntrySaveAsInputSchema,projectEntryAdoptCopyInputSchema,projectEntryWindowSchema,projectEntryWindowRevokedSchema,projectEntrySourceObservationSchema,projectFormatSourceSchema,projectEntryObserveFormatInputSchema,projectEntryReadOnlyFormatSchema,projectEntryReadOnlyFormatResultSchema} from './project-entry-native.ts';
+import {projectEntryAcquireInputSchema,projectEntryPrepareAcquireInputSchema,projectEntryCreateInputSchema,projectEntryOpenPathInputSchema,projectEntryMarkOpenedInputSchema,projectEntryReleaseInputSchema,projectEntrySaveAsInputSchema,projectEntryAdoptCopyInputSchema,projectEntryWindowSchema,projectEntryWindowRevokedSchema,projectEntrySourceObservationSchema,projectFormatSourceSchema,projectEntryObserveFormatInputSchema,projectEntryReadOnlyFormatSchema,projectEntryReadOnlyFormatResultSchema,projectEntryConfirmFormatUpgradeInputSchema,projectEntryFormatUpgradeStatusInputSchema} from './project-entry-native.ts';
 import {projectCopyInputSchema,projectCopyToInputSchema,projectCopyResponseSchema,projectCopySourceSchema,projectTemplateInputSchema} from './project-copies.ts';
 import {PROJECT_ENTRY_LIMITS,projectEntriesResponseSchema} from './project-entry.ts';
 import {recentProjectSchema} from './project-registry.ts';
@@ -9,7 +9,8 @@ import {projectIdSchema} from './project-file.ts';
 import {projectEntryControlErrorSchema} from './project-entry-control-error.ts';
 export {projectEntryControlErrorSchema} from './project-entry-control-error.ts';
 import type {ProjectEntrySourceObservation,ProjectFormatSource} from './project-entry-native.ts';
-import type {ProjectFormatReadOnlyView} from './project-format-upgrade.ts';
+import {projectFormatUpgradeStatusSchema, projectFormatUpgradeProgressSchema} from './project-format-upgrade.ts';
+import type {ProjectFormatReadOnlyView, ProjectFormatUpgradeStatus} from './project-format-upgrade.ts';
 import type {ProjectCopyResponse} from './project-copies.ts';
 import type {ProjectEntriesResponse} from './project-entry.ts';
 import type {RecentProject} from './project-registry.ts';
@@ -63,6 +64,8 @@ const commands=[
  z.object({operation:z.literal('observeSource'),input:projectEntryInspectCopyInputSchema}).strict(),
  z.object({operation:z.literal('observeFormat'),input:projectEntryObserveFormatInputSchema}).strict(),
  z.object({operation:z.literal('readOnlyFormat'),input:projectEntryReadOnlyFormatSchema}).strict(),
+ z.object({operation:z.literal('confirmFormatUpgrade'),input:projectEntryConfirmFormatUpgradeInputSchema}).strict(),
+ z.object({operation:z.literal('formatUpgradeStatus'),input:projectEntryFormatUpgradeStatusInputSchema}).strict(),
  z.object({operation:z.literal('adoptCopy'),input:projectEntryAdoptCopyInputSchema}).strict(),
  z.object({operation:z.literal('saveAs'),input:projectEntrySaveAsInputSchema}).strict(),
  z.object({operation:z.literal('duplicate'),input:projectCopyInputSchema}).strict(),
@@ -78,6 +81,7 @@ const commands=[
 export const projectEntryControlCommandSchema=z.discriminatedUnion('operation',commands);
 export type ProjectEntryControlCommand=z.infer<typeof projectEntryControlCommandSchema>;
 export interface ProjectEntryControlResults{capabilities:ProjectDesktopCapabilities;listRecent:ProjectEntriesResponse;updateActivity:DesktopUpdateActivity;prepareAcquire:RecentProject;create:RecentProject;openPath:ProjectEntryWindow;acquire:ProjectEntryWindow;markOpened:true;release:true;inspectCopy:z.infer<typeof projectCopySourceSchema>;observeSource:ProjectEntrySourceObservation;observeFormat:ProjectFormatSource;readOnlyFormat:ProjectFormatReadOnlyView;adoptCopy:{copy:ProjectCopyResponse;window:ProjectEntryWindow};saveAs:{copy:ProjectCopyResponse;window:ProjectEntryWindow};duplicate:ProjectCopyResponse;copyTo:ProjectCopyResponse;instantiateTemplate:ProjectCopyResponse;mediaRelinkCandidate:NativeRelinkCandidate;mediaRelinkPreview:NativeRelinkPreview;mediaRelinkApply:NativeRelinkApplyResult;mediaRelinkDiscard:true;fcpChooseDestination:Awaited<ReturnType<NativeFcpExportControlPort['chooseDestination']>>;fcpCompletedBundle:Awaited<ReturnType<NativeFcpExportControlPort['completedBundle']>>}
+export interface ProjectEntryControlResults {confirmFormatUpgrade: ProjectFormatUpgradeStatus; formatUpgradeStatus: ProjectFormatUpgradeStatus}
 export const projectEntryControlRequestSchema=z.object({type:z.literal('project-entry-control-request'),version:z.literal(1),backendId:id,requestId:id,deadline:z.number().int().positive(),command:projectEntryControlCommandSchema}).strict();
 export const projectEntryControlCancelSchema=z.object({type:z.literal('project-entry-control-cancel'),version:z.literal(1),backendId:id,requestId:id}).strict();
 /** Main-to-utility cleanup only; never a renderer action or queued business request. */
@@ -87,6 +91,8 @@ export const projectEntryControlResponseSchema=z.discriminatedUnion('ok',[
  z.object({type:z.literal('project-entry-control-response'),version:z.literal(1),backendId:id,requestId:id,ok:z.literal(false),error:projectEntryControlErrorSchema}).strict(),
 ]);
 export const projectEntryControlRevokedSchema=z.object({type:z.literal('project-entry-control-revoked'),version:z.literal(1),backendId:id,event:projectEntryWindowRevokedSchema}).strict();
+export const projectEntryControlUpgradeProgressSchema=z.object({type:z.literal('project-entry-control-upgrade-progress'),
+ version:z.literal(1),backendId:id,requestId:id,event:projectFormatUpgradeProgressSchema}).strict();
 export function parseProjectEntryControlResult(command:ProjectEntryControlCommand,value:unknown):unknown {
  switch(command.operation){
   case 'instantiateTemplate':{
@@ -117,6 +123,13 @@ export function parseProjectEntryControlResult(command:ProjectEntryControlComman
   case 'observeSource':{const result=projectEntrySourceObservationSchema.parse(value);if(result.source.sourceFile!==command.input.projectFile||result.original!==null&&result.original.projectId!==result.source.sourceProjectId)throw new TypeError('Project source observation mismatch');return result;}
   case 'observeFormat':{const result=projectFormatSourceSchema.parse(value);if(result.projectFile!==command.input.projectFile||JSON.stringify(result.preview)!==JSON.stringify(command.input.preview))throw new TypeError('Project format observation mismatch');return result;}
   case 'readOnlyFormat':{const result=projectEntryReadOnlyFormatResultSchema.parse(value);if(result.projectId!==command.input.preview.projectId)throw new TypeError('Read-only project identity mismatch');return result;}
+  case 'confirmFormatUpgrade':case 'formatUpgradeStatus':{
+   const result=projectFormatUpgradeStatusSchema.parse(value);
+   if(result.projectId!==command.input.projectId||result.requestId!==command.input.requestId
+      ||command.operation==='confirmFormatUpgrade'&&(result.status==='unknown'||result.status==='upgraded'))
+     throw new TypeError('Project format upgrade identity mismatch');
+   return result;
+  }
   case 'openPath':case 'acquire':{
    const result=projectEntryWindowSchema.parse(value);
    if(result.windowId!==command.input.windowId||command.operation==='acquire'&&(result.project.projectId!==command.input.projectId||command.input.expectedProjectFile!==undefined&&result.project.projectFile!==command.input.expectedProjectFile)||command.operation==='openPath'&&result.project.projectFile!==command.input.projectFile)throw new TypeError('Project entry identity mismatch');return result;

@@ -55,7 +55,7 @@ test('every Mio format-5 tool has one CLI/MCP operation, including new tools', (
 });
 
 test('action wrappers reuse the exact Mio action branches; only host projectId/requestId differ', () => {
-  for (const tool of listAgentTaskTools(false,true,true)) {
+  for (const tool of listAgentTaskTools(false,true)) {
     const publicOperation = MIO_TO_PUBLIC[tool.operation];
     if (!publicOperation || !tool.operation.startsWith('sequence.tool.') || tool.operation==='sequence.tool.undo') continue;
     const publicSchema = operationDefinition(publicOperation).inputSchema;
@@ -72,17 +72,18 @@ test('action wrappers reuse the exact Mio action branches; only host projectId/r
   }
 });
 
-test('Mio exposes saved asset ranges in both formats and gates project FPS editing', () => {
-  const timeline = (format6Development: boolean) => listAgentTaskTools(false, true, format6Development)
-    .find(tool => tool.operation === 'sequence.tool.timeline');
-  const branch = (format6Development: boolean) => branches(timeline(format6Development)?.parameters)
+test('Mio exposes saved asset ranges and project FPS editing through the sequence tool', () => {
+  const timeline = listAgentTaskTools(false, true).find(tool => tool.operation === 'sequence.tool.timeline');
+  assert.ok(timeline);
+  const insert = branches(timeline.parameters)
     .find(item => (item.properties as {kind?: {const?: unknown}} | undefined)?.kind?.const === 'insert-asset');
-  assert.equal(properties(branch(false)).includes('assetRange'), true);
-  assert.equal(properties(branch(true)).includes('assetRange'), true);
-  assert.match(timeline(false)!.description, /assetRange/u);
-  assert.match(timeline(true)!.description, /assetRange/u);
-  assert.doesNotMatch(timeline(false)!.description, /fps-set/u);
-  assert.match(timeline(true)!.description, /fps-set/u);
+  assert.ok(properties(insert).includes('assetRange'));
+  assert.ok(actionKinds(timeline.parameters).includes('fps-set'));
+  assert.match(timeline.description, /assetRange/u);
+  assert.match(timeline.description, /fps-set/u);
+  for (const frameTransaction of [false, true]) {
+    assert.ok(!listAgentTaskTools(frameTransaction, false).some(tool => tool.operation === 'sequence.tool.timeline'));
+  }
 });
 
 test('public undo and redo require a named action and exact cursor; Mio supplies its own cursor', () => {
