@@ -191,28 +191,54 @@ export function verifyFormat4Backup(directory: string, manifest: Format4BackupMa
   if (!hasExpectedFiles(directory, manifest, withManifest)) throw invalid();
 }
 
-export function copyFormat4File(source: number, file: string, name: Format4BackupFile['name']): Format4BackupFile {
+function scanFormatUpgradeSource(source: number, name: Format4BackupFile['name'], destination?: number): Format4BackupFile {
   const before = fstatSync(source, {bigint: true});
-  const fd = openSync(file, 'wx', 0o600), buffer = Buffer.alloc(1024 * 1024), hash = createHash('sha256');
+  const buffer = Buffer.alloc(1024 * 1024), hash = createHash('sha256');
   let sizeBytes = 0n;
-  try {
-    while (sizeBytes < before.size) {
-      const capacity = Number(before.size - sizeBytes > BigInt(buffer.length) ? BigInt(buffer.length) : before.size - sizeBytes);
-      const length = readSync(source, buffer, 0, capacity, sizeBytes);
-      if (length === 0) throw invalid();
+  while (sizeBytes < before.size) {
+    const capacity = Number(before.size - sizeBytes > BigInt(buffer.length) ? BigInt(buffer.length) : before.size - sizeBytes);
+    const length = readSync(source, buffer, 0, capacity, sizeBytes);
+    if (length === 0) throw invalid();
+    if (destination !== undefined) {
       for (let offset = 0; offset < length;) {
-        const written = writeSync(fd, buffer, offset, length - offset);
+        const written = writeSync(destination, buffer, offset, length - offset);
         if (written === 0) throw invalid();
         offset += written;
       }
-      hash.update(buffer.subarray(0, length));
-      sizeBytes += BigInt(length);
     }
-    const after = fstatSync(source, {bigint: true});
-    if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw invalid();
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
+    hash.update(buffer.subarray(0, length));
+    sizeBytes += BigInt(length);
+  }
+  if (!sameFileGeneration(before, fstatSync(source, {bigint: true}))) throw invalid();
   return {name, sizeBytes: Number(sizeBytes), sha256: hash.digest('hex')};
+}
+
+export function copyFormat4File(source: number, file: string, name: Format4BackupFile['name']): Format4BackupFile {
+  const fd = openSync(file, 'wx', 0o600);
+  try {
+    const proof = scanFormatUpgradeSource(source, name, fd);
+    fsyncSync(fd);
+    return proof;
+  } finally { closeSync(fd); }
+}
+
+/** Verify an already published backup against a live source's identity. An
+ * optional byte proof lets legacy upgrades also compare the locked source pair. */
+export function verifyPublishedFormatUpgradeBackup(root: string, id: string, expected: BackupIdentity,
+    projectVersion: number, historyVersion: number | null, sourceFiles?: readonly Format4BackupFile[]): void {
+  const directory = path.join(root, id), manifestFile = path.join(directory, MANIFEST_FILE);
+  const generation = lstatSync(directory, {bigint: true}), manifestGeneration = backupFileInfo(manifestFile);
+  const manifest = readFormat4BackupManifest(root, id);
+  if (manifest.projectId !== expected.projectId || !sameContentStamp(manifest, expected) ||
+      manifest.projectVersion !== projectVersion || manifest.historyVersion !== historyVersion ||
+      sourceFiles && (sourceFiles.length !== manifest.files.length || sourceFiles.some(({name, sizeBytes, sha256}, index) => {
+        const file = manifest.files[index];
+        return file?.name !== name || file.sizeBytes !== sizeBytes || file.sha256 !== sha256;
+      }))) throw invalid();
+  verifyFormat4Backup(directory, manifest);
+  if (!hasExpectedFiles(directory, manifest, true) ||
+      !sameFileGeneration(generation, lstatSync(directory, {bigint: true})) ||
+      !sameFileGeneration(manifestGeneration, backupFileInfo(manifestFile))) throw invalid();
 }
 
 function ownedFiles(directory: string): readonly string[] | null {
@@ -339,16 +365,10 @@ const backupNotWritable = (): AppError =>
   new AppError('PROJECT_FORMAT_UPGRADE_FAILED', '无法写入升级前备份的位置。', 403, {reason: 'BACKUP_NOT_WRITABLE'});
 
 function verifyRequestBackup(root: string, id: string, expected: BackupIdentity,
-    projectVersion: number, historyVersion: number): void {
+    projectVersion: number, historyVersion: number, source: Readonly<{project: number; history: number}>): void {
   try {
-    const directory = path.join(root, id);
-    const before = lstatSync(directory, {bigint: true});
-    const manifest = readFormat4BackupManifest(root, id);
-    if (manifest.projectId !== expected.projectId || !sameContentStamp(manifest, expected) ||
-        manifest.projectVersion !== projectVersion || manifest.historyVersion !== historyVersion) throw invalid();
-    verifyFormat4Backup(directory, manifest);
-    if (!hasExpectedFiles(directory, manifest, true) ||
-        !sameFileGeneration(before, lstatSync(directory, {bigint: true}))) throw invalid();
+    const sourceFiles = [scanFormatUpgradeSource(source.project, PROJECT_FILE), scanFormatUpgradeSource(source.history, HISTORY_FILE)];
+    verifyPublishedFormatUpgradeBackup(root, id, expected, projectVersion, historyVersion, sourceFiles);
   } catch (cause) {
     const error = new AppError('PROJECT_FORMAT_BACKUP_FAILED', '无法核对这次升级留下的备份，请重新发起操作。', 409,
       {reason: 'BACKUP_REPLAY_MISMATCH'});
@@ -377,8 +397,9 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     if (lstatSync(path.join(localDir, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw invalid();
     ensurePrivateDirectory(root, {create: true});
     volume = root;
-    if (requestBackupId !== undefined && lstatSync(path.join(root, requestBackupId), {throwIfNoEntry: false})) {
-      verifyRequestBackup(root, requestBackupId, expected, projectManifest.version, historyManifest!.version);
+    if (requestBackupId !== undefined && pinnedFiles && historyManifest &&
+        lstatSync(path.join(root, requestBackupId), {throwIfNoEntry: false})) {
+      verifyRequestBackup(root, requestBackupId, expected, projectManifest.version, historyManifest.version, pinnedFiles);
       // A process can stop just after rename, before it syncs the parent.
       syncDirectory(root);
       syncDirectory(localDir);
