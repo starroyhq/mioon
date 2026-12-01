@@ -30,6 +30,9 @@ JSON 序列化、GC）。补上 `attributedMs = begin+read+validate+write+termin
 - **COMMIT** 单独统计 p50/p95/max，只进 diagnostic，不在 Linux CI 卡门槛。
 - **项目连接重开**在建好样本后，固定关闭并完整调用 `openProjectStore` 五次，每次建立新连接。
   取五次墙钟耗时的中位数，预算为 Linux ≤400 ms、macOS ≤200 ms。
+- **独立进程首次打开**为每个规模准备三份持久化夹具，串行启动三个新进程，各用完整的
+  `openProjectStore` 第一次打开一份。独立检查三次墙钟耗时的中位数，沿用 Linux ≤400 ms、
+  macOS ≤200 ms。计时从模块加载完成后开始，结束于打开返回。准备夹具、启动进程和操作系统缓存由测试环境处理。
 - **重开后首笔行编辑**单独记录。Linux 校验代码路径 ≤400 ms，原生 COMMIT 独立诊断；macOS 校验含 COMMIT 的总耗时 ≤200 ms。
 - **macOS 本机**继续断言含 COMMIT 的 total（p95 ≤100 ms、单次 ≤200 ms，沿用原数字）；APFS 上
   commit 本来很小，这是用户真实感受到的延迟。
@@ -38,7 +41,8 @@ JSON 序列化、GC）。补上 `attributedMs = begin+read+validate+write+termin
 
 ## Diagnostic 字段
 
-- 项目基准：`coldOpenMs` 是连接重开的中位数，`coldOpenSamplesMs` 按顺序记录五次耗时，
+- 项目基准：`coldOpenMs` 是连接重开的中位数，`coldOpenSamplesMs` 按顺序记录五次耗时；
+  `firstOpenMs` 和 `firstOpenSamplesMs` 记录独立进程首次打开中位数和三个样本。
   `firstEdit` 记录最后一次重开后首笔行编辑的分步耗时。事务字段包括
   `totalMs`、`codePathMs`、`beginMs/readMs/validateMs/writeMs/terminalFenceMs`、
   `commitMs`、`attributedMs`、`unattributedMs`，以及 `journal/synchronous`。
