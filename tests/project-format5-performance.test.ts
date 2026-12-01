@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import {fork, type ChildProcess} from 'node:child_process';
+import {once} from 'node:events';
 import {chmodSync, cpSync, mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir, cpus} from 'node:os';
 import path from 'node:path';
@@ -115,8 +116,9 @@ function sample(store: ProjectStore, mode: Mode, committed: () => {milliseconds:
 }
 const median = (values: readonly number[]): number => values.toSorted((left, right) => left - right)[Math.floor(values.length / 2)]!;
 
-function measureFirstOpens(root: string): number[] {
+async function measureFirstOpens(root: string): Promise<number[]> {
   const replicas = mkdtempSync(path.join(path.dirname(root), 'mioon-format5-first-open-'));
+  const children: {worker: ChildProcess; closed: Promise<void>}[] = [];
   try {
     const fixtures = Array.from({length: 3}, (_, index) => path.join(replicas, String(index)));
     for (const fixture of fixtures) {
@@ -125,15 +127,31 @@ function measureFirstOpens(root: string): number[] {
     }
     const runner = fileURLToPath(new URL('./helpers/format5-performance-open.ts', import.meta.url));
     const {NODE_OPTIONS: _options, NODE_PATH: _path, ...env} = testEnv();
-    return fixtures.map(fixture => {
-      const result = spawnSync(process.execPath, [runner, fixture], {env, encoding: 'utf8', timeout: 30_000});
-      assert.ifError(result.error);
-      assert.equal(result.status, 0, result.stderr);
-      const elapsed: unknown = JSON.parse(result.stdout);
+    const signal = AbortSignal.timeout(30_000);
+    // Load modules concurrently, then time one independent open at a time.
+    await Promise.all(fixtures.map(async fixture => {
+      const worker = fork(runner, [fixture], {env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc']});
+      const closed = new Promise<void>(resolve => worker.once('close', () => resolve()));
+      children.push({worker, closed});
+      const [message] = await once(worker, 'message', {signal});
+      assert.equal(message, 'ready');
+    }));
+    const samples: number[] = [];
+    for (const {worker, closed} of children) {
+      const measured = once(worker, 'message', {signal});
+      worker.send('open');
+      const [elapsed] = await measured as [unknown];
+      await closed;
+      assert.equal(worker.exitCode, 0);
       assert.ok(typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
-      return elapsed;
-    });
-  } finally {rmSync(replicas, {recursive: true, force: true});}
+      samples.push(elapsed);
+    }
+    return samples;
+  } finally {
+    for (const {worker} of children) if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL');
+    await Promise.all(children.map(({closed}) => closed));
+    rmSync(replicas, {recursive: true, force: true});
+  }
 }
 
 function distribution(values: readonly number[]) {
@@ -141,7 +159,7 @@ function distribution(values: readonly number[]) {
   return {p50: round(sorted[Math.floor(sorted.length * .5)]!), p95: round(sorted[Math.ceil(sorted.length * .95) - 1]!), max: round(sorted.at(-1)!)};
 }
 
-for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing budget with ${total} clips`, t => {
+for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing budget with ${total} clips`, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-format5-performance-'));
   const options = {
     projectId: id(1), targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION, ...format5PerformanceOpenOptions(root),
@@ -171,7 +189,7 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
     store.close();
     // Each child starts with its own persisted pair and empty process caches.
     // Neither copying the fixture nor Node startup is in the opening interval.
-    const firstOpenSamplesMs = measureFirstOpens(root);
+    const firstOpenSamplesMs = await measureFirstOpens(root);
     const firstOpenMs = median(firstOpenSamplesMs);
     // Measure five fresh connections to the same persisted fixture. The fixed
     // median still gates sustained wall time, while an isolated runner stall
