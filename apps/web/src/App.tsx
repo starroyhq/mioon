@@ -4737,7 +4737,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
   const fcpActiveTask = fcpActiveExportId
     ? projectFcpTasks.find(item => item.exportId === fcpActiveExportId) ?? null
     : null;
-  const fcpExportAvailable = Boolean(fcpExportBridge && data.projectFormatVersion === 5);
+  const fcpExportAvailable = Boolean(fcpExportBridge && isSequenceTimelineFormat(data.projectFormatVersion));
   const canOpenFcpExport = Boolean(fcpExportAvailable && data.project?.id && online && auth === true && !loading);
   useEffect(() => {
     const projectId = data.project?.id;
