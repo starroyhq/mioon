@@ -116,42 +116,41 @@ function sample(store: ProjectStore, mode: Mode, committed: () => {milliseconds:
 }
 const median = (values: readonly number[]): number => values.toSorted((left, right) => left - right)[Math.floor(values.length / 2)]!;
 
-async function measureFirstOpens(root: string): Promise<number[]> {
+async function prepareFirstOpens(root: string, t: test.TestContext): Promise<() => Promise<number>> {
   const replicas = mkdtempSync(path.join(path.dirname(root), 'mioon-format5-first-open-'));
   const children: {worker: ChildProcess; closed: Promise<void>}[] = [];
-  try {
-    const fixtures = Array.from({length: 3}, (_, index) => path.join(replicas, String(index)));
-    for (const fixture of fixtures) {
-      cpSync(root, fixture, {recursive: true});
-      for (const directory of [fixture, ...Object.values(format5PerformanceOpenOptions(fixture).locate())]) chmodSync(directory, 0o700);
-    }
-    const runner = fileURLToPath(new URL('./helpers/format5-performance-open.ts', import.meta.url));
-    const {NODE_OPTIONS: _options, NODE_PATH: _path, ...env} = testEnv();
-    const signal = AbortSignal.timeout(30_000);
-    // Load modules concurrently, then time one independent open at a time.
-    await Promise.all(fixtures.map(async fixture => {
-      const worker = fork(runner, [fixture], {env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc']});
-      const closed = new Promise<void>(resolve => worker.once('close', () => resolve()));
-      children.push({worker, closed});
-      const [message] = await once(worker, 'message', {signal});
-      assert.equal(message, 'ready');
-    }));
-    const samples: number[] = [];
-    for (const {worker, closed} of children) {
-      const measured = once(worker, 'message', {signal});
-      worker.send('open');
-      const [elapsed] = await measured as [unknown];
-      await closed;
-      assert.equal(worker.exitCode, 0);
-      assert.ok(typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
-      samples.push(elapsed);
-    }
-    return samples;
-  } finally {
+  t.after(async () => {
     for (const {worker} of children) if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL');
     await Promise.all(children.map(({closed}) => closed));
     rmSync(replicas, {recursive: true, force: true});
+  });
+  const fixtures = modes.map((_, index) => path.join(replicas, String(index)));
+  for (const fixture of fixtures) {
+    cpSync(root, fixture, {recursive: true});
+    for (const directory of [fixture, ...Object.values(format5PerformanceOpenOptions(fixture).locate())]) chmodSync(directory, 0o700);
   }
+  const runner = fileURLToPath(new URL('./helpers/format5-performance-open.ts', import.meta.url));
+  const {NODE_OPTIONS: _options, NODE_PATH: _path, ...env} = testEnv();
+  const readyTimeout = AbortSignal.timeout(30_000);
+  // Load modules concurrently. The children wait idle between samples.
+  await Promise.all(fixtures.map(async fixture => {
+    const worker = fork(runner, [fixture], {env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc']});
+    const closed = new Promise<void>(resolve => worker.once('close', () => resolve()));
+    children.push({worker, closed});
+    const [message] = await once(worker, 'message', {signal: readyTimeout});
+    assert.equal(message, 'ready');
+  }));
+  let next = 0;
+  return async () => {
+    const {worker, closed} = children[next++]!;
+    const measured = once(worker, 'message', {signal: AbortSignal.timeout(30_000)});
+    worker.send('open');
+    const [elapsed] = await measured as [unknown];
+    await closed;
+    assert.equal(worker.exitCode, 0);
+    assert.ok(typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
+    return elapsed;
+  };
 }
 
 function distribution(values: readonly number[]) {
@@ -189,8 +188,7 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
     store.close();
     // Each child starts with its own persisted pair and empty process caches.
     // Neither copying the fixture nor Node startup is in the opening interval.
-    const firstOpenSamplesMs = await measureFirstOpens(root);
-    const firstOpenMs = median(firstOpenSamplesMs);
+    const measureFirstOpen = await prepareFirstOpens(root, t);
     // Measure five fresh connections to the same persisted fixture. The fixed
     // median still gates sustained wall time, while an isolated runner stall
     // remains visible in the samples. Leave the final connection for first edit.
@@ -214,7 +212,11 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
     });
     const committed = () => ({milliseconds: committedMs, count: commits});
     const firstEdit = sample(store, 'single', committed), results = [];
+    const firstOpenSamplesMs: number[] = [];
     for (const mode of modes) {
+      // Separate first opens with the existing edit batches so one short
+      // runner stall cannot spill straight from one child into the next.
+      firstOpenSamplesMs.push(await measureFirstOpen());
       for (let iteration = 0; iteration < 5; iteration++) sample(store, mode, committed);
       const samples = Array.from({length: 30}, () => sample(store, mode, committed));
       const result = {mode, samples: samples.length,
@@ -227,6 +229,7 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
         changedRows: distribution(samples.map(sample => sample.changedRows)), timelineBytes: samples[0]!.bytes};
       results.push(result);
     }
+    const firstOpenMs = median(firstOpenSamplesMs);
     t.diagnostic(JSON.stringify({scope: 'kernel-timeline-native-rows-with-terminal-fence', platform: process.platform, arch: process.arch,
       cpu: cpus()[0]?.model, sqlite: store.db.prepare('SELECT sqlite_version() AS version').get()!.version,
       journal: store.db.prepare('PRAGMA project.journal_mode').get()!.journal_mode,
