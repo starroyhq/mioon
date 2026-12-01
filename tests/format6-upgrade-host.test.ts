@@ -47,7 +47,7 @@ test('a ready native window confirms its original FPS request after the other wi
   const f = await fixture(t);
   const previous = await f.start(5);
   const {projectId} = await previous.create({name: 'Original project', timelinePresetId: 'landscape_1080'});
-  const native = await f.start();
+  let native = await f.start();
   const windowId = randomUUID(), contextId = randomUUID(), requestId = randomUUID(), other = randomUUID();
   const owner = {projectId, windowId, contextId, requestId};
   await native.acquire({projectId, windowId});
@@ -80,8 +80,20 @@ test('a ready native window confirms its original FPS request after the other wi
     {code: 'SEQUENCE_EDIT_REQUEST_REUSED'});
   assert.deepEqual(await f.rpc(projectId, 'project.get'), initial);
 
+  native = await f.start();
+  await native.acquire({projectId, windowId});
+  await native.markOpened({windowId, contextId});
+  assert.deepEqual(await native.formatUpgradeStatus(owner), {projectId, requestId, status: 'unknown'});
+  await assert.rejects(async () => native.confirmFormatUpgrade(confirmation),
+    {code: 'PROJECT_FORMAT_UPGRADE_REQUEST_INVALID'});
+  const replanned = await f.rpc(projectId, 'sequence.preview', {requestId, origin: 'user',
+    formatIntent: {side: 'timeline', operation: action}});
+  assert.equal(replanned.status, 409);
+  const reconfirmation = {...confirmation, preview: projectFormatUpgradeFromError(replanned.body.error)!};
+  assert.deepEqual(reconfirmation.preview, preview);
+
   const progress: unknown[] = [];
-  const result = await native.confirmFormatUpgrade(confirmation, event => progress.push(event));
+  const result = await native.confirmFormatUpgrade(reconfirmation, event => progress.push(event));
   assert.equal(result.status, 'applied');
   if (result.status !== 'applied') assert.fail(JSON.stringify(result));
   assert.equal(result.receipt.requestId, requestId);

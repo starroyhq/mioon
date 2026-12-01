@@ -38,6 +38,17 @@ export function previewFormat6OnDemand(store: ProjectStore): ProjectFormatUpgrad
 const retainedKey = (step: RetainedStep, requestId: string): Buffer =>
   createHash('sha256').update(`mioon.project-format-upgrade.v1\n${step}\n${requestId}`).digest();
 
+/** A published backup survives a rolled-back schema transaction. Give each
+ * request a stable directory without changing the legacy backup manifest. */
+function upgradeBackupId(projectId: string, requestId: string): string {
+  const bytes = createHash('sha256').update('mioon.project-format-upgrade.backup.v1\n')
+    .update(JSON.stringify([projectId, requestId])).digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
 function retainedStep(store: ProjectStore, step: RetainedStep, requestId: string): {digest: string; response: unknown} | undefined {
   const row = store.db.prepare('SELECT projectId,digest,response FROM main.project_mutation_requests WHERE requestId=?')
     .get(retainedKey(step, requestId));
@@ -158,7 +169,8 @@ export function confirmFormat6OnDemand(store: ProjectStore, input: ProjectFormat
   ensurePreview();
   if (action && nativeActionReceipt(store, requestId)) throw requestReused();
   const operation = operationName(action);
-  const backupId = createHeldFormat5UpgradeBackup(store.db, preview, {reportStorageFailures: true});
+  const backupId = createHeldFormat5UpgradeBackup(store.db, preview, {reportStorageFailures: true,
+    requestBackupId: upgradeBackupId(store.projectId, requestId)});
   try { onProgress?.('upgrading'); }
   catch { /* Losing a progress listener does not change the confirmed operation. */ }
   store.tx(() => {

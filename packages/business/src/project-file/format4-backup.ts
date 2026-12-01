@@ -322,6 +322,8 @@ export interface LockedFormatUpgradeBackupInput {
   readonly historyManifest?: SchemaManifest;
   /** Opened before SQLite acquires its locks, and closed only with that connection. */
   readonly pinnedFiles?: Readonly<{project: number; history: number}>;
+  /** Only on-demand upgrades can associate a published backup with a request. */
+  readonly requestBackupId?: string;
   readonly reportStorageFailures?: true;
 }
 
@@ -336,12 +338,34 @@ const noBackupRoom = (required: bigint, available: bigint): AppError =>
 const backupNotWritable = (): AppError =>
   new AppError('PROJECT_FORMAT_UPGRADE_FAILED', '无法写入升级前备份的位置。', 403, {reason: 'BACKUP_NOT_WRITABLE'});
 
+function verifyRequestBackup(root: string, id: string, expected: BackupIdentity,
+    projectVersion: number, historyVersion: number): void {
+  try {
+    const directory = path.join(root, id);
+    const before = lstatSync(directory, {bigint: true});
+    const manifest = readFormat4BackupManifest(root, id);
+    if (manifest.projectId !== expected.projectId || !sameContentStamp(manifest, expected) ||
+        manifest.projectVersion !== projectVersion || manifest.historyVersion !== historyVersion) throw invalid();
+    verifyFormat4Backup(directory, manifest);
+    if (!hasExpectedFiles(directory, manifest, true) ||
+        !sameFileGeneration(before, lstatSync(directory, {bigint: true}))) throw invalid();
+  } catch (cause) {
+    const error = new AppError('PROJECT_FORMAT_BACKUP_FAILED', '无法核对这次升级留下的备份，请重新发起操作。', 409,
+      {reason: 'BACKUP_REPLAY_MISMATCH'});
+    error.cause = cause;
+    throw error;
+  }
+}
+
 /** Publish one verified backup of the exact original format before any
  * conversion write. Live format-5 projects provide pinned descriptors. */
 export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgradeBackupInput): string {
-  const {projectFile, historyFile, localDir, expected, projectManifest, historyManifest, pinnedFiles, reportStorageFailures} = input;
+  const {projectFile, historyFile, localDir, expected, projectManifest, historyManifest, pinnedFiles, reportStorageFailures,
+    requestBackupId} = input;
   if ((historyFile === undefined) !== (historyManifest === undefined)) throw invalid();
   if (reportStorageFailures && (!pinnedFiles || !historyFile)) throw new TypeError('Upgrade storage reporting requires a pinned source pair');
+  if (requestBackupId !== undefined && (!reportStorageFailures || !historyManifest || !isProjectId(requestBackupId)))
+    throw new TypeError('Upgrade backup replay requires a pinned source pair and a valid backup ID');
   const root = path.join(localDir, FORMAT_UPGRADE_BACKUP_DIRECTORY);
   const descriptors: number[] = [];
   let pending: string | undefined;
@@ -353,6 +377,13 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     if (lstatSync(path.join(localDir, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw invalid();
     ensurePrivateDirectory(root, {create: true});
     volume = root;
+    if (requestBackupId !== undefined && lstatSync(path.join(root, requestBackupId), {throwIfNoEntry: false})) {
+      verifyRequestBackup(root, requestBackupId, expected, projectManifest.version, historyManifest!.version);
+      // A process can stop just after rename, before it syncs the parent.
+      syncDirectory(root);
+      syncDirectory(localDir);
+      return requestBackupId;
+    }
     cleanupPendingBackups(root);
     if (reportStorageFailures) {
       const available = availableBytes(volume);
@@ -378,7 +409,7 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
       projectVersion: projectManifest.version, historyVersion: historyManifest?.version ?? null, files}, null, 2) + '\n', {flag: 'wx', mode: 0o600});
     syncFile(manifest);
     syncDirectory(pending);
-    const destination = path.join(root, randomUUID());
+    const destination = path.join(root, requestBackupId ?? randomUUID());
     if (lstatSync(destination, {throwIfNoEntry: false})) throw invalid();
     reserveBackupSlot(root, expected.projectId);
     renameSync(pending, destination);
@@ -388,7 +419,8 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     return path.basename(destination);
   } catch (error) {
     if (reportStorageFailures) {
-      if (error instanceof AppError && error.code === 'PROJECT_FORMAT_UPGRADE_FAILED') throw error;
+      if (error instanceof AppError &&
+          (error.code === 'PROJECT_FORMAT_UPGRADE_FAILED' || error.code === 'PROJECT_FORMAT_BACKUP_FAILED')) throw error;
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       let free: bigint | undefined;
       try {free = availableBytes(volume);} catch { /* The backup volume may be gone. */ }

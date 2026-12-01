@@ -224,7 +224,11 @@ const existingFile = (file: string): string => `${pathToFileURL(file).href}?mode
  * reads a held file with fs: a second open fails before touching it. */
 const identityOf = (info: BigIntStats, file: string): string => info.ino ? `${info.dev}:${info.ino}` : `path:${file}`;
 type HeldFile = readonly [key: string, kind: DatabaseKind];
-type HeldBackupOptions = {readonly reportStorageFailures?: true; readonly includeHistory?: boolean};
+type HeldBackupOptions = {
+  readonly reportStorageFailures?: true;
+  readonly includeHistory?: boolean;
+  readonly requestBackupId?: string;
+};
 const heldFormat5UpgradeBackups = new WeakMap<DatabaseSync, {
   readonly check: () => void;
   readonly backup: (stamp: ContentStamp, options: HeldBackupOptions) => string;
@@ -1169,11 +1173,12 @@ function openConnection({projectFile: requested, locate, checkCopy, format4, all
             !directory || privateStorageIdentity(directory) !== directoryIdentity)
           throw invalid('history', 'unusable', identity.projectId);
       };
-      heldFormat5UpgradeBackups.set(db, {check, backup: ({contentSequence, contentToken}, {reportStorageFailures, includeHistory = true}) =>
+      heldFormat5UpgradeBackups.set(db, {check, backup: ({contentSequence, contentToken}, {reportStorageFailures, includeHistory = true, requestBackupId}) =>
         createFormatUpgradeBackupFromLockedFiles({projectFile, localDir, expected: {projectId: identity.projectId, contentSequence, contentToken},
           projectManifest: projectManifestForVersion(FORMAT5_PROJECT_SCHEMA_VERSION)!,
           ...(includeHistory ? {historyFile, historyManifest: historyManifestForVersion(FORMAT5_HISTORY_SCHEMA_VERSION)!} : {}),
-          pinnedFiles: format5BackupSources, ...(reportStorageFailures ? {reportStorageFailures} : {})})});
+          pinnedFiles: format5BackupSources, ...(reportStorageFailures ? {reportStorageFailures} : {}),
+          ...(requestBackupId === undefined ? {} : {requestBackupId})})});
     }
   }
   catch (error) { close(); throw error; }

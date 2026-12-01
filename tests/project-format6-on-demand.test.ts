@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {randomUUID} from 'node:crypto';
-import {existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {createHash, randomUUID} from 'node:crypto';
+import {existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import {createHeldFormat5UpgradeBackup} from '../packages/business/src/project-file/connection.ts';
 import {createFormat5SequenceEditService} from '../packages/business/src/format5-sequence-edit-service.ts';
 import {FORMAT_UPGRADE_BACKUP_DIRECTORY, readFormat4BackupManifest, verifyFormat4Backup} from '../packages/business/src/project-file/format4-backup.ts';
 import {confirmFormat6OnDemand, createProjectStore, inspectProjectFormatReadOnly, openProjectStore, previewFormat6OnDemand,
@@ -38,7 +39,7 @@ function fixture(t: test.TestContext) {
   });
   const input = (action?: ProjectFormatUpgradeConfirm['action']): ProjectFormatUpgradeConfirm =>
     ({projectId, requestId: randomUUID(), preview: previewFormat6OnDemand(store)!, ...(action ? {action} : {})});
-  return {store, input, project, projectId, options, backupRoot};
+  return {store, input, project, projectId, options, backupRoot, localDir};
 }
 
 test('the original pair is backed up before conversion while both project write locks remain held', t => {
@@ -149,4 +150,122 @@ test('stale approval and an unwritable backup location leave the original projec
   assert.equal(readFormat6UpgradeStatus(f.store, input.requestId).status, 'unknown');
   rmSync(f.backupRoot);
   assert.equal(confirmFormat6OnDemand(f.store, reviewed).status, 'upgraded');
+});
+
+function killBeforeUpgradeCommit(f: ReturnType<typeof fixture>, input: ProjectFormatUpgradeConfirm): void {
+  const module = new URL('../packages/business/src/project-file/index.ts', import.meta.url).href;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import path from 'node:path';
+    import {writeSync} from 'node:fs';
+    import {confirmFormat6OnDemand, openProjectStore, registerProjectTransactionObserver} from ${JSON.stringify(module)};
+    const [projectFile, localDir, raw] = process.argv.slice(1);
+    const root = path.dirname(localDir);
+    const store = openProjectStore({projectFile, allowFormat6: true,
+      locate: () => ({localDir, cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'temp')})});
+    registerProjectTransactionObserver(store.db, () => {
+      assert.equal(store.db.isTransaction, true);
+      assert.equal(store.db.prepare('PRAGMA project.user_version').get().user_version, 6);
+      writeSync(1, 'before-commit');
+      process.kill(process.pid, 'SIGKILL');
+    });
+    confirmFormat6OnDemand(store, JSON.parse(raw));
+  `, f.options.projectFile, f.localDir, JSON.stringify(input)], {env: testEnv(), encoding: 'utf8', timeout: 10_000});
+  assert.ifError(child.error);
+  assert.equal(child.stdout, 'before-commit', child.stderr);
+  assert.equal(child.signal, 'SIGKILL');
+}
+
+function backupInventory(root: string): Record<string, string> {
+  return Object.fromEntries(readdirSync(root).sort().map(id => {
+    const digest = createHash('sha256');
+    for (const file of ['manifest.json', 'project.mioon', 'history.db'])
+      digest.update(readFileSync(path.join(root, id, file)));
+    return [id, digest.digest('hex')];
+  }));
+}
+
+test('repeated pre-commit kills reuse the verified backup without evicting another slot', {skip: process.platform === 'win32'}, t => {
+  const f = fixture(t);
+  const input = f.input(), old = [];
+  for (let index = 0; index < 3; index++) {
+    const id = createHeldFormat5UpgradeBackup(f.store.db, input.preview);
+    utimesSync(path.join(f.backupRoot, id), 1700000000 + index, 1700000000 + index);
+    old.push(id);
+  }
+  const before = backupInventory(f.backupRoot);
+  assert.equal(Object.keys(before).length, 3);
+  f.store.close();
+
+  killBeforeUpgradeCommit(f, input);
+  const afterFirst = backupInventory(f.backupRoot);
+  assert.equal(Object.keys(afterFirst).length, 3);
+  assert.equal(afterFirst[old[0]!], undefined, 'only the first publication rotates the oldest backup');
+  for (const id of old.slice(1)) assert.equal(afterFirst[id], before[id]);
+  const published = Object.keys(afterFirst).find(id => !Object.hasOwn(before, id))!;
+  const manifest = readFormat4BackupManifest(f.backupRoot, published);
+  verifyFormat4Backup(path.join(f.backupRoot, published), manifest);
+  assert.equal(manifest.contentToken, input.preview.contentToken);
+
+  for (let stop = 0; stop < 2; stop++) {
+    const reopened = openProjectStore(f.options);
+    try {
+      assert.deepEqual(previewFormat6OnDemand(reopened), input.preview);
+      assert.equal(readFormat6UpgradeStatus(reopened, input.requestId).status, 'unknown');
+      assert.equal(reopened.db.prepare('PRAGMA project.integrity_check').get()?.integrity_check, 'ok');
+      assert.equal(reopened.db.prepare('PRAGMA main.integrity_check').get()?.integrity_check, 'ok');
+    } finally {reopened.close();}
+    killBeforeUpgradeCommit(f, input);
+    assert.deepEqual(backupInventory(f.backupRoot), afterFirst);
+  }
+  const reopened = openProjectStore(f.options);
+  try {
+    const receipt = confirmFormat6OnDemand(reopened, input);
+    assert.equal(receipt.status, 'upgraded');
+    assert.deepEqual(confirmFormat6OnDemand(reopened, input), receipt);
+    assert.deepEqual(backupInventory(f.backupRoot), afterFirst);
+    assert.throws(() => confirmFormat6OnDemand(reopened, {...input, requestId: randomUUID()}),
+      {code: 'PROJECT_FORMAT_UPGRADE_CONFLICT'});
+  } finally {reopened.close();}
+});
+
+test('corrupt replay backup is preserved and cannot authorize an upgrade', {skip: process.platform === 'win32'}, t => {
+  const f = fixture(t), input = f.input();
+  f.store.close();
+  killBeforeUpgradeCommit(f, input);
+  const [id] = readdirSync(f.backupRoot);
+  const file = path.join(f.backupRoot, id!, 'project.mioon'), bytes = readFileSync(file);
+  bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
+  writeFileSync(file, bytes);
+  const before = backupInventory(f.backupRoot), reopened = openProjectStore(f.options);
+  try {
+    assert.throws(() => confirmFormat6OnDemand(reopened, input), {code: 'PROJECT_FORMAT_BACKUP_FAILED',
+      details: {reason: 'BACKUP_REPLAY_MISMATCH'}});
+    assert.deepEqual(previewFormat6OnDemand(reopened), input.preview);
+    assert.equal(readFormat6UpgradeStatus(reopened, input.requestId).status, 'unknown');
+    assert.deepEqual(backupInventory(f.backupRoot), before);
+  } finally {reopened.close();}
+});
+
+test('a changed project cannot reuse the backup even with a fresh preview for that request', {skip: process.platform === 'win32'}, t => {
+  const f = fixture(t), input = f.input();
+  f.store.close();
+  killBeforeUpgradeCommit(f, input);
+  const before = backupInventory(f.backupRoot), reopened = openProjectStore(f.options);
+  try {
+    reopened.put('projects', {...f.project, name: 'Edited after interruption', revision: 2});
+    const fresh = previewFormat6OnDemand(reopened)!;
+    assert.notEqual(fresh.contentToken, input.preview.contentToken);
+    assert.throws(() => confirmFormat6OnDemand(reopened, input),
+      {code: 'PROJECT_FORMAT_UPGRADE_REQUIRED', details: {formatUpgrade: fresh}});
+    assert.throws(() => confirmFormat6OnDemand(reopened, {...input, preview: fresh}),
+      {code: 'PROJECT_FORMAT_BACKUP_FAILED', details: {reason: 'BACKUP_REPLAY_MISMATCH'}});
+    assert.deepEqual(previewFormat6OnDemand(reopened), fresh);
+    assert.equal(readFormat6UpgradeStatus(reopened, input.requestId).status, 'unknown');
+    assert.deepEqual(backupInventory(f.backupRoot), before);
+    assert.equal(confirmFormat6OnDemand(reopened, {...input, requestId: randomUUID(), preview: fresh}).status, 'upgraded');
+    const after = backupInventory(f.backupRoot);
+    assert.equal(Object.keys(after).length, 2);
+    for (const [id, digest] of Object.entries(before)) assert.equal(after[id], digest);
+  } finally {reopened.close();}
 });
