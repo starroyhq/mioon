@@ -989,7 +989,7 @@ export function createAgentTaskTools({store,services,policyStore=testProjectAppL
     if(!retained.success)fail('AGENT_TASK_STORAGE_UNAVAILABLE','变速步骤的原分配无法验证');
     allocation=retained.data;
    }
-   // Speed and copy keep the same identity during the initial preview and approval.
+   // Speed and copy must keep their identities when prepared again at approval.
    const requestId=(speed||action.kind==='copy-as-new-shot')&&stepId?stepId:randomUUID();
    const plan=previewMioSequenceAction(store,projectId,requestId,action,{origin:'mio',locale,
     ...(speed?{speedStep:{actionId:requestId,allocation}}:{})});

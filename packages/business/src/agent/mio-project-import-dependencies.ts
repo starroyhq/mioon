@@ -283,7 +283,8 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
     frame: {width: number; height: number; fps: number} = header, tracks = header.tracks): void {
     if (!object(value)) deny('invalid');
     const track = tracks.find(item => item.id === value.trackId);
-    if (!track || getFormat5ClipIssue(value, {...frame, trackKind: track.kind, main: track.id === header.mainTrack.trackId, formatVersion: timelineRecordFormatOf(db)})) deny('invalid');
+    if (!track || getFormat5ClipIssue(value, {...frame, trackKind: track.kind, main: track.id === header.mainTrack.trackId,
+      formatVersion: timelineRecordFormatOf(db)})) deny('invalid');
     tree(value, source);
   }
   function sequenceCell(table: string, row: Value, value: unknown, source: string, header = nativeHeader): void {
