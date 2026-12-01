@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import childProcess, {spawnSync} from 'node:child_process';
 import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, unlinkSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import {mkdir,mkdtemp,realpath,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
+import {syncBuiltinESMExports} from 'node:module';
 import path from 'node:path';
 import type {TestContext} from 'node:test';
+import {promisify} from 'node:util';
+import {inspectLocation} from '../../packages/business/src/media-reference/location.ts';
 import {testEnv} from './test-env.ts';
 
 function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: string): void {
@@ -65,4 +69,47 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
  if(!mounted()){unavailable(`hdiutil did not mount the ${format} image at the test mountpoint`);return;}
  if(required) diagnoseVolumeIdentity(t,format,mount);
  return {root,mount};
+}
+
+export async function projectWriteVolumeFixture(t: TestContext, format: 'APFS'|'exFAT'|'FAT32') {
+ if (format !== 'APFS') return mountProjectVolumeFixture(t, format);
+ if (process.platform !== 'darwin') {
+  t.skip('APFS project fixture requires a macOS host');
+  return;
+ }
+ const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-project-volume-'));
+ t.after(() => rm(root, {recursive: true, force: true}));
+ const mount = path.join(root, 'volume');
+ await mkdir(mount);
+ assert.equal((await inspectLocation(path.join(mount, 'probe.mioon'))).fileSystem, 'apfs');
+ return {root, mount};
+}
+
+/** Make the system mount table unavailable after the fixture is mounted. */
+export function failProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>) {
+ return mockProjectMountRead(t, () => {
+  throw Object.assign(new Error('Synthetic mount table process limit'), {code: 'EAGAIN'});
+ }, {hideStartupType: true});
+}
+
+export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>, read: (timeout: number) => string | Promise<string>,
+ {hideStartupType = false} = {}) {
+ const original = childProcess.execFile;
+ let calls = 0;
+ const query = async (file: string, _args: string[], {timeout}: {timeout: number}) => {
+  assert.equal(file, '/sbin/mount', 'unexpected execFile in the mount fixture');
+  calls++;
+  return {stdout: await read(timeout), stderr: ''};
+ };
+ // Match execFile's promisified shape with separate stdout and stderr fields.
+ Object.defineProperty(query, promisify.custom, {value: query, configurable: true});
+ Object.defineProperty(childProcess, 'execFile', {value: query});
+ const statfs = fsPromises.statfs;
+ const probe = hideStartupType ? t.mock.method(fsPromises, 'statfs', (...args: Parameters<typeof statfs>) => {
+  if (args[0] === '/System/Volumes/Data') return Promise.reject(Object.assign(new Error('Synthetic missing startup type'), {code: 'EIO'}));
+  return statfs(...args);
+ }) : undefined;
+ syncBuiltinESMExports();
+ t.after(() => {childProcess.execFile = original; probe?.mock.restore(); syncBuiltinESMExports();});
+ return {get calls() {return calls;}};
 }
