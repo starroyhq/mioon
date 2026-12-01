@@ -571,7 +571,8 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   assert.equal(f.store.list('assets',f.projectId).length,1);
   assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
  });
- for(const owned of [true,false])await t.test(`legacy ${owned?'owned partial is reclaimed':'mismatching complete image is preserved'}`,async sub=>{
+ for(const state of ['owned', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
+  const owned = state === 'owned';
   const f=fixture(sub,owned?'assets':'generated',volume.mount);
   let final='',receiptFile='';
   const stop=Error('Stop before copying a legacy output');
@@ -616,12 +617,24 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
    assert.deepEqual(readdirSync(path.dirname(final)).filter(name=>!name.startsWith('._')),[path.basename(final)]);
   }else{
    const identity=outputFileIdentity(statSync(final,{bigint:true}));
-   await assert.rejects(inspectProjectOutput(f.store,f.key()),{code:'INVALID_MEDIA',details:{publicationFailure:'target-identity'}});
-   for(let replay=0;replay<2;replay++)await assert.rejects(publishProjectOutput(f.store,f.input),{code:'INVALID_MEDIA'});
+   if (state === 'missing-stage') {
+    unlinkSync(f.input.stageFile);
+    const terminal = {code:'INVALID_MEDIA',details:{publicationFailure:'stage-identity'}};
+    await assert.rejects(inspectProjectOutput(f.store,f.key()), terminal);
+    await assert.rejects(publishProjectOutput(f.store,f.input), terminal);
+    assert.equal(JSON.parse(readFileSync(receiptFile,'utf8')).failure, undefined);
+   } else {
+    assert.equal(await inspectProjectOutput(f.store,f.key()), null);
+    const output = await publishProjectOutput(f.store,f.input);
+    const saved = JSON.parse(readFileSync(receiptFile,'utf8'));
+    assert.equal(saved.attempt, 2);
+    assert.deepEqual(saved.abandoned, [path.relative(f.projectDir, final)]);
+    assert.notEqual(output.relativePath,path.relative(f.projectDir,final));
+    assert.deepEqual(readFileSync(path.join(f.projectDir,output.relativePath)),bytes);
+    assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+   }
    assert.deepEqual(outputFileIdentity(statSync(final,{bigint:true})),identity);
    assert.deepEqual(readFileSync(final),payload);
-   assert.deepEqual(readdirSync(path.dirname(final)).filter(name=>!name.startsWith('._')),[path.basename(final)]);
-   assert.equal(JSON.parse(readFileSync(receiptFile,'utf8')).failure,'target-identity');
   }
   assert.equal(f.store.get('assets',f.input.assetId),null);
  });

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -83,8 +83,10 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
 for(const format of ['exFAT','FAT32'] as const)test(`SIGKILL during real ${format} media publication resumes the same request`,{timeout:120000},async t=>{
  const volume=await mountProjectVolumeFixture(t,format);
  if(!volume)return;
- for(const targetKind of ['assets','generated'] as const)await t.test(targetKind,async sub=>{
-  const root=path.join(volume.root,targetKind),projectDir=path.join(volume.mount,targetKind);
+ for(const [targetKind, sidecar] of [['assets', 'current'], ['generated', 'current'], ['generated', 'missing'], ['generated', 'stale']] as const)
+ await t.test(`${targetKind} with ${sidecar} proof`,async sub=>{
+  const scenario = `${targetKind}-${sidecar}`;
+  const root=path.join(volume.root,scenario),projectDir=path.join(volume.mount,scenario);
   mkdirSync(root,{mode:0o700});mkdirSync(projectDir,{mode:0o755});
   const projectFile=path.join(projectDir,'project.mioon'),projectId=createProjectFile(projectFile);
   const locate=()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')});
@@ -104,14 +106,19 @@ for(const format of ['exFAT','FAT32'] as const)test(`SIGKILL during real ${forma
   const mediaNames=()=>readdirSync(targetDir).filter(name=>!name.startsWith('._')).sort();
   assert.deepEqual(mediaNames(),['user.png']);
   const candidateDir=path.join(projectDir,'.mioon-export-staging');
-  const [partial,...others]=readdirSync(candidateDir).filter(name=>!name.startsWith('._'));
+  const candidateEntries=readdirSync(candidateDir).sort();
+  const [partial,...others]=candidateEntries.filter(name=>!name.startsWith('._'));
   assert.ok(partial);assert.deepEqual(others,[]);
   const written=readFileSync(path.join(candidateDir,partial));
+  const partialIdentity=outputFileIdentity(statSync(path.join(candidateDir,partial),{bigint:true}));
   assert.ok(written.length>0&&written.length<payload.length);
   assert.deepEqual(written,payload.subarray(0,written.length));
   assert.deepEqual(readFileSync(stageFile),payload);
   const store=openProjectStore({projectFile,locate}),release=registerProjectMediaStore(store);
   sub.after(()=>{release();store.close();});
+  const recovery = path.join(store.tempDir, 'publication-recovery-v1', publication.publicationId + '.json');
+  if (sidecar === 'missing') unlinkSync(recovery);
+  if (sidecar === 'stale') writeFileSync(recovery, JSON.stringify({version: 1, records: [{digest: 'f'.repeat(64), privateCopy: true}]}));
   assert.equal(store.list('assets',projectId).length,0);
   const output=await publishProjectOutput(store,publication);
   assert.equal(output.publication.assetId,publication.assetId);
@@ -127,7 +134,11 @@ for(const format of ['exFAT','FAT32'] as const)test(`SIGKILL during real ${forma
   await markProjectOutputRegistered(store,output.publication);
   assert.deepEqual(await publishProjectOutput(store,publication),output);
   assert.equal(store.list('assets',projectId).length,1);
-  assert.deepEqual(readdirSync(candidateDir),[]);
+  assert.deepEqual(readdirSync(candidateDir).sort(),sidecar === 'current' ? [] : candidateEntries);
+  if (sidecar !== 'current') {
+   assert.deepEqual(readFileSync(path.join(candidateDir,partial)),written);
+   assert.deepEqual(outputFileIdentity(statSync(path.join(candidateDir,partial),{bigint:true})),partialIdentity);
+  }
   assert.deepEqual(mediaNames(),[path.basename(output.relativePath),'user.png'].sort());
   assert.deepEqual(outputFileIdentity(statSync(foreign,{bigint:true})),foreignIdentity);
   assert.deepEqual(readFileSync(foreign),payload);

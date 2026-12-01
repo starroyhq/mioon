@@ -29,14 +29,21 @@ export type ProjectOutputPublicationProof = z.infer<typeof projectOutputPublicat
 
 const identitySchema = z.object({dev:z.string().min(1).max(40),ino:z.string().min(1).max(40),birthtimeNs:z.string().min(1).max(40)}).strict();
 /** Private local bookkeeping, never a public operation input. */
-export const projectOutputPublicationReceiptSchema = z.object({
+export const legacyProjectOutputPublicationReceiptSchema = z.object({
   version:z.literal(1),proof:projectOutputPublicationProofSchema,
   stageRelativePath:z.string().min(1).max(4096),stageIdentity:identitySchema,rootIdentity:identitySchema,directoryIdentity:identitySchema,
   mode:z.enum(['link','copy']),phase:z.enum(['intent','copying','prepared','registered']),targetIdentity:identitySchema.nullable(),
-  privateCopy:z.literal(true).optional(),
-  failure:z.enum(['target-identity','candidate-identity','stage-identity']).optional(),
   finalStats:z.object({mtimeNs:z.string().min(1).max(40),ctimeNs:z.string().min(1).max(40)}).strict().nullable().optional(),
   attempt:z.number().int().min(1).max(16),abandoned:z.array(z.string().min(1).max(1024)).max(16),
+}).strict();
+const publicationRecoveryFields = {
+  privateCopy:z.literal(true).optional(),
+  failure:z.enum(['target-identity','candidate-identity','stage-identity']).optional(),
+};
+export const projectOutputPublicationReceiptSchema = legacyProjectOutputPublicationReceiptSchema.extend(publicationRecoveryFields);
+export const projectOutputRecoverySidecarSchema = z.object({
+  version:z.literal(1),
+  records:z.array(z.object({digest:z.string().regex(/^[0-9a-f]{64}$/u),...publicationRecoveryFields}).strict()).max(2),
 }).strict();
 export type ProjectOutputPublicationReceipt = z.infer<typeof projectOutputPublicationReceiptSchema>;
 export const projectOutputPublicationIndexSchema=z.object({version:z.literal(1),projectId:projectIdSchema,assetId:projectIdSchema,owner:projectOutputOwnerSchema,publicationId:projectIdSchema}).strict();
