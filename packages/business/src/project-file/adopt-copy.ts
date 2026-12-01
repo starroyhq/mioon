@@ -8,7 +8,7 @@ import type {ProjectFileIdentity} from '../../../contracts/src/project-registry.
 import {fileIdentityOfStats} from '../app-db/identity.ts';
 import {isAppLibraryHeld} from '../app-db/connection.ts';
 import {inspectProjectFileReadOnly,openProjectCopyReplacementConnections} from './connection.ts';
-import type {Format4Options} from './connection.ts';
+import type {ProjectReadFormatOptions} from './connection.ts';
 import {isProjectFileHeld} from './held-files.ts';
 import {isSqliteBusy,isSqliteCorrupt,isSqliteReadOnly,projectFileError} from './errors.ts';
 import {PROJECT_FILE_APPLICATION_ID} from './schema/databases.ts';
@@ -28,7 +28,7 @@ export interface LockedProjectCopyOptions {
  readonly projectFile:string;
  readonly expectedIdentity:ProjectFileIdentity;
  readonly expectedSource:Stamp;
- readonly format4?:Format4Options;
+ readonly format4?:ProjectReadFormatOptions;
  /** Application-private, request-owned snapshot input; never source records. */
  readonly snapshotDirectory:string;
  readonly assertMutationAllowed?:()=>void;
