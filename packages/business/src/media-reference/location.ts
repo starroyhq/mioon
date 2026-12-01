@@ -41,6 +41,11 @@ const LINUX_NETWORK: ReadonlySet<string> = new Set(['nfs', 'nfs4', 'cifs', 'smb3
 const LINUX_NO_PERMISSION_BITS: ReadonlySet<string> = new Set(['vfat', 'msdos', 'exfat', 'fat', 'ntfs', 'ntfs3', 'fuseblk']);
 const MOUNT_TIMEOUT_MS = 5000;
 const MOUNT_OUTPUT_MAX_BYTES = 1024 * 1024;
+const FAT_PROJECT_TYPES: ReadonlySet<string> = new Set(['exfat', 'msdos', 'vfat', 'fat', 'fat32']);
+// HFS+ catalog IDs and these Linux inodes are assigned when files are
+// created, independently of the first data allocation. APFS is proven below.
+const MAC_STABLE_PROJECT_TYPES: ReadonlySet<string> = new Set(['hfs']);
+const LINUX_STABLE_PROJECT_TYPES: ReadonlySet<string> = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'tmpfs']);
 
 /** macOS `/sbin/mount`: `<device> on <mount point> (<type>, <flags>…)`. The
  * device ends at the first ` on ` followed by `/`, since a device name may
@@ -200,7 +205,15 @@ export async function detectFatProjectVolume(file: string): Promise<boolean | nu
   // A missing/unparseable external mount row can leave the system root as
   // the closest parsed ancestor. It does not describe a different FS type.
   if (process.platform === 'darwin' && (macType === null || macType !== await darwinType(mount.mountPoint))) return null;
-  return !mount.network && ['exfat', 'msdos', 'vfat', 'fat', 'fat32'].includes(mount.fileSystem.toLowerCase());
+  const type = mount.fileSystem.toLowerCase();
+  // A mount-table label cannot override the startup-volume comparison.
+  if (process.platform === 'darwin' && type === 'apfs') return null;
+  // Preserve the ordinary publication path for identified network volumes.
+  // The private local-volume install has directory and link requirements.
+  if (mount.network) return false;
+  if (FAT_PROJECT_TYPES.has(type)) return true;
+  const stableTypes = process.platform === 'darwin' ? MAC_STABLE_PROJECT_TYPES : LINUX_STABLE_PROJECT_TYPES;
+  return stableTypes.has(type) ? false : null;
 }
 
 /** A missing mount classification carries the same allocation and cleanup

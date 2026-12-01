@@ -420,7 +420,7 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
     assert.equal(store.list('versions', projectId).length, 0);
     assert.equal(store.list('assets', projectId).length, 1);
     assert.deepEqual(stopped, ['generation', 'image']);
-    assert.ok(mountRead.calls >= 3, 'each first publication encountered the unreadable mount table');
+    assert.equal(mountRead.calls, 1, 'the project reuses the result of the failed probe');
     assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
    } finally {clear();}
 
@@ -449,6 +449,10 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
    assert.deepEqual(await services.imageApproval(approval), imageAck);
    assert.equal(row(await services.call('generation.submit', submission)).id, jobId);
    assert.equal(row(await services.call('asset.import', upload)).id, imported.id);
+   // A fresh import shares the reopened host's probe, even while the old
+   // store's retry window remains.
+   await services.call('asset.import', {...upload, name: 'After reopen.png', requestId: randomUUID()});
+   assert.equal(mountRead.calls, 2);
    assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
   } finally {await worker?.stop(); await services.drain(); store.close(); await settings.close();}
  });

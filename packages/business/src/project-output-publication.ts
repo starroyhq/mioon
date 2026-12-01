@@ -48,7 +48,8 @@ type RegisterExport = (output: PublishedProjectOutput) => void;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const extensions: Readonly<Record<string, string>> = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a'};
 const inFlight = new WeakMap<ProjectStore, Map<string, Promise<PublishedProjectOutput>>>();
-const fatOutputVolumes = new WeakMap<ProjectStore, Promise<boolean>>();
+const unknownOutputVolumeCacheMs = 30_000;
+const outputVolumeProbes = new WeakMap<ProjectStore, {needsPrivateCopy: Promise<boolean>; retryAt: number}>();
 const ordinaryOutputMode = 0o666;
 export interface ProjectOutputPublicationTestHooks {
   readonly forceCopy?: boolean;
@@ -80,18 +81,19 @@ function failRecovery(store: ProjectStore, receipt: Receipt, failure: RecoveryFa
   throw new UnrecoverableProjectOutput(failure);
 }
 function outputNeedsPrivateCopy(store: ProjectStore): Promise<boolean> {
-  const known = fatOutputVolumes.get(store);
-  if (known) return known;
+  const cached = outputVolumeProbes.get(store);
+  if (cached && performance.now() < cached.retryAt) return cached.needsPrivateCopy;
   const inspection = detectFatProjectVolume(store.projectFile).then(detected => {
-    // Match requiresAllocatedProjectVolumeIdentity. An unavailable table
-    // selects the safe path for this attempt and may recover on the next.
-    if (detected === null) fatOutputVolumes.delete(store);
+    // Match requiresAllocatedProjectVolumeIdentity. Share the pending probe
+    // and briefly reuse unknown results without pinning them for this store.
+    if (detected === null) entry.retryAt = performance.now() + unknownOutputVolumeCacheMs;
     return detected !== false;
   }).catch(error => {
-    fatOutputVolumes.delete(store);
+    outputVolumeProbes.delete(store);
     throw error;
   });
-  fatOutputVolumes.set(store, inspection);
+  const entry = {needsPrivateCopy: inspection, retryAt: Infinity};
+  outputVolumeProbes.set(store, entry);
   return inspection;
 }
 function conflict(): never {throw new AppError('IDEMPOTENCY_CONFLICT', '产物发布身份与原请求不一致', 409);}

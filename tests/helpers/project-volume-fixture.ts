@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os';
 import {syncBuiltinESMExports} from 'node:module';
 import path from 'node:path';
 import type {TestContext} from 'node:test';
+import {promisify} from 'node:util';
 import {inspectLocation} from '../../packages/business/src/media-reference/location.ts';
 import {testEnv} from './test-env.ts';
 
@@ -86,21 +87,29 @@ export async function projectWriteVolumeFixture(t: TestContext, format: 'APFS'|'
 
 /** Make the system mount table unavailable after the fixture is mounted. */
 export function failProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>) {
+ return mockProjectMountRead(t, () => {
+  throw Object.assign(new Error('Synthetic mount table process limit'), {code: 'EAGAIN'});
+ }, {hideStartupType: true});
+}
+
+export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>, read: (timeout: number) => string | Promise<string>,
+ {hideStartupType = false} = {}) {
  const original = childProcess.execFile;
  let calls = 0;
- const unavailable = (file: string): never => {
+ const query = async (file: string, _args: string[], {timeout}: {timeout: number}) => {
   assert.equal(file, '/sbin/mount', 'unexpected execFile in the mount fixture');
   calls++;
-  throw Object.assign(new Error('Synthetic mount table process limit'), {code: 'EAGAIN'});
+  return {stdout: await read(timeout), stderr: ''};
  };
- // Assign a new function so promisify does not retain execFile's native wrapper.
- Object.defineProperty(childProcess, 'execFile', {value: unavailable});
+ // Match execFile's promisified shape with separate stdout and stderr fields.
+ Object.defineProperty(query, promisify.custom, {value: query, configurable: true});
+ Object.defineProperty(childProcess, 'execFile', {value: query});
  const statfs = fsPromises.statfs;
- const probe = t.mock.method(fsPromises, 'statfs', (...args: Parameters<typeof statfs>) => {
+ const probe = hideStartupType ? t.mock.method(fsPromises, 'statfs', (...args: Parameters<typeof statfs>) => {
   if (args[0] === '/System/Volumes/Data') return Promise.reject(Object.assign(new Error('Synthetic missing startup type'), {code: 'EIO'}));
   return statfs(...args);
- });
+ }) : undefined;
  syncBuiltinESMExports();
- t.after(() => {childProcess.execFile = original; probe.mock.restore(); syncBuiltinESMExports();});
+ t.after(() => {childProcess.execFile = original; probe?.mock.restore(); syncBuiltinESMExports();});
  return {get calls() {return calls;}};
 }
