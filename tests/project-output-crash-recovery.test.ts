@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -17,7 +17,7 @@ import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {failProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
 
-const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true; unknownAfterCrash?: true}[]=[
+const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true; unknownAfterCrash?: true; legacyLink?: true}[]=[
  {point:'after_intent',forceCopy:false},{point:'after_final',forceCopy:false},
  {point:'after_target_create',forceCopy:true},{point:'after_target_identity',forceCopy:true},{point:'after_copy_chunk',forceCopy:true},
  {point:'after_database_commit',forceCopy:false},{point:'after_registered',forceCopy:false},
@@ -26,8 +26,10 @@ const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMou
  {point:'after_install',forceCopy:false,unknownMount:true},
  {point:'after_intent',forceCopy:false,unknownMount:true},
  {point:'after_intent',forceCopy:false,unknownAfterCrash:true},
+ {point:'after_ordinary_choice',forceCopy:false,unknownAfterCrash:true},
+ {point:'after_intent',forceCopy:false,unknownAfterCrash:true,legacyLink:true},
 ];
-for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':scenario.unknownMount?'with an unknown mount table on APFS ':scenario.unknownAfterCrash?'then an unknown mount table on APFS ':''}preserves project files and locally registers its exact output once`,{
+for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':scenario.unknownMount?'with an unknown mount table on APFS ':scenario.legacyLink?'after a legacy APFS upload link ':scenario.unknownAfterCrash?'then an unknown mount table on APFS ':''}preserves project files and locally registers its exact output once`,{
  skip: (scenario.unknownMount || scenario.unknownAfterCrash) && process.platform!=='darwin' ? 'Requires an APFS host and a macOS mount-table failure' : false,
 },async t=>{
  const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-crash-'));let dispose=()=>{};t.after(()=>{try{dispose();}finally{rmSync(root,{recursive:true,force:true});}});
@@ -57,8 +59,20 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
   const directory = path.join(store.tempDir, 'publications');
   const [receipt] = readdirSync(directory).filter(name => !name.startsWith('key-'));
   assert.ok(receipt);
-  assert.equal(JSON.parse(readFileSync(path.join(directory, receipt), 'utf8')).privateCopy, !!scenario.unknownMount);
+  const payload = JSON.parse(readFileSync(path.join(directory, receipt), 'utf8'));
+  assert.equal(payload.privateCopy, scenario.unknownMount ? true : undefined);
+  if (scenario.legacyLink) {
+   rmSync(path.join(store.tempDir, 'publication-ordinary-v1'), {recursive: true});
+   linkSync(stageFile, path.join(projectDir, payload.proof.relativePath));
+  }
  }
+ const reserved = scenario.point === 'after_ordinary_choice' ? (() => {
+  const directory = path.join(store.tempDir, 'publications');
+  const [key, ...others] = readdirSync(directory);
+  assert.match(key!, /^key-/u);
+  assert.deepEqual(others, [], 'the choice was durable before the receipt');
+  return JSON.parse(readFileSync(path.join(directory, key!), 'utf8')).publicationId;
+ })() : undefined;
  const committed=['after_database_commit','after_registered'].includes(scenario.point);assert.equal(store.list('assets',projectId).length,committed?1:0);
  const register=(output:PublishedProjectOutput):void=>{const {relativePath:_relative,...stored}=output;store.put('assets',{id:publication.assetId,projectId,name:'Crash output.png',mimeType:'image/png',width:64,height:64,...stored,provenance:scenario.atomicExport?'export':'generated',createdAt:'2026-11-03T00:00:00.000Z'});};
  if(scenario.atomicExport&&scenario.point==='after_install'){
@@ -71,6 +85,7 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  }
  setProjectOutputPublicationTestHooks(store,{forceCopy:scenario.forceCopy});
  const output=await publishProjectOutput(store,publication,{},scenario.atomicExport?register:undefined);
+ if (reserved) assert.equal(output.publication.publicationId, reserved);
  if(scenario.atomicExport){
   if(existsSync(candidateDir))assert.deepEqual(readdirSync(candidateDir),[]);
   assert.deepEqual(readdirSync(targetDir),[path.basename(output.relativePath)]);
@@ -84,9 +99,11 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
   assert.equal(statSync(path.join(projectDir,output.relativePath)).nlink,1);
  }
  if(lateProbe){
-  assert.equal(lateProbe.calls,0);
+  if (!scenario.legacyLink) assert.equal(lateProbe.calls,0);
   assert.equal(existsSync(candidateDir),false);
   assert.equal(statSync(path.join(projectDir,output.relativePath)).nlink,2);
+  const saved = path.join(store.tempDir, 'publications', output.publication.publicationId + '.json');
+  assert.equal(JSON.parse(readFileSync(saved, 'utf8')).privateCopy, undefined);
  }
  assert.equal(store.list('assets',projectId).length,1);const asset=store.list('assets',projectId)[0];assert.ok(asset&&typeof asset==='object'&&'id' in asset);assert.equal(asset.id,publication.assetId);
  await markProjectOutputRegistered(store,output.publication);assert.equal(existsSync(stageFile),false);

@@ -23,6 +23,7 @@ import {canonicalJson} from '../packages/business/src/project-versions/document.
 import {detectFatProjectVolume,requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
 import {mockProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
+import {receiptV050, receiptV051} from '../packages/contracts/test-fixtures/project-output-receipt-releases.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const bytes=png({rgba:false,extra:[pngChunk('tEXt',Buffer.from('comment\0'+'x'.repeat(150000)))]});
@@ -518,6 +519,29 @@ test('APFS publication never starts a subprocess when importing or saving genera
   for (const [method, original] of originals) Object.defineProperty(childProcess, method, {value: original});
   syncBuiltinESMExports();
  }
+});
+
+test('APFS ordinary media writes v0.5.0 receipt bytes at every publication phase', {skip: process.platform !== 'darwin'}, async t => {
+ const f = fixture(t, 'generated'), checked: string[] = [];
+ setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+  if (!['after_intent', 'after_target_identity', 'after_final', 'after_registered'].includes(point)) return;
+  const file = path.join(f.store.tempDir, 'publications', proof.publicationId + '.json');
+  const raw = readFileSync(file), payload: unknown = JSON.parse(raw.toString('utf8'));
+  const legacy = receiptV050.parse(payload);
+  assert.deepEqual(receiptV051.parse(payload), legacy);
+  const {version, proof: portable, stageRelativePath, stageIdentity, rootIdentity, directoryIdentity,
+   mode, phase, targetIdentity, attempt, abandoned, finalStats} = legacy;
+  // The v0.5.0 writer appends finalStats on the first pass, and registration
+  // reads back through the v0.5.0 schema before writing the registered receipt.
+  const base = {version, proof: portable, stageRelativePath, stageIdentity, rootIdentity, directoryIdentity, mode, phase, targetIdentity};
+  const expected = phase === 'registered' ? {...base, finalStats, attempt, abandoned} : {...base, attempt, abandoned, finalStats};
+  assert.deepEqual(raw, Buffer.from(JSON.stringify(expected)));
+  checked.push(phase);
+ }});
+ const output = await publishProjectOutput(f.store, f.input);
+ f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+ await markProjectOutputRegistered(f.store, output.publication);
+ assert.deepEqual(checked, ['intent', 'copying', 'prepared', 'registered']);
 });
 
 test('known macOS network volumes keep ordinary publication', {skip: process.platform !== 'darwin'}, async t => {

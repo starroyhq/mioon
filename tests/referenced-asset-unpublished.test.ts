@@ -295,7 +295,7 @@ for (const format of ['host volume', 'exFAT'] as const) test(`a substituted proo
     const saved = readFileSync(publicationReceipt);
     const content = JSON.parse(saved.toString('utf8')) as {phase: string;privateCopy?: boolean};
     assert.equal(content.phase, 'prepared');
-    assert.equal(content.privateCopy, !!volume);
+    assert.equal(content.privateCopy, volume ? true : undefined);
 
     // The mismatching record has a real proof but no valid asset metadata.
     // A rollback must never follow that proof into the other request.
