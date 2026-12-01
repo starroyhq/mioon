@@ -2,8 +2,10 @@ import {toAssetMediaDto,publicMediaFingerprint} from './asset-media.ts';
 import {exportControlSchemas,exportControlDescriptions} from './export-controls.ts';
 import {clipAudioExportSchemas,clipAudioExportDescriptions} from './clip-audio-export.ts';
 import {fcpExportSchemas} from './fcp-export.ts';
+import {timelineProcessingSchemas,timelineProcessingDescriptions} from './timeline-processing.ts';
 export * from './export-controls.ts';
 export * from './clip-audio-export.ts';
+export * from './timeline-processing.ts';
 import {workspaceConfigurationSchemas} from './workspace-configuration.ts';
 export * from './workspace-configuration.ts';
 import {taskDispositionSchemas,taskDispositionDescriptions} from './task-dispositions.ts';
@@ -165,6 +167,7 @@ export const schemas={
 'export.fcpxml.start':fcpExportSchemas['export.fcpxml.start'].input,
 'export.fcpxml.get':fcpExportSchemas['export.fcpxml.get'].input,
 'export.fcpxml.cancel':fcpExportSchemas['export.fcpxml.cancel'].input,
+...timelineProcessingSchemas,
 ...workspaceConfigurationSchemas,
 ...taskDispositionSchemas,
 ...projectLifecycleSchemas,
@@ -276,6 +279,7 @@ export const descriptions: Record<string, string> = {
  'export.fcpxml.start':'后台导出格式 5 项目到 FCPXML 1.13 包。使用稳定 requestId。默认写入项目的导出文件夹，其他位置需先在桌面版选择。',
  'export.fcpxml.get':'只读查询一次 Final Cut Pro 导出的进度、结果或失败原因。',
  'export.fcpxml.cancel':'取消一项 Final Cut Pro 导出并清理未完成的包，已结束时返回原状态。',
+ ...timelineProcessingDescriptions,
  'workspace.settings.get':'读取旧版工作区设置客户端的兼容响应',
  'workspace.settings.set':'推进旧版工作区设置的修订号',
  ...taskDispositionDescriptions,

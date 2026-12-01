@@ -39,7 +39,8 @@ export type RecentProject = z.infer<typeof recentProjectSchema>;
 
 /** Durable index kinds name the owning task tables. Final Cut Pro tasks use
  * the export index and have their own kind in the task center view. */
-export const BACKGROUND_TASK_KINDS = Object.freeze(['job', 'export', 'edit_task', 'image_task', 'frame_task', 'scene_task', 'subject_variant_batch'] as const);
+const LEGACY_BACKGROUND_TASK_KINDS = ['job', 'export', 'edit_task', 'image_task', 'frame_task', 'scene_task', 'subject_variant_batch'] as const;
+export const BACKGROUND_TASK_KINDS = Object.freeze([...LEGACY_BACKGROUND_TASK_KINDS, 'timeline-processing'] as const);
 export type BackgroundTaskKind = typeof BACKGROUND_TASK_KINDS[number];
 export {FCPXML_EXPORT_TASK_KIND};
 export const fcpxmlExportTaskSchema = z.object({
@@ -53,7 +54,7 @@ export type FcpExportTask = z.infer<typeof fcpxmlExportTaskSchema>;
 /** An unfinished task. After a restart the backend reopens its project to
  * keep polling and reconciling. */
 export const backgroundTaskIndexEntryV3Schema = z.object({
-  projectId: projectIdSchema, projectFile: absolutePath, kind: z.enum(BACKGROUND_TASK_KINDS), taskId: id, indexedAt: date,
+  projectId: projectIdSchema, projectFile: absolutePath, kind: z.enum(LEGACY_BACKGROUND_TASK_KINDS), taskId: id, indexedAt: date,
 }).strict();
 export const BACKGROUND_TASK_PHASES = Object.freeze(['prepared', 'active', 'blocked', 'archived', 'done'] as const);
 export type BackgroundTaskPhase = typeof BACKGROUND_TASK_PHASES[number];
@@ -62,6 +63,7 @@ const indexRevision = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 /** Optional fields accept the old in-memory ports. Production stores normalize
  * them to unverified discovery records; omission never grants execution. */
 export const backgroundTaskIndexEntrySchema = backgroundTaskIndexEntryV3Schema.extend({
+  kind: z.enum(BACKGROUND_TASK_KINDS),
   phase: z.enum(BACKGROUND_TASK_PHASES).optional(), reason: z.string().min(1).max(200).nullable().optional(),
   sourceHistory: sha256.nullable().optional(), revision: indexRevision.optional(), taskRevision: count.optional(),
 }).strict();
