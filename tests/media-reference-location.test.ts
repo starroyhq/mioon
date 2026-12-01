@@ -7,6 +7,8 @@ import type {TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
 import {mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync} from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {
@@ -14,6 +16,7 @@ import {
   referenceForFile,
 } from '../packages/business/src/media-reference/index.ts';
 import type {LocationFacts, MediaAccess, MountEntry} from '../packages/business/src/media-reference/index.ts';
+import {detectFatProjectVolume, requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
 
 const posix = path.posix, win32 = path.win32;
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypisom', 'latin1'), randomBytes(8000)]);
@@ -84,6 +87,24 @@ test('parseLinuxMountInfo: the escaped mount point and the type after the separa
   // A later mount on the same point covers the earlier one.
   assert.equal(mountFor([...entries, mount('/tmp', 'ext4')], '/tmp/a')?.fileSystem, 'ext4');
   assert.equal(mountFor([], '/tmp/a'), null);
+});
+
+test('Linux publication treats only identified local filesystems as ordinary and preserves network handling', {skip: process.platform !== 'linux'}, async t => {
+  const root = temporary(t), file = path.join(root, 'Film.mioon');
+  const readFile = fsPromises.readFile;
+  let type = '';
+  const probe = t.mock.method(fsPromises, 'readFile', (...args: Parameters<typeof readFile>) => {
+    if (args[0] === '/proc/self/mountinfo') return Promise.resolve(`30 1 8:1 / ${root} rw - ${type} /dev/fixture rw\n`);
+    return readFile(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {probe.mock.restore(); syncBuiltinESMExports();});
+  for (const [fileSystem, expected] of [['ext4', false], ['xfs', false], ['btrfs', false], ['tmpfs', false],
+    ['nfs4', false], ['fuse.sshfs', false], ['vfat', true], ['fuse.exfat', null], ['apfs', null]] as const) {
+    type = fileSystem;
+    assert.equal(await detectFatProjectVolume(file), expected, type);
+    assert.equal(await requiresAllocatedProjectVolumeIdentity(file), expected !== false, type);
+  }
 });
 
 test('cloudSyncProviderOf tells sync folders below the home folder, on macOS and Windows', () => {

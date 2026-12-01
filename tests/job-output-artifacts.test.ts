@@ -1,11 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chmodSync,closeSync,existsSync,fstatSync,ftruncateSync,openSync,readFileSync,readdirSync,statSync,writeSync} from 'node:fs';
-import {mkdtemp,copyFile,readFile,readdir,rename,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,copyFile,readFile,readdir,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {openStore} from '../packages/business/src/project-file/test-store.ts';
+import {setTimeout as delay} from 'node:timers/promises';
+import {ensureProjectRow} from '../apps/server/src/project-host/project-initialization.ts';
+import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
+import {FORMAT4_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
+import {applyFormat5ConversionInside} from '../packages/business/src/project-file/format5-conversion-store.ts';
+import {prepareTrustedFormat5Conversion} from '../packages/business/src/project-file/format5-upgrade.ts';
+import {openStore,openServerTestStore} from '../packages/business/src/project-file/test-store.ts';
+import {createImageSettings} from '../packages/business/src/images/settings.ts';
+import {renderMockImagePng,validatePng} from '../packages/business/src/images/png.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import type {JobRecord} from '../packages/business/src/services.ts';
 import type {Provider} from '../packages/business/src/provider-registry.ts';
@@ -13,17 +21,23 @@ import {startWorker} from '../packages/business/src/jobs.ts';
 import {fileHash,run} from '../packages/business/src/media.ts';
 import {onMediaProcess} from '../packages/business/src/media-processes.ts';
 import {setProjectOutputPublicationTestHooks,isPublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
-import type {ProjectOutputPublicationProof} from '../packages/business/src/project-output-publication.ts';
+import type {ProjectOutputOwner,ProjectOutputPublicationProof} from '../packages/business/src/project-output-publication.ts';
 import {outputArtifactSchema} from '../packages/contracts/src/output-artifact.ts';
+import {DEFAULT_IMAGE_CONFIGURATION} from '../packages/contracts/src/image-settings.ts';
+import {IMAGE_FIXED_OPTIONS,IMAGE_MODELS,imageReceiptSchema,imageTaskResponseSchema} from '../packages/contracts/src/images.ts';
+import {imageReviewResponseSchema} from '../packages/contracts/src/image-reviews.ts';
+import {projectOutputPublicationReceiptSchema} from '../packages/contracts/src/project-output-publication.ts';
 import {PRIVATE_STORAGE_BUFFER_BYTES,writePrivateFileAtomic} from '../packages/contracts/src/private-storage.ts';
 import {isTimelineExportAudioOutcome} from '../packages/contracts/src/timeline-export-float.ts';
 import {isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowledgement.ts';
 import {timelineDeliveryContentDisposition} from '../packages/contracts/src/timeline-delivery.ts';
 import {readTimelineDeliveryDownload} from '../packages/business/src/timeline-delivery-read.ts';
 import {readOwnedTimelineAsset} from '../packages/business/src/timeline-sources.ts';
+import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
+import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
-async function sourceFile(root:string):Promise<string>{const file=path.join(root,'source.mp4');await run('ffmpeg',['-hide_banner','-loglevel','error','-n','-f','lavfi','-i','color=c=blue:s=144x256:r=30:d=0.2','-an','-c:v','libx264','-preset','ultrafast','-threads','1','-pix_fmt','yuv420p',file],{timeout:30000});return file;}
+async function sourceFile(root:string,duration=0.2):Promise<string>{const file=path.join(root,'source.mp4');await run('ffmpeg',['-hide_banner','-loglevel','error','-n','-f','lavfi','-i',`color=c=blue:s=144x256:r=30:d=${duration}`,'-an','-c:v','libx264','-preset','ultrafast','-threads','1','-pix_fmt','yuv420p',file],{timeout:30000});return file;}
 
 const largeOutputBytes = PRIVATE_STORAGE_BUFFER_BYTES + 1;
 
@@ -212,6 +226,237 @@ test('a moved private download stage retains its task and serializes an I/O erro
  assert.equal(retained.status,'downloading');assert.equal(retained.providerJobId,'existing-private-download-job');assert.equal(retained.requestId,job.requestId);assert.equal(retained.submissionCount,1);assert.deepEqual(calls,{submit:1,poll:1,download:1});
  assert.deepEqual(error,{code:'ENOENT',message:'本地产物文件不可用，已保留任务记录',retryable:true});assert.equal(serialized.includes(root),false);assert.equal(serialized.includes(store.tempDir),false);assert.equal(serialized.includes(moved),false);assert.equal(store.list('versions').length,0);assert.equal(store.list('assets').length,0);assert.deepEqual(await readFile(moved),await readFile(source));
 });
+
+test('an unrecoverable legacy exFAT video receipt stops local publication retries without deleting the unowned result',{timeout:120000},async t=>{
+ const volume=await mountProjectVolumeFixture(t,'exFAT');
+ if(!volume)return;
+ const projectDir=path.join(volume.mount,'project');await mkdir(projectDir);
+ const projectFile=path.join(projectDir,'project.mioon');createProjectFile(projectFile);
+ const source=await sourceFile(volume.root),payload=await readFile(source);
+ const open=()=>openServerTestStore({projectFile,locate:()=>({localDir:path.join(volume.root,'local'),cacheDir:path.join(volume.root,'cache'),
+  tempDir:path.join(volume.root,'scratch')})},path.join(volume.root,'app'));
+ let store=open();
+ const calls={submit:0,poll:0,download:0};
+ const provider:Provider={id:'ark',capabilities:{models:['fixture'],inputModes:['text'],aspectRatios:['9:16'],durations:[4],configured:true,enabled:true,mock:false},
+  submit:async()=>{calls.submit++;return{providerJobId:'original-result'};},poll:async()=>{calls.poll++;return{status:'succeeded'};},reconcile:async()=>null,
+  download:async(_id,destination)=>{calls.download++;await copyFile(source,destination);}};
+ const providers=new Map([['ark',provider]]);
+ let services=createServices(store,providers);
+ let worker:ReturnType<typeof startWorker>|undefined;
+ try{
+  const project=row(await services.call('project.create',{name:'Legacy video publication'}));
+  const shot=row(await services.call('shot.create',{projectId:project.id,title:'Frozen output',prompt:'Synthetic blue rectangle',duration:4}));
+  const request={shotId:shot.id,expectedRevision:shot.revision,providerId:'ark',requestId:randomUUID()};
+  const accepted=row(await services.call('generation.submit',request)),jobId=String(accepted.id);
+  let legacy:ReturnType<typeof leaveLegacyPublication>|undefined;
+  const remove=setProjectOutputPublicationTestHooks(store,{fault(point,proof){
+   if(point!=='after_intent'||proof.owner.id!==jobId)return;
+   legacy=leaveLegacyPublication(store,proof,payload.subarray(0,-1));
+   throw Error('Stop with the legacy receipt before allowing the next worker pass');
+  }});
+  try{worker=startWorker(store,services,providers);await worker.tick();await worker.tick();}finally{remove();await worker?.stop();worker=undefined;}
+  assert.ok(legacy);
+  legacy.assertRetained(false);
+  assert.deepEqual(calls,{submit:1,poll:1,download:1});
+  const pending=row(await services.call('job.get',{jobId}));
+  assert.equal(pending.status,'downloading');
+  services.saveJob(store.get('jobs',jobId) as JobRecord,{nextPollAt:0});
+  await services.drain();
+  store.close();
+  store=open();
+  services=createServices(store,providers);
+  worker=startWorker(store,services,providers);await worker.tick();await worker.tick();
+  const finished=row(await services.call('job.get',{jobId}));
+  assert.equal(finished.status,'failed');
+  assert.equal(finished.phase,'output_publication_failed');
+  assert.equal(row(finished.error).code,'INVALID_MEDIA');
+  assert.match(String(row(finished.error).message),/原任务留下的文件身份不符.*已保留文件/u);
+  assert.equal(row(finished.error).retryable,false);
+  assert.equal(finished.requestId,request.requestId);
+  assert.deepEqual(calls,{submit:1,poll:1,download:1});
+  assert.equal(store.list('assets').length,0);assert.equal(store.list('versions').length,0);
+  assert.equal(row(await services.call('generation.submit',request)).id,jobId);
+  legacy.assertRetained();
+ }finally{await worker?.stop();await services.drain();store.close();}
+});
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
+ test(`unknown mount table on ${format} retains accepted media and completes its original publications`, {timeout: 120_000}, async t => {
+  const volume = await projectWriteVolumeFixture(t, format);
+  if (!volume) return;
+  const projectDir = path.join(volume.mount, 'media-project'), source = await sourceFile(volume.root, 4);
+  await mkdir(projectDir);
+  const projectFile = path.join(projectDir, 'Film.mioon');
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT4_PROJECT_SCHEMA_VERSION});
+  const video = await readFile(source), image = await renderMockImagePng();
+  const metadata = {...await validatePng(image), isMock: false, providerRequestId: 'synthetic-image-result', usage: null};
+  const opened = (initializing = false) => openServerTestStore({projectFile, ...(initializing ? {format4: {}} : {}), locate: () => ({
+   localDir: path.join(volume.root, 'local'), cacheDir: path.join(volume.root, 'cache'),
+   tempDir: path.join(volume.root, 'scratch'),
+  })}, path.join(volume.root, 'app'));
+  const mountRead = failProjectMountRead(t);
+  const calls = {submit: 0, poll: 0, download: 0, image: 0};
+  const provider: Provider = {
+   id: 'ark',
+   capabilities: {models: ['fixture'], inputModes: ['text'], aspectRatios: ['9:16'], durations: [4], configured: true, enabled: true, mock: false},
+   submit: async () => {calls.submit++; return {providerJobId: 'synthetic-video-result'};},
+   poll: async () => {calls.poll++; return {status: 'succeeded'};},
+   reconcile: async () => null,
+   download: async (_id, destination) => {calls.download++; await copyFile(source, destination);},
+  };
+  const providers = new Map([['ark', provider]]);
+  const settings = await createImageSettings({
+   persistence: {load: () => null, save: () => {}},
+   secretCodec: {
+    encrypt: value => Buffer.from(value).toString('base64'),
+    decrypt: value => Buffer.from(value, 'base64').toString('utf8'),
+   },
+   storage: {persistentAvailable: true, reasonCode: null},
+  });
+  const setting = await settings.put({
+   expectedRevision: 0, configuration: {...DEFAULT_IMAGE_CONFIGURATION, enabled: true},
+   secret: {action: 'replace', storage: 'persistent', value: 'synthetic-fixture'},
+  });
+  let store = opened(true), worker: ReturnType<typeof startWorker> | undefined;
+  try {
+   ensureProjectRow(store, {name: 'Unknown media volume', timelinePresetId: 'portrait_1080'});
+   const conversion = prepareTrustedFormat5Conversion(store);
+   store.tx(() => applyFormat5ConversionInside(store, conversion));
+  } catch (error) {
+   store.close();
+   await settings.close();
+   throw error;
+  }
+  const assembly = (availableVideo: ReadonlyMap<string, Provider>) => createServices(store, availableVideo, {
+   env: {}, imageOptions: {settings, liveGateway: {generate: async (_input, options) => {
+    calls.image++;
+    assert.equal(calls.image, 1);
+    assert.ok(typeof options?.beforeDispatch === 'function');
+    options.beforeDispatch();
+    return {bytes: image, metadata};
+   }}},
+  });
+  let services = assembly(providers);
+  const readImage = async (taskId: string) => imageTaskResponseSchema.parse(await services.call('image.task.get', {projectId, taskId}));
+  const waitImage = async (taskId: string, expected: string) => {
+   const end = Date.now() + 20_000;
+   while (Date.now() < end) {
+    const task = await readImage(taskId);
+    if (task.state === expected) return task;
+    if (['succeeded', 'failed', 'local_result_error', 'outcome_unknown'].includes(task.state)) {
+     assert.equal(task.state, expected, task.errorCode ?? 'unexpected image state');
+    }
+    await delay(10);
+   }
+   assert.fail(`timed out waiting for image ${expected}`);
+  };
+  const assertPublication = async (assetId: string, kind: 'assets' | 'generated', owner: Pick<ProjectOutputOwner, 'kind' | 'id'>, bytes: Buffer) => {
+   const asset = row(store.get('assets', assetId)), proof = row(asset.publication);
+   assert.ok(isPublishedProjectOutput(asset, {projectId, assetId, owner, targetKind: kind}));
+   const receipt = projectOutputPublicationReceiptSchema.parse(JSON.parse(await readFile(
+    path.join(store.tempDir, 'publications', `${proof.publicationId}.json`), 'utf8',
+   )));
+   assert.equal(receipt.privateCopy, true);
+   assert.equal(receipt.phase, 'registered');
+   assert.deepEqual(await readFile(path.join(projectDir, receipt.proof.relativePath)), bytes);
+   assert.deepEqual(await readdir(path.join(projectDir, '.mioon-export-staging')), []);
+  };
+  try {
+   const upload = {projectId, name: 'Import.png', mimeType: 'image/png', dataBase64: image.toString('base64'), requestId: randomUUID()};
+   const imported = row(await services.call('asset.import', upload));
+   const importedId = String(imported.id);
+   await assertPublication(importedId, 'assets', {kind: 'import', id: importedId}, image);
+   assert.ok(mountRead.calls > 0, 'the real mount lookup failed');
+
+   const editShot = async (operation: Record<string, unknown>) => {
+    const preview = row(await services.call('sequence.preview', {projectId, requestId: randomUUID(),
+     intents: [{side: 'board', operation}]}));
+    assert.ok(preview.envelope, JSON.stringify(preview));
+    const committed = row(await services.call('sequence.commit', {projectId, envelope: preview.envelope, expectedPlanDigest: preview.planDigest}));
+    assert.equal(committed.status, 'applied', JSON.stringify(committed));
+   };
+   const shotId = randomUUID();
+   await editShot({kind: 'board.shot.append', nodeId: shotId, name: 'Accepted result'});
+   const shot = row(store.get('shots', shotId));
+   await editShot({kind: 'board.shot.update', shotId, expectedRevision: shot.revision,
+    patch: {prompt: 'Synthetic blue rectangle', aspectRatio: '9:16', duration: 4}});
+   // The legacy synthetic provider lacks a settings binding to materialize the empty reference list.
+   const generationShot = row(store.get('shots', shotId));
+   store.put('shots', {...generationShot, referenceAssetIds: [], referenceBindings: []});
+   const submission = {shotId, expectedRevision: generationShot.revision, providerId: 'ark', requestId: randomUUID()};
+   const job = row(await services.call('generation.submit', submission)), jobId = String(job.id);
+   const generation = {projectId, name: 'Accepted image', providerId: 'openai', model: IMAGE_MODELS.openai,
+    prompt: 'Synthetic private result', options: {...IMAGE_FIXED_OPTIONS}, requestId: randomUUID()};
+   const review = imageReviewResponseSchema.parse(await services.call('image.review.prepare', {input: generation, settingsRevision: setting.revision}));
+   const approval = {projectId, reviewId: review.id, expectedRevision: review.revision};
+   const stop = new Error('Interrupt publication after retaining the accepted provider result');
+   const stopped: string[] = [];
+   const clear = setProjectOutputPublicationTestHooks(store, {fault(point, proof) {
+    if (point !== 'after_intent' || proof.targetKind !== 'generated') return;
+    stopped.push(proof.owner.kind);
+    throw stop;
+   }});
+   let imageAck: ReturnType<typeof imageTaskResponseSchema.parse>;
+   let pendingImage: ReturnType<typeof imageTaskResponseSchema.parse>;
+   let imageResult: ReturnType<typeof imageReceiptSchema.parse>;
+   let videoResult: ReturnType<typeof outputArtifactSchema.parse>;
+   try {
+    worker = startWorker(store, services, providers);
+    await worker.tick();
+    await worker.tick();
+    await worker.stop();
+    worker = undefined;
+    const pendingVideo = row(await services.call('job.get', {jobId}));
+    assert.equal(pendingVideo.status, 'downloading');
+    assert.equal(row(pendingVideo.error).message, stop.message);
+    videoResult = outputArtifactSchema.parse(JSON.parse(await readFile(path.join(store.tempDir, 'job-results', jobId, 'complete.json'), 'utf8')));
+
+    imageAck = imageTaskResponseSchema.parse(await services.imageApproval(approval));
+    pendingImage = await waitImage(imageAck.id, 'local_result_error');
+    const stage = path.join(store.tempDir, 'image-staging');
+    imageResult = imageReceiptSchema.parse(JSON.parse(await readFile(path.join(stage, `${imageAck.id}.json`), 'utf8')));
+    assert.deepEqual(await readFile(path.join(stage, `${imageAck.id}.png`)), image);
+    assert.equal(pendingImage.dispatched, true);
+    assert.equal(store.list('versions', projectId).length, 0);
+    assert.equal(store.list('assets', projectId).length, 1);
+    assert.deepEqual(stopped, ['generation', 'image']);
+    assert.equal(mountRead.calls, 1, 'the project reuses the result of the failed probe');
+    assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
+   } finally {clear();}
+
+   services.saveJob(store.get('jobs', jobId) as JobRecord, {nextPollAt: 0});
+   await services.drain();
+   store.close();
+   store = opened();
+   services = assembly(new Map());
+   worker = startWorker(store, services, new Map());
+   await worker.tick();
+   await worker.stop();
+   worker = undefined;
+   const completed = row(await services.call('job.get', {jobId}));
+   assert.equal(completed.status, 'succeeded', JSON.stringify(completed.error));
+   assert.equal(completed.versionId, videoResult.versionId);
+   assert.equal(row(store.get('versions', String(videoResult.versionId))).assetId, videoResult.assetId);
+   await assertPublication(videoResult.assetId, 'generated', {kind: 'generation', id: jobId}, video);
+
+   assert.deepEqual(await readImage(imageAck.id), pendingImage);
+   const recover = {projectId, taskId: imageAck.id, expectedRevision: pendingImage.revision, requestId: randomUUID()};
+   const recoverAck = await services.call('image.task.recoverResult', recover);
+   const savedImage = await waitImage(imageAck.id, 'succeeded');
+   assert.equal(savedImage.versionId, imageResult.versionId);
+   await assertPublication(imageResult.assetId, 'generated', {kind: 'image', id: imageAck.id}, image);
+   assert.deepEqual(await services.call('image.task.recoverResult', recover), recoverAck);
+   assert.deepEqual(await services.imageApproval(approval), imageAck);
+   assert.equal(row(await services.call('generation.submit', submission)).id, jobId);
+   assert.equal(row(await services.call('asset.import', upload)).id, imported.id);
+   // A fresh import shares the reopened host's probe, even while the old
+   // store's retry window remains.
+   await services.call('asset.import', {...upload, name: 'After reopen.png', requestId: randomUUID()});
+   assert.equal(mountRead.calls, 2);
+   assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
+  } finally {await worker?.stop(); await services.drain(); store.close(); await settings.close();}
+ });
+}
 
 test('completed generation artifact over 64 MiB resumes after restart, rejects corrupt manifest and registers its exact IDs once',async t=>{
  const root=await mkdtemp(path.join(tmpdir(),'mioon-generation-artifact-')),source=await sourceFile(root);let store=openStore(root),worker:ReturnType<typeof startWorker>|undefined;
