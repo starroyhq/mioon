@@ -28,7 +28,8 @@ import {z} from 'zod';
 import {zodToJsonSchema} from 'zod-to-json-schema';
 import applicationPackage from '../../../package.json' with {type: 'json'};
 import type {OperationName} from '@mioon/contracts';
-import {fcpExportSchemas,type FcpExportOperation} from '../../contracts/src/fcp-export.ts';
+import {fcpExportSchemas} from '../../contracts/src/fcp-export.ts';
+import {premiereExportSchemas} from '../../contracts/src/premiere-export.ts';
 import {schemas as coreSchemas, descriptions as coreDescriptions, parse, operationEffect, effectAnnotations, LOCAL_MUTATION_OPERATIONS, isLocalMutationResponse, isExportPreflightResponse, isTimelineFormatReadResponse, TIMELINE_MUTATION_OPERATIONS, isTimelineMutationResponse, REFERENCE_MUTATION_OPERATIONS, isReferenceMutationResponse, SUBJECT_MUTATION_OPERATIONS, isSubjectMutationResponse, hasRequestNotAppliedProof} from '@mioon/contracts';
 import {isTimelineProcessingOperation, timelineProcessingResponseSchemas, TIMELINE_PROCESSING_WAIT_DEFAULT_MS} from '@mioon/contracts';
 import {resolveConnection, connectionSource, ConnectionError, type ConnectionSource, type LocalConnection} from './connection.ts';
@@ -201,6 +202,7 @@ const keyedMutationOperations = new Set<string>([
   'timeline.processing.retry',
   ...canvasEditingWrites,
 ]);
+const editorExportSchemas = {...fcpExportSchemas, ...premiereExportSchemas};
 interface RpcBody {operation: string; input: Record<string, unknown>}
 function uncertainRequestDetails(body: RpcBody | undefined): Record<string, unknown> {
   if (!body) return {};
@@ -489,8 +491,10 @@ export function createClient(clientOptions: ClientOptions = {}): Client {
       throw new ClientError('BACKEND_PROTOCOL_ERROR', 'The backend returned an invalid subject-generation retry acknowledgement.', {details: {...uncertainRequestDetails(body), submissionMayHaveSucceeded: true}});
     if ((LOCAL_MUTATION_OPERATIONS as readonly string[]).includes(operation) && !isLocalMutationResponse(operation, parsed, result))
       throw new ClientError('BACKEND_PROTOCOL_ERROR', 'The backend returned an invalid mutation acknowledgement.', {details: {...uncertainRequestDetails(body), submissionMayHaveSucceeded: true}});
-    if (Object.hasOwn(fcpExportSchemas, operation) && !fcpExportSchemas[operation as FcpExportOperation].output.safeParse(result).success)
-      throw new ClientError('BACKEND_PROTOCOL_ERROR', 'The backend returned an invalid Final Cut Pro export response.', {details: uncertainRequestDetails(body)});
+    if (Object.hasOwn(editorExportSchemas, operation) && !editorExportSchemas[operation as keyof typeof editorExportSchemas].output.safeParse(result).success) {
+      const editor = Object.hasOwn(fcpExportSchemas, operation) ? 'Final Cut Pro' : 'Premiere Pro';
+      throw new ClientError('BACKEND_PROTOCOL_ERROR', `The backend returned an invalid ${editor} export response.`, {details: uncertainRequestDetails(body)});
+    }
     if ((TIMELINE_MUTATION_OPERATIONS as readonly string[]).includes(operation) && !isTimelineMutationResponse(operation, parsed, result, operation === 'timeline.render' ? timelineRenderWireOptions(result) : undefined))
       throw new ClientError('BACKEND_PROTOCOL_ERROR', 'The backend returned an invalid timeline acknowledgement.', {details: {...uncertainRequestDetails(body), submissionMayHaveSucceeded: true}});
     if ((REFERENCE_MUTATION_OPERATIONS as readonly string[]).includes(operation) && !isReferenceMutationResponse(operation, parsed, result))
