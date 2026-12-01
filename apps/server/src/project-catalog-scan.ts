@@ -1,7 +1,7 @@
 import {lstatSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
-import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION, inspectProjectFormatHeader, projectReadFormatOptions,
+import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION, inspectProjectFormatHeader, projectReadFormatOptions,
   PROJECT_FILE_SCHEMA_VERSION, isSequenceProjectFormat, recoverProjectFile} from '@mioon/business/project-file/index';
 import type {ProjectFileRecovery} from '@mioon/business/project-file/index';
 import {assertProjectReaderRequirementsReadOnly} from '../../../packages/business/src/project-file/connection.ts';
@@ -37,8 +37,8 @@ export function catalogFileGeneration(info: BigIntStats): string {
 export function scanProjectCatalogFile(input: ProjectCatalogScanInput): ProjectCatalogScanResult {
   const {file, generation, birthtime, journalGeneration, checkHeader} = input;
   const targetFormat = input.targetFormat ?? PROJECT_FILE_SCHEMA_VERSION;
-  const developmentProfile = targetFormat === FORMAT6_PROJECT_SCHEMA_VERSION ? projectReadFormatOptions(targetFormat) : undefined;
-  const recoveryProfile = targetFormat === FORMAT4_PROJECT_SCHEMA_VERSION ? {deferLegacyRecovery: true as const} : developmentProfile;
+  const readerProfile = targetFormat === FORMAT6_PROJECT_SCHEMA_VERSION ? projectReadFormatOptions(targetFormat) : undefined;
+  const recoveryProfile = targetFormat === FORMAT4_PROJECT_SCHEMA_VERSION ? {deferLegacyRecovery: true as const} : readerProfile;
   const journal = file + '-journal';
   let changed = false;
   const failChanged = (): never => {
@@ -80,9 +80,10 @@ export function scanProjectCatalogFile(input: ProjectCatalogScanInput): ProjectC
     };
     let status: typeof formatStatuses[number];
     try {
-      const version = inspectProjectFormatHeader(file, developmentProfile, assertHeader);
-      if (version === FORMAT6_PROJECT_SCHEMA_VERSION) assertProjectReaderRequirementsReadOnly(file, developmentProfile);
-      status = version < targetFormat ? 'upgrade-required' : version === targetFormat ? 'current' : 'newer';
+      const version = inspectProjectFormatHeader(file, readerProfile, assertHeader);
+      if (version === FORMAT6_PROJECT_SCHEMA_VERSION) assertProjectReaderRequirementsReadOnly(file, readerProfile);
+      const minimumWritable = targetFormat === FORMAT6_PROJECT_SCHEMA_VERSION ? FORMAT5_PROJECT_SCHEMA_VERSION : targetFormat;
+      status = version < minimumWritable ? 'upgrade-required' : version <= targetFormat ? 'current' : 'newer';
     } catch (error) {
       if (changed) return {recovery: 'changed'};
       if (error instanceof AppError && error.code === PROJECT_READER_UPDATE_REQUIRED) {

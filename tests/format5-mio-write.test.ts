@@ -1,3 +1,4 @@
+import {AppError} from '../packages/contracts/src/app-error.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
@@ -6,6 +7,7 @@ import path from 'node:path';
 import {createProjectStore} from '../packages/business/src/project-file/store.ts';
 import type {ProjectStore} from '../packages/business/src/project-file/store.ts';
 import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
+import {readFormat6UpgradeStatus} from '../packages/business/src/project-file/format6-on-demand.ts';
 import {openServerTestStore} from '../packages/business/src/project-file/test-store.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {findSequenceEditReceipt} from '../packages/business/src/format5-editor-history.ts';
@@ -49,12 +51,12 @@ const groupA = id(40), groupB = id(41), groupImage = id(42), timelineId = id(50)
 const image2 = id(6), subjectId = id(90), subjectVersion = id(91);
 const sha = (letter: string): string => letter.repeat(64);
 
-export function fixture(t: test.TestContext, {withMioRuntime = false, format6 = false} = {}): ProjectStore {
+export function fixture(t: test.TestContext, {withMioRuntime = false, format6 = false, allowFormatUpgrade = false, emptyTimeline = false} = {}): ProjectStore {
   const rootDir = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-mt-read-'));
   const projectFile = path.join(rootDir, 'project.mioon');
   const locate = () => ({localDir: path.join(rootDir, 'records'), cacheDir: path.join(rootDir, 'cache'), tempDir: path.join(rootDir, 'temp')});
   const targetFormat = format6 ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION;
-  const formatGate = format6 ? {allowFormat6: true as const} : {};
+  const formatGate = format6 || allowFormatUpgrade ? {allowFormat6: true as const} : {};
   if (withMioRuntime) createProjectFile(projectFile, {projectId, targetFormat, ...formatGate});
   const store = withMioRuntime ? openServerTestStore({projectFile, locate, ...formatGate}, path.join(rootDir, 'app'))
     : createProjectStore({projectId, projectFile, targetFormat, locate, ...formatGate});
@@ -81,8 +83,9 @@ export function fixture(t: test.TestContext, {withMioRuntime = false, format6 = 
       rect: {x: 0, y: 0, width: 720, height: 1280}, gain: 1, assetId: imageAsset, sourceState: 'ready',
       sequenceSource: {kind: 'media', nodeId: image, segmentGroupId: groupImage}},
   ];
-  const timeline = {id: timelineId, projectId, revision: 1, width: 720, height: 1280, fps: 30, durationFrames: 90,
-    createdAt: at, updatedAt: at, mainTrack: {trackId: video, sequenceNodeId: root}, tracks, clips};
+  const timeline = {id: timelineId, projectId, revision: 1, width: 720, height: 1280, fps: 30,
+    durationFrames: emptyTimeline ? 0 : 90, createdAt: at, updatedAt: at,
+    mainTrack: {trackId: video, sequenceNodeId: root}, tracks, clips: emptyTimeline ? [] : clips};
   const baseline = {version: 1, board: [{nodeId: shotA, kind: 'shot', selectedVersionId: versionA},
     {nodeId: shotB, kind: 'shot', selectedVersionId: null}, {nodeId: image, kind: 'media', assetId: imageAsset}],
     track: [{nodeId: shotA, segmentGroupId: groupA, clipId: clipA, kind: 'shot', versionMode: 'follow', appliedVersionId: versionA},
@@ -109,12 +112,14 @@ export function fixture(t: test.TestContext, {withMioRuntime = false, format6 = 
       .run(subjectVersion, projectId, subjectId, 1, imageAsset, JSON.stringify({id: subjectVersion, projectId,
         subjectId, number: 1, assetId: imageAsset, sha256: mediaSha, mimeType: 'image/png', width: 1080,
         height: 1920, createdAt: at, provenance: {kind: 'user-import', versionId: null, shotId: null, jobId: null}}));
-    store.put('edges', {id: id(80), projectId, kind: 'sequence', source: root, target: shotA, createdAt: at});
-    store.put('edges', {id: id(81), projectId, kind: 'sequence', source: shotA, target: shotB, createdAt: at});
-    store.put('edges', {id: id(82), projectId, kind: 'sequence', source: shotB, target: image, createdAt: at});
+    if (!emptyTimeline) {
+      store.put('edges', {id: id(80), projectId, kind: 'sequence', source: root, target: shotA, createdAt: at});
+      store.put('edges', {id: id(81), projectId, kind: 'sequence', source: shotA, target: shotB, createdAt: at});
+      store.put('edges', {id: id(82), projectId, kind: 'sequence', source: shotB, target: image, createdAt: at});
+    }
     store.put('timelines', timeline);
     store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
-      .run(timelineId, projectId, root, 1, JSON.stringify(baseline));
+      .run(timelineId, projectId, root, 1, JSON.stringify(emptyTimeline ? {version: 1, board: [], track: []} : baseline));
   });
   return store;
 }
@@ -295,12 +300,6 @@ test('Mio reports a foreign unadopted source version without editing the project
 });
 
 test('Mio preserves the format 6 clock lock reason without editing the timeline', async t => {
-  const previous = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
-  t.after(() => {
-    if (previous === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = previous;
-  });
   const store = fixture(t, {withMioRuntime: true, format6: true});
   const step = await rejectedMioSequencePreview(store, {id: 'change_clock', name: 'mioon_sequence_timeline_edit',
     arguments: {kind: 'fps-set', fps: 25}});
@@ -1197,12 +1196,21 @@ test('Mio loads Final Cut Pro tools only on format 5 and records the confirmed p
   }
 });
 
-test('Mio approval freezes the format-6 speed request, allocation and impact before committing', async t => {
-  const store = fixture(t, {withMioRuntime: true, format6: true});
+test('Mio approval freezes the format-6 speed request, allocation and impact before committing',
+  t => exerciseMioSpeedApproval(t, true));
+test('Mio asks before upgrading an existing project, then applies and undoes only the approved edit',
+  t => exerciseMioSpeedApproval(t, false));
+
+async function openMioTimingRuntime(store: ProjectStore, beforeUpgrade?: () => void) {
   const settings = await createTestAgentSettings({persistence: {load: async () => null, save: async () => {}}});
   const services = createServices(store, new Map());
   const journal = createMioJournal(store, mioTestPolicy);
-  const tools = createAgentTaskTools({store, services, journal});
+  let upgradeCalls = 0;
+  const tools = createAgentTaskTools({store, services, journal, withFormatUpgrade(run) {
+    upgradeCalls++;
+    beforeUpgrade?.();
+    return run();
+  }});
   const authorizations = createTestAuthorizations(store, settings);
   const toolName = 'mioon_sequence_timeline_edit';
   let rounds: AgentTaskToolCall[][] = [];
@@ -1216,31 +1224,63 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
   };
   const runtime = createMioRuntime({store, journal, policy: mioTestPolicy, tools, agentSettings: settings,
     authorizations, gateway, selfPort: () => 4318});
-  const clips = () => (store.get('timelines', timelineId) as {clips: Record<string, unknown>[]}).clips;
+  const close = async () => {
+    runtime.close();
+    await runtime.drain();
+    tools.dispose();
+    await services.drain();
+    await settings.close();
+  };
+  try {
+    await putTestAgentConfiguration(settings, {expectedRevision: 0,
+      configuration: defaultTestAgentConfiguration('chat_completions'),
+      secret: {action: 'replace', storage: 'persistent', value: 'SYNTHETIC_MIO_TIMING'}});
+    await authorizeTestScope(authorizations, 'project_agent');
+  } catch (error) {
+    await close();
+    throw error;
+  }
   const settle = async (runId: string) => {await runtime.drain(); return runtime.get(projectId, runId);};
+  const approveMarker = {formatUpgrade: {required: true, approval: 'once', automaticBackup: true}};
+  const submit = async (arguments_: AgentTaskToolCall['arguments']) => {
+    rounds = [
+      [{id: 'load_timing_actions', name: 'mioon_tools_load', arguments: {names: [toolName]}}],
+      [{id: 'edit_timing', name: toolName, arguments: arguments_}],
+    ];
+    const sent = await runtime.send(projectId, {requestId: randomUUID(), text: '调整成片时间',
+      locale: 'zh-Hans', expectedSettingsRevision: testAgentExecution(await settings.get()).revision});
+    const waiting = await settle(sent.run.id);
+    const step = waiting.steps.find(item => item.toolCall?.id === 'edit_timing');
+    assert.ok(step);
+    return {waiting, step, runId: sent.run.id};
+  };
+  return {runtime, journal, close, submit, settle, approveMarker, upgradeCalls: () => upgradeCalls,
+    projectVersion: () => store.db.prepare('PRAGMA project.user_version').get()?.user_version};
+}
+
+async function exerciseMioSpeedApproval(t: test.TestContext, format6: boolean) {
+  const store = fixture(t, {withMioRuntime: true, format6, allowFormatUpgrade: true});
+  const {runtime, journal, close, submit, settle, approveMarker, upgradeCalls, projectVersion} = await openMioTimingRuntime(store);
+  const clips = () => (store.get('timelines', timelineId) as {clips: Record<string, unknown>[]}).clips;
   const speed = {kind: 'clip-speed', clipId: clipA, setting: {speed: {kind: 'constant', rate: {numerator: 2, denominator: 1}},
     direction: 'forward', pitchShift: false, interpolation: 'off'} as const};
   const freeze = {kind: 'freeze-frame', clipId: clipA, atFrame: 6, durationFrames: 10} as const;
   try {
-    await putTestAgentConfiguration(settings, {expectedRevision: 0,
-      configuration: defaultTestAgentConfiguration('chat_completions'),
-      secret: {action: 'replace', storage: 'persistent', value: 'SYNTHETIC_MIO_SPEED'}});
-    await authorizeTestScope(authorizations, 'project_agent');
+    assert.equal(mioTestPolicy.policy().modes.local_reversible, 'direct');
     for (const [decision, requested, durationFrames] of [
       ['deny', speed, 15], ['deny', freeze, 10], ['stale', freeze, 10], ['approve', speed, 15], ['approve', freeze, 10],
     ] as const) {
-      rounds = [
-        [{id: 'load_speed_actions', name: 'mioon_tools_load', arguments: {names: [toolName]}}],
-        [{id: 'edit_speed', name: toolName, arguments: requested}],
-      ];
       const baseline = clips();
-      const sent = await runtime.send(projectId, {requestId: randomUUID(), text: '调整首段素材时间',
-        locale: 'zh-Hans', expectedSettingsRevision: testAgentExecution(await settings.get()).revision});
-      const waiting = await settle(sent.run.id);
+      const needsUpgrade = projectVersion() === FORMAT5_PROJECT_SCHEMA_VERSION;
+      const callsBefore = upgradeCalls();
+      const {waiting, step, runId} = await submit(requested);
       assert.equal(waiting.run.status, 'awaiting_approval', JSON.stringify(waiting.steps.map(({status, error}) => ({status, error}))));
-      const step = waiting.steps.find(item => item.toolCall?.id === 'edit_speed');
-      assert.ok(step);
       assert.equal(step.tier, 'local_reversible');
+      if (needsUpgrade) {
+        assert.deepEqual(step.result, approveMarker);
+        assert.equal(readFormat6UpgradeStatus(store, step.id).status, 'unknown');
+      } else assert.equal(step.result, undefined);
+      assert.equal(upgradeCalls(), callsBefore);
       assert.ok(step.display?.fields.some(field => field.property === 'durationFrames' && field.after === durationFrames));
       assert.ok(step.targets?.some(target => target.id === clipB), 'the approval sees the affected suffix');
       const evidence = (journal.step(step.id).data as {speedPlan: {
@@ -1256,8 +1296,8 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
       }
       const control = {action: decision === 'deny' ? 'deny' : 'approve', stepId: step.id,
         requestId: randomUUID(), expectedRevision: waiting.run.revision};
-      await runtime.action(projectId, sent.run.id, control);
-      const done = await settle(sent.run.id);
+      await runtime.action(projectId, runId, control);
+      const done = await settle(runId);
       const finished = done.steps.find(item => item.id === step.id);
       assert.ok(finished);
       if (decision !== 'approve') {
@@ -1266,6 +1306,11 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
         assert.deepEqual(done.changes, []);
         assert.deepEqual(clips(), baseline);
         assert.equal(findSequenceEditReceipt(store, step.id), null);
+        if (needsUpgrade) {
+          assert.equal(projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+          assert.equal(readFormat6UpgradeStatus(store, step.id).status, 'unknown');
+        }
+        assert.equal(upgradeCalls(), callsBefore);
         continue;
       }
       assert.equal(finished.status, 'completed', JSON.stringify(finished.error));
@@ -1276,7 +1321,15 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
       assert.ok(result.speed.movedClipIds.includes(clipB));
       assert.doesNotMatch(JSON.stringify(result), /"(?:basis|timing|outputWindow)"/u);
       const receipt = findSequenceEditReceipt(store, step.id);
-      assert.equal(receipt?.inputDigest, evidence.digest);
+      if (needsUpgrade) {
+        assert.deepEqual((finished.result as {formatUpgrade: unknown}).formatUpgrade, {status: 'applied'});
+        assert.deepEqual(readFormat6UpgradeStatus(store, step.id), {
+          projectId, requestId: step.id, projectVersion: FORMAT6_PROJECT_SCHEMA_VERSION,
+          status: 'applied', receipt: receipt?.receipt,
+        });
+      } else assert.equal(receipt?.inputDigest, evidence.digest);
+      assert.equal(projectVersion(), FORMAT6_PROJECT_SCHEMA_VERSION);
+      assert.equal(upgradeCalls(), callsBefore + Number(needsUpgrade));
       assert.equal(receipt?.receipt.actionId, step.id);
       assert.equal(readSequenceEditHistory(store, 'mio').undo?.actionId, step.id);
       if (requested.kind === 'freeze-frame') {
@@ -1284,22 +1337,94 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
         assert.ok(clips().some(clip => clip.id === evidence.allocation.splitClips[0]?.rightClipId));
       }
       const applied = clips();
-      assert.deepEqual(await runtime.action(projectId, sent.run.id, control), done);
+      assert.deepEqual(await runtime.action(projectId, runId, control), done);
       assert.deepEqual(clips(), applied);
       assert.deepEqual(findSequenceEditReceipt(store, step.id), receipt);
-      const reversed = await runtime.action(projectId, sent.run.id, {action: 'undo_change', changeId: done.changes[0]!.id,
+      const reversed = await runtime.action(projectId, runId, {action: 'undo_change', changeId: done.changes[0]!.id,
         requestId: randomUUID(), expectedRevision: done.run.revision});
       assert.equal(reversed.changes[0]?.status, 'reverted');
       assert.equal(readSequenceEditHistory(store, 'mio').redo?.actionId, step.id);
       assert.deepEqual(clips(), baseline);
+      assert.equal(projectVersion(), FORMAT6_PROJECT_SCHEMA_VERSION);
+      if (needsUpgrade) assert.equal(readFormat6UpgradeStatus(store, step.id).status, 'applied');
     }
   } finally {
-    runtime.close();
-    await runtime.drain();
-    tools.dispose();
-    await services.drain();
-    await settings.close();
+    await close();
   }
+}
+
+test('Mio keeps a locked clock refusal and upgrades an empty project only on approval', async t => {
+  const clock = {kind: 'fps-set', fps: 25} as const;
+  const occupied = fixture(t, {withMioRuntime: true, allowFormatUpgrade: true});
+  const full = await openMioTimingRuntime(occupied);
+  try {
+    const {step} = await full.submit(clock);
+    assert.equal(step.error?.code, 'TIMELINE_FPS_LOCKED');
+    assert.deepEqual((step.result as {error: {details: unknown}}).error.details, {reason: 'TIMELINE_NOT_EMPTY'});
+    assert.equal(full.upgradeCalls(), 0);
+    assert.equal(full.projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+  } finally {await full.close();}
+
+  const empty = fixture(t, {withMioRuntime: true, allowFormatUpgrade: true, emptyTimeline: true});
+  const edits = await openMioTimingRuntime(empty);
+  const fps = () => readFormat5TimelineRecord(empty.db, 'project')?.fps;
+  try {
+    for (const action of ['deny', 'approve'] as const) {
+      const {waiting, step, runId} = await edits.submit(clock);
+      assert.equal(waiting.run.status, 'awaiting_approval', JSON.stringify(step.error));
+      assert.deepEqual(step.result, edits.approveMarker);
+      assert.equal(fps(), 30);
+      assert.equal(edits.projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+      assert.equal(edits.upgradeCalls(), 0);
+      const control = {action, stepId: step.id, expectedRevision: waiting.run.revision, requestId: randomUUID()};
+      await edits.runtime.action(projectId, runId, control);
+      const done = await edits.settle(runId);
+      if (action === 'deny') {
+        assert.equal(readFormat6UpgradeStatus(empty, step.id).status, 'unknown');
+        assert.equal(edits.projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+        assert.equal(fps(), 30);
+        assert.deepEqual(done.changes, []);
+        continue;
+      }
+      const finished = done.steps.find(item => item.id === step.id);
+      assert.equal(finished?.status, 'completed', JSON.stringify(finished?.error));
+      assert.equal(edits.upgradeCalls(), 1);
+      assert.equal(readFormat6UpgradeStatus(empty, step.id).status, 'applied');
+      assert.equal(fps(), 25);
+      assert.deepEqual(await edits.runtime.action(projectId, runId, control), done);
+      assert.equal(done.changes.length, 1);
+      assert.deepEqual(done.changes[0]!.targets.map(target => target.kind), ['timeline']);
+      const undone = await edits.runtime.action(projectId, runId, {action: 'undo_change',
+        changeId: done.changes[0]!.id, requestId: randomUUID(), expectedRevision: done.run.revision});
+      assert.equal(undone.changes[0]?.status, 'reverted');
+      assert.equal(fps(), 30);
+      assert.equal(edits.projectVersion(), FORMAT6_PROJECT_SCHEMA_VERSION);
+    }
+  } finally {await edits.close();}
+});
+
+test('Mio returns the structured backup replay refusal without marking the edit unknown', async t => {
+  const store = fixture(t, {withMioRuntime: true, allowFormatUpgrade: true, emptyTimeline: true});
+  const details = {reason: 'BACKUP_REPLAY_MISMATCH'};
+  const edits = await openMioTimingRuntime(store, () => {
+    throw new AppError('PROJECT_FORMAT_BACKUP_FAILED', '无法核对这次升级留下的备份，请重新发起操作。', 409, details);
+  });
+  try {
+    const {waiting, step, runId} = await edits.submit({kind: 'fps-set', fps: 25});
+    assert.equal(step.status, 'awaiting_approval');
+    await edits.runtime.action(projectId, runId, {action: 'approve', stepId: step.id,
+      expectedRevision: waiting.run.revision, requestId: randomUUID()});
+    const done = await edits.settle(runId);
+    const finished = done.steps.find(item => item.id === step.id);
+    assert.equal(finished?.status, 'failed');
+    assert.equal(finished?.error?.code, 'PROJECT_FORMAT_BACKUP_FAILED');
+    const result = finished?.result as {error: {details: unknown; mutationOutcome: string}; formatUpgrade: {status: string}};
+    assert.deepEqual(result.error.details, details);
+    assert.equal(result.error.mutationOutcome, 'not_applied');
+    assert.equal(result.formatUpgrade.status, 'not_applied');
+    assert.equal(edits.projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+    assert.deepEqual(done.changes, []);
+  } finally {await edits.close();}
 });
 
 test('recording the Mio speed result and inserting a freeze share one transaction', t => {

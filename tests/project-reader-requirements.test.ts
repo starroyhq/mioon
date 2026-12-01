@@ -19,8 +19,9 @@ import {testEnv} from './helpers/test-env.ts';
 
 const format6 = {allowFormat6: true} as const;
 const at = '2026-01-01T00:00:00.000Z';
+const futureFeature = 'future-timeline-reader-v1';
 const updateError = {code: PROJECT_READER_UPDATE_REQUIRED, status: 409,
-  details: {database: 'project', formatVersion: FORMAT6_PROJECT_SCHEMA_VERSION, unsupportedFeatures: [TIMELINE_FPS_READER_FEATURE]}};
+  details: {database: 'project', formatVersion: FORMAT6_PROJECT_SCHEMA_VERSION, unsupportedFeatures: [futureFeature]}};
 
 function fixture(t: TestContext) {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-reader-metadata-'));
@@ -50,8 +51,12 @@ function editClosed(file: string, callback: (db: DatabaseSync) => void) {
   try {callback(db);} finally {db.close();}
 }
 
+function setReaderFeature(db: DatabaseSync, feature: string) {
+  db.prepare("UPDATE projects SET data=json_set(data,'$.requiredReaderFeatures',json_array(?))").run(feature);
+}
+
 function setFutureFps(db: DatabaseSync) {
-  db.prepare("UPDATE projects SET data=json_set(data,'$.requiredReaderFeatures',json_array(?))").run(TIMELINE_FPS_READER_FEATURE);
+  setReaderFeature(db, futureFeature);
   db.exec("UPDATE timelines SET data=json_set(data,'$.fps',24)");
 }
 
@@ -82,8 +87,10 @@ test('format 6 accepts an empty declaration and requires an fps marker for non-3
   assert.equal(inspectProjectFormatReadOnly(f.projectFile, format6).formatVersion, FORMAT6_PROJECT_SCHEMA_VERSION);
   editClosed(f.projectFile, db => db.exec("UPDATE timelines SET data=json_set(data,'$.fps',24)"));
   assert.throws(() => inspectProjectFormatReadOnly(f.projectFile, format6), {code: 'PROJECT_INVALID'});
-  editClosed(f.projectFile, setFutureFps);
+  editClosed(f.projectFile, db => setReaderFeature(db, futureFeature));
   assert.throws(() => inspectProjectFormatReadOnly(f.projectFile, format6), updateError);
+  editClosed(f.projectFile, db => setReaderFeature(db, TIMELINE_FPS_READER_FEATURE));
+  assert.equal(inspectProjectFormatReadOnly(f.projectFile, format6).formatVersion, FORMAT6_PROJECT_SCHEMA_VERSION);
 });
 
 test('a held transaction cannot install a future declaration or notify observers about it', t => {
@@ -91,7 +98,7 @@ test('a held transaction cannot install a future declaration or notify observers
   const unregister = registerProjectTransactionObserver(store.db, () => assert.fail('unsupported transaction reached its observer'));
   try {
     assert.throws(() => store.tx(() => store.put('projects', {...project,
-      requiredReaderFeatures: [TIMELINE_FPS_READER_FEATURE],
+      requiredReaderFeatures: [futureFeature],
     })), updateError);
   } finally {unregister();}
   assert.deepEqual(store.get('projects', project.id), project);

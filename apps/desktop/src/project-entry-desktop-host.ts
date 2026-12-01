@@ -6,7 +6,7 @@ import type {ProjectEntryDesktopRequest,ProjectLocationFacts,ProjectStoragePurpo
 import {projectEntryWindowSchema,projectEntrySourceObservationSchema,projectFormatSourceSchema} from '../../../packages/contracts/src/project-entry-native.ts';
 import type {ProjectEntryWindow,ProjectFormatSource} from '../../../packages/contracts/src/project-entry-native.ts';
 import {projectFormatUpgradeFromError,projectFormatReadOnlyViewSchema} from '../../../packages/contracts/src/project-format-upgrade.ts';
-import type {ProjectFormatUpgradePreview} from '../../../packages/contracts/src/project-format-upgrade.ts';
+import type {ProjectFormatUpgradePreview, ProjectFormatUpgradeProgress} from '../../../packages/contracts/src/project-format-upgrade.ts';
 import {projectCopySourceSchema,projectCopyResponseSchema} from '../../../packages/contracts/src/project-copies.ts';
 import type {ProjectCopyResponse} from '../../../packages/contracts/src/project-copies.ts';
 import {recentProjectSchema} from '../../../packages/contracts/src/project-registry.ts';
@@ -36,6 +36,7 @@ interface Options<E,W>{
  openPrivacySettings?(owner:ProjectEntryDesktopOwner<W>):Promise<void>;
  revealVerifiedPath?(owner:ProjectEntryDesktopOwner<W>,file:string):void|Promise<void>;
  notifyPendingOpen?(owner:ProjectEntryDesktopOwner<W>,notice:ProjectPendingOpenNotice):void;
+ notifyFormatUpgradeProgress?(owner:ProjectEntryDesktopOwner<W>,event:ProjectFormatUpgradeProgress):void;
 }
 type CopySource=ReturnType<typeof projectCopySourceSchema.parse>;
 type UpgradeTicket<W>={kind:'upgrade';source:ProjectFormatSource;facts:ProjectLocationFacts;owner:ProjectEntryDesktopOwner<W>;expires:number;registered:boolean;
@@ -167,9 +168,17 @@ export function createProjectEntryDesktopHost<E,W>(options:Options<E,W>){
   },
   async openPath(owner:ProjectEntryDesktopOwner<W>,file:string,admission?:ProjectEntryLocationAdmission<W>){check(owner);clearUpgrade(owner);return selectedOpen(owner,file,admission);},
   async dispatch(event:E,raw:unknown):Promise<unknown>{
-   if(Buffer.byteLength(JSON.stringify(raw))>PROJECT_ENTRY_DESKTOP_LIMITS.requestBytes)throw unavailable('PROJECT_ENTRY_LIMIT');
+   const maxBytes=raw&&typeof raw==='object'&&'action'in raw&&raw.action==='confirmFormatUpgrade'
+    ?64*1024:PROJECT_ENTRY_DESKTOP_LIMITS.requestBytes;
+   if(Buffer.byteLength(JSON.stringify(raw))>maxBytes)throw unavailable('PROJECT_ENTRY_LIMIT');
    const request=projectEntryDesktopRequestSchema.parse(raw),owner=options.ownerForEvent(event);
    if(!owner||closed||!owner.isCurrent())throw unavailable();
+   if(request.action==='formatUpgradeStatus'){
+    if(owner.projectId!==request.projectId)throw unavailable();
+    const result=await options.backend.formatUpgradeStatus({projectId:request.projectId,requestId:request.requestId,
+     windowId:owner.windowId,contextId:owner.contextId});
+    check(owner);return result;
+   }
    if(request.action==='capabilities'){
     const ready=options.isReady();
     if(!ready)return {ready:false,create:false,open:false,saveAs:false,duplicate:false,copyTo:false,adoptCopy:false};
@@ -188,6 +197,14 @@ export function createProjectEntryDesktopHost<E,W>(options:Options<E,W>){
    if(busy.has(ownerKey)||busy.size>=PROJECT_ENTRY_DESKTOP_LIMITS.pending)throw unavailable('PROJECT_ENTRY_BUSY');
    busy.add(ownerKey);
    try{
+    if(request.action==='confirmFormatUpgrade'){
+     if(owner.projectId!==request.projectId)throw unavailable();
+     const result=await options.backend.confirmFormatUpgrade({projectId:request.projectId,requestId:request.requestId,
+      preview:request.preview,action:request.edit,windowId:owner.windowId,contextId:owner.contextId},
+     progress=>{if(owner.isCurrent())options.notifyFormatUpgradeProgress?.(owner,progress);});
+     try{mutationResult(owner);}catch(error){throw Object.assign(error as Error,{details:{projectId:request.projectId,requestId:request.requestId}});}
+     return result;
+    }
     if(request.action==='listRecent'){const result=await options.backend.listRecent();check(owner);return result;}
     if(request.action==='openPrivacySettings'){
      if(!options.openPrivacySettings)throw unavailable();await options.openPrivacySettings(owner);check(owner);return null;

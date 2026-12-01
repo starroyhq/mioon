@@ -14,7 +14,7 @@ import {PROJECT_ENTRY_CONTROL_LIMITS} from '../packages/contracts/src/project-en
 import {projectApiPath} from '../packages/contracts/src/project-file.ts';
 import type {AgentTaskEditingClaimGroup,AgentTaskEditingInput} from '../packages/contracts/src/agent-tasks-v2.ts';
 import type {ProjectEntryControlPort} from '../packages/contracts/src/project-entry-native.ts';
-import {CACHE_SCHEMA_VERSION,createProjectFile,FORMAT4_HISTORY_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION,HISTORY_SCHEMA_VERSION,isProjectFileHeld,openProjectStore,openStore,PROJECT_FILE_SCHEMA_VERSION} from '../packages/business/src/project-file/index.ts';
+import {CACHE_SCHEMA_VERSION,createProjectFile,FORMAT4_HISTORY_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_HISTORY_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION,HISTORY_SCHEMA_VERSION,isProjectFileHeld,openProjectStore,openStore,PROJECT_FILE_SCHEMA_VERSION} from '../packages/business/src/project-file/index.ts';
 import {openAppLibrary,isAppLibraryHeld} from '../packages/business/src/app-db/index.ts';
 import type {NativeAssetMediaPort} from '../packages/contracts/src/asset-media-native.ts';
 import {createProjectEntries} from '../apps/server/src/project-entries.ts';
@@ -389,4 +389,39 @@ test('prepare-acquire resolves a moved registration through the real bridge befo
  const request=wrongResponses[0] as {requestId:string};
  proxy.handle({type:'project-entry-control-response',version:1,backendId:f.backendId,requestId:request.requestId,ok:true,data:{...prepared,projectId:randomUUID()}});
  await assert.rejects(pending,{code:'PROJECT_ENTRY_UNAVAILABLE'});
+});
+
+test('format upgrade progress matches the original request and a lost IPC reply keeps its ID', async t => {
+ const progress: unknown[] = [];
+ let form: Parameters<NonNullable<ProjectEntryControlPort['confirmFormatUpgrade']>>[0];
+ const f = await fixture(t, control => ({
+  ...control,
+  confirmFormatUpgrade(input, listener) {
+   form = input;
+   listener?.({projectId: input.projectId, requestId: randomUUID(), phase: 'upgrading'});
+   listener?.({projectId: input.projectId, requestId: input.requestId, phase: 'upgrading'});
+   return {projectId: input.projectId, requestId: input.requestId, projectVersion: 6, status: 'action-not-applied'};
+  },
+  formatUpgradeStatus(input) {
+   assert.equal(input.requestId, form.requestId);
+   return {projectId: input.projectId, requestId: input.requestId, projectVersion: 6, status: 'action-not-applied'};
+  },
+ }), (message, deliver) => {
+  const reply = message as {type: string; data?: {status?: string}};
+  if (reply.type !== 'project-entry-control-response' || reply.data?.status !== 'action-not-applied' || seenOutcome) {
+   deliver();
+  }
+ });
+ let seenOutcome = false;
+ const owner = {projectId: f.projectId, windowId: randomUUID(), contextId: randomUUID(), requestId: randomUUID()};
+ const preview = {projectId: f.projectId, contentSequence: 1, contentToken: 'b'.repeat(32),
+  projectVersion: 5, historyVersion: FORMAT5_HISTORY_SCHEMA_VERSION,
+  targetProjectVersion: 6, targetHistoryVersion: FORMAT5_HISTORY_SCHEMA_VERSION} as const;
+ await assert.rejects(f.client.request({operation: 'confirmFormatUpgrade',
+  input: {...owner, preview, action: {kind: 'timeline-fps', fps: 25}}},
+  {timeoutMs: 200, upgradeProgress: event => progress.push(event)}),
+ {code: 'PROJECT_ENTRY_OUTCOME_UNKNOWN', details: {operation: 'confirmFormatUpgrade', requestId: owner.requestId}});
+ assert.deepEqual(progress, [{projectId: owner.projectId, requestId: owner.requestId, phase: 'upgrading'}]);
+ seenOutcome = true;
+ assert.equal((await f.client.api.formatUpgradeStatus(owner)).status, 'action-not-applied');
 });

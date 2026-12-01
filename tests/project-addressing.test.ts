@@ -18,6 +18,7 @@ import {FCP_EXPORT_OPERATIONS} from '../packages/contracts/src/fcp-export.ts';
 const TOKEN = 'synthetic-project-addressing-token';
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const PREVIS_OUTPUT_OPERATIONS = ['previs.output.publish', 'previs.output.lookup'] as const;
+const PROJECT_UPGRADE_OPERATIONS = ['project.format.upgrade', 'project.format.upgrade.get'] as const;
 type Json = Record<string, unknown>;
 const sharedSchema = (operation: string): Parameters<typeof jsonSchema>[0] =>
   (schemas as unknown as Record<string, Parameters<typeof jsonSchema>[0]>)[operation];
@@ -32,11 +33,11 @@ const requires = (schema: unknown, field: string): boolean => {
 
 test('every operation has exactly one address: app-level, entity-addressed, or the project its input names', () => {
   const operations = Object.keys(schemas);
-  assert.equal(operations.length, 179);
+  assert.equal(operations.length, 181);
   for(const operation of ['canvas.copy.snapshot','image.service.list','asset.media.location.list'])assert.ok(operations.includes(operation),operation);
   assert.equal(operations.includes('project.notes.set'), false);
   assert.equal(operations.includes('sequence.undo-action'), false);
-  for (const operation of [...PREVIS_OUTPUT_OPERATIONS, ...FCP_EXPORT_OPERATIONS]) {
+  for (const operation of [...PREVIS_OUTPUT_OPERATIONS, ...FCP_EXPORT_OPERATIONS, ...PROJECT_UPGRADE_OPERATIONS]) {
     assert.ok(Object.hasOwn(schemas, operation), operation);
     assert.equal(isAppLevelOperation(operation), false, operation);
     assert.equal(isEntityAddressedOperation(operation), false, operation);
@@ -77,7 +78,7 @@ test('rpcPathFor and the CLI/MCP project address', () => {
   assert.deepEqual(splitProjectAddress('job.get', {projectId, jobId}), {input: {jobId}, projectId});
   assert.deepEqual(splitProjectAddress('job.get', {jobId}), {input: {jobId}});
   assert.deepEqual(splitProjectAddress('project.get', {projectId}), {input: {projectId}}, 'an input that names its project is left whole');
-  for (const operation of [...PREVIS_OUTPUT_OPERATIONS, ...FCP_EXPORT_OPERATIONS]) {
+  for (const operation of [...PREVIS_OUTPUT_OPERATIONS, ...FCP_EXPORT_OPERATIONS, ...PROJECT_UPGRADE_OPERATIONS]) {
     const input = {projectId};
     assert.equal(inputProjectId(operation, input), projectId, operation);
     assert.equal(rpcPathFor(operation, input, other), projectRpcPath(projectId), operation);

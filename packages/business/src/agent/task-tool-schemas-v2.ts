@@ -1,6 +1,6 @@
 // Generated with node scripts/generate-agent-task-schemas.ts.
 // Shared runtime schemas remain authoritative; host supplies project identity and replay keys.
-export const AGENT_TASK_TOOL_SCHEMA_HASH="9ca6353a714e542d94740678ddb99cec51ae8d5801828b6dc2de3488c66a9cc5";
+export const AGENT_TASK_TOOL_SCHEMA_HASH="1a79d1a0d38dde0b513d25bcbfc9a9cb842f179c8d68d89020864e2c2f12ec10";
 export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
  "sequence.preview": {
   "type": "object",
@@ -17610,6 +17610,86 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
    "width",
    "height"
   ],
+  "additionalProperties": false
+ },
+ "project.format.upgrade": {
+  "type": "object",
+  "properties": {
+   "preview": {
+    "type": "object",
+    "properties": {
+     "contentSequence": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+     },
+     "contentToken": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+     },
+     "projectVersion": {
+      "type": "number",
+      "enum": [
+       3,
+       4,
+       5
+      ]
+     },
+     "historyVersion": {
+      "anyOf": [
+       {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991,
+        "exclusiveMinimum": 0
+       },
+       {
+        "type": "null"
+       }
+      ]
+     },
+     "targetProjectVersion": {
+      "type": "number",
+      "enum": [
+       4,
+       5,
+       6
+      ]
+     },
+     "targetHistoryVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "exclusiveMinimum": 0
+     }
+    },
+    "required": [
+     "contentSequence",
+     "contentToken",
+     "projectVersion",
+     "historyVersion",
+     "targetProjectVersion",
+     "targetHistoryVersion"
+    ],
+    "additionalProperties": false,
+    "description": "The exact formatUpgrade preview from the rejected edit."
+   },
+   "confirm": {
+    "type": "boolean",
+    "const": true,
+    "description": "Set only after the user explicitly approves the irreversible upgrade."
+   }
+  },
+  "required": [
+   "preview",
+   "confirm"
+  ],
+  "additionalProperties": false
+ },
+ "project.format.upgrade.get": {
+  "type": "object",
+  "properties": {},
+  "required": [],
   "additionalProperties": false
  },
  "canvas.copy.snapshot": {

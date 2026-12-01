@@ -11,7 +11,7 @@ import {PROJECT_READER_UPDATE_REQUIRED} from '../../../../packages/contracts/src
 import {isProjectId, PROJECT_FILE_EXISTS, PROJECT_FILE_EXTENSION, PROJECT_HISTORY_FILE} from '../../../../packages/contracts/src/project-file.ts';
 import {PROJECT_NAME_MAX_LENGTH, projectNameProblem} from '../../../../packages/contracts/src/project-name.ts';
 import type {ProjectFileIdentity, RecentProject} from '../../../../packages/contracts/src/project-registry.ts';
-import {createProjectFile, FORMAT4_HISTORY_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, inspectProjectFormatHeader,
+import {createProjectFile, FORMAT4_HISTORY_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, inspectProjectFormatHeader,
   isSequenceProjectFormat, openProjectStore, previewSequenceFormatUpgrade, PROJECT_FILE_SCHEMA_VERSION, projectReadFormatOptions,
   recoverProjectFile, registerProjectTransactionFence, sameContentStamp, upgradeProjectSequenceFormat} from '../../../../packages/business/src/project-file/index.ts';
 import type {Format4Options, Format4UpgradePreview, OpenProjectConnectionOptions, ProjectCopyCheck, ProjectFileFormat, ProjectLocation, ProjectStore} from '../../../../packages/business/src/project-file/index.ts';
@@ -392,11 +392,11 @@ export function createProjectHostManager<Runtime extends ProjectHostRuntime = Pr
   const preflightLegacy = (file: string, projectId: string, location: ProjectLocation, expected?: ProjectFormatUpgradePreview): void => {
     if (isSequenceProjectFormat(targetFormat)) {
       const version = inspectProjectFormatHeader(file, readFormat);
-      if (version === targetFormat) {
+      if (isSequenceProjectFormat(version)) {
         if (readFormat?.allowFormat6) assertProjectReaderRequirementsReadOnly(file, readFormat);
         return;
       }
-      const preview = previewSequenceFormatUpgrade(targetFormat, file, projectId, path.join(location.localDir, PROJECT_HISTORY_FILE));
+      const preview = previewSequenceFormatUpgrade(FORMAT5_PROJECT_SCHEMA_VERSION, file, projectId, path.join(location.localDir, PROJECT_HISTORY_FILE));
       if (!preview) return;
       if (!expected || !upgradeMatches(preview, expected)) throw new AppError('PROJECT_FORMAT_UPGRADE_REQUIRED', '请确认升级项目格式。升级前将保留旧格式备份。', 409, preview);
       writeAllowed();
@@ -420,10 +420,13 @@ export function createProjectHostManager<Runtime extends ProjectHostRuntime = Pr
   const kernelOpen = (projectFile: string, location: (projectId: string) => ProjectLocation,
     checkCopy: ProjectCopyCheck, expected?: ProjectFormatUpgradePreview): ProjectStore => {
     if (isSequenceProjectFormat(targetFormat)) {
-      const preview = expected?.targetProjectVersion === targetFormat ? expected : previewSequenceFormatUpgrade(targetFormat, projectFile);
+      const format = inspectProjectFormatHeader(projectFile, readFormat);
+      const preview = isSequenceProjectFormat(format) ? null
+        : expected?.targetProjectVersion === FORMAT5_PROJECT_SCHEMA_VERSION ? expected
+          : previewSequenceFormatUpgrade(FORMAT5_PROJECT_SCHEMA_VERSION, projectFile);
       if (preview) {
         if (!expected || !upgradeMatches(preview, expected)) throw new AppError('PROJECT_FORMAT_UPGRADE_REQUIRED', '请确认升级项目格式。升级前将保留旧格式备份。', 409, preview);
-        return upgradeProjectSequenceFormat(targetFormat, {projectFile, locate: location, checkCopy, approveUpgrade: value => {
+        return upgradeProjectSequenceFormat(FORMAT5_PROJECT_SCHEMA_VERSION, {projectFile, locate: location, checkCopy, approveUpgrade: value => {
           if (!upgradeMatches(value, expected!)) return false;
           writeAllowed();
           return true;

@@ -465,14 +465,10 @@ test('replace-source pins a main-track shot to a matching version of that shot',
 
 test('CLI and MCP preview, commit, replay and undo both format-6 speed actions', {timeout: 90_000}, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-cli-speed-'));
-  const oldFlag = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
   let server!: Awaited<ReturnType<typeof startServer>>;
   t.after(async () => {
     try { await server?.close(); }
     finally {
-      if (oldFlag === undefined) delete process.env.MIOON_FORMAT6_DEV;
-      else process.env.MIOON_FORMAT6_DEV = oldFlag;
       rmSync(root, {recursive: true, force: true});
     }
   });

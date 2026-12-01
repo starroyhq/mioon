@@ -421,14 +421,10 @@ test('GE-a real worker publishes a synthetic version into the placeholder', asyn
 
 test('format 6 adopts the first real Mock generation and explicitly follows a new version without losing timing', {timeout: 90_000}, async t => {
   const dataDir = mkdtempPortable('mioon-format6-generate-');
-  const oldFlag = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
   let server: Awaited<ReturnType<typeof startServer>> | undefined;
   t.after(async () => {
     try {await server?.close();}
     finally {
-      if (oldFlag === undefined) delete process.env.MIOON_FORMAT6_DEV;
-      else process.env.MIOON_FORMAT6_DEV = oldFlag;
       await rm(dataDir, {recursive: true, force: true});
     }
   });

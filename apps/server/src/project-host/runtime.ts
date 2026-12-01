@@ -53,7 +53,8 @@ export interface HostedProject extends ProjectHostRuntime {
 
 /** Production assembly over the exact kernel connection owned by the manager. */
 export async function composeHostedProject(context: ProjectHostContext, library: AppLibrary, app: ApplicationRuntime, options: ServerOptions,
-  selfPort: () => number | undefined, listeningPort: () => number, editingWindows?: ProjectRuntimeOptions['editingWindows']): Promise<HostedProject> {
+  selfPort: () => number | undefined, listeningPort: () => number, editingWindows?: ProjectRuntimeOptions['editingWindows'],
+  withFormatUpgrade?: ProjectRuntimeOptions['withFormatUpgrade']): Promise<HostedProject> {
   const {store, projectId} = context, root = store.projectDir;
   ensureProjectRow(store, {name: library.registry.get(projectId)!.name});
   const releaseRowValidation = bindAgentTaskRowValidation(store, library);
@@ -73,7 +74,7 @@ export async function composeHostedProject(context: ProjectHostContext, library:
   // leave its in-memory acceptance marker ahead of the rolled-back SQL.
   const removeVersionCapture = installProjectVersionCapture(store, {assertMutationAllowed: assertVersionWrite});
   try {
-    project = await composeProjectRuntime({...options, store, shutdown, deletionGate, port: options.port ?? 4318, serverPort: selfPort, listeningPort, editingWindows,
+    project = await composeProjectRuntime({...options, store, shutdown, deletionGate, port: options.port ?? 4318, serverPort: selfPort, listeningPort, editingWindows, withFormatUpgrade,
       application: library, serviceApplication: createProjectServiceApplication(library, shutdown.signal),
       privateMediaDirectories: [context.directories.dataDir, context.directories.cacheDir, context.directories.tempDir],
       agentSettings: app.agentSettings, settings: app.settings, deferBackgroundRecovery: true});

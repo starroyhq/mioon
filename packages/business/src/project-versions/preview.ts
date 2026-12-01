@@ -216,8 +216,8 @@ export function buildRestorePlan(store: ProjectStore, saved: ProjectDocument, cu
   const format = readSnapshotProjectFormat(store.db);
   if (saved.projectFormatVersion !== format || current.projectFormatVersion !== format)
     fail('PROJECT_VERSION_SNAPSHOT_INVALID', '版本预览必须使用当前项目的格式。');
-  const format6Dev = format === FORMAT6_PROJECT_SCHEMA_VERSION && process.env.MIOON_FORMAT6_DEV === '1';
-  if (format6Dev) {
+  const format6 = format === FORMAT6_PROJECT_SCHEMA_VERSION;
+  if (format6) {
     const currentTimeline = documentRows(current, 'timelines')[0], savedTimeline = documentRows(saved, 'timelines')[0];
     if (currentTimeline && savedTimeline) {
       const currentFps = data(currentTimeline).fps, savedFps = data(savedTimeline).fps;
@@ -239,7 +239,7 @@ export function buildRestorePlan(store: ProjectStore, saved: ProjectDocument, cu
       if (key.length > 4096) fail('PROJECT_VERSION_PREVIEW_LIMIT', '对象标识超过预览上限，未截断标识。');
       const before = now.get(key), original = old.get(key), identity = token(table, key);
       let after = original, keptLocation = false;
-      if (format6Dev && table === 'projects' && before && after) {
+      if (format6 && table === 'projects' && before && after) {
         const currentFeatures = data(before).requiredReaderFeatures;
         // A saved 30 fps version may predate a clock edit that is still in history.
         if (Array.isArray(currentFeatures) && currentFeatures.includes(TIMELINE_FPS_READER_FEATURE)) {

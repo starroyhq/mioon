@@ -438,12 +438,6 @@ test('clip audio export transcodes non-AAC sound with the export audio settings'
 });
 
 test('format 6 clip audio export freezes the project clock for the exact source seek and duration', {timeout: 180000}, async t => {
-  const prior = process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV = '1';
-  t.after(() => {
-    if (prior === undefined) delete process.env.MIOON_FORMAT6_DEV;
-    else process.env.MIOON_FORMAT6_DEV = prior;
-  });
   for (const fps of TIMELINE_FPS) await t.test(`${fps} fps`, async scenario => {
     const codec = fps === 24 || fps === 30 ? 'aac' : 'mp3';
     const f = await realSoundFixture(scenario, codec, {seconds: 3, projectFps: fps, clipRange: {startSeconds: 1, durationSeconds: 1}});
@@ -470,9 +464,6 @@ test('format 6 clip audio export freezes the project clock for the exact source 
         assert.throws(() => getClipAudioExport(f.store, {projectId: f.projectId, exportId}), {code: 'INVALID_MEDIA'});
         assert.throws(() => startClipAudioExport(f.store, {projectId: f.projectId, requestId, clipId: f.clipId}), {code: 'INVALID_MEDIA'});
       } finally {f.store.db.exec('ROLLBACK TO clip_audio_clock; RELEASE clip_audio_clock');}
-      delete process.env.MIOON_FORMAT6_DEV;
-      try {assert.throws(() => getClipAudioExport(f.store, {projectId: f.projectId, exportId}), {code: 'PROJECT_READER_UPDATE_REQUIRED'});}
-      finally {process.env.MIOON_FORMAT6_DEV = '1';}
     }
   });
 });

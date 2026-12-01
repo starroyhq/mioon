@@ -13,8 +13,9 @@ import type {NativeAssetMediaPort} from './asset-media-native.ts';
 import {timelineFpsSchema} from './timeline-fps.ts';
 import type {NativeFcpExportControlPort} from './project-entry-control.ts';
 export type {NativeFcpExportControlPort} from './project-entry-control.ts';
-import {projectFormatReadOnlyViewSchema, projectFormatUpgradePreviewSchema} from './project-format-upgrade.ts';
-import type {ProjectFormatReadOnlyView} from './project-format-upgrade.ts';
+import {projectFormatReadOnlyViewSchema, projectFormatUpgradePreviewSchema, projectFormatUpgradeActionSchema,
+  projectFormatUpgradeConfirmSchema, projectFormatUpgradeStatusInputSchema} from './project-format-upgrade.ts';
+import type {ProjectFormatReadOnlyView, ProjectFormatUpgradeProgress, ProjectFormatUpgradeStatus} from './project-format-upgrade.ts';
 
 /** Trusted utility control payloads, not HTTP/renderer messages. The main
  * process generates opaque UUID window owners; these are not BrowserWindow's
@@ -49,6 +50,10 @@ export const projectEntrySourceObservationSchema = z.object({
 }).strict();
 export const projectEntryReadOnlyFormatSchema = projectFormatSourceSchema;
 export const projectEntryReadOnlyFormatResultSchema = projectFormatReadOnlyViewSchema;
+export const projectEntryFormatUpgradeStatusInputSchema = projectFormatUpgradeStatusInputSchema.extend({windowId, contextId: windowId});
+export const projectEntryConfirmFormatUpgradeInputSchema = z.object({
+  ...projectEntryFormatUpgradeStatusInputSchema.shape, preview: projectFormatUpgradePreviewSchema, action: projectFormatUpgradeActionSchema,
+}).strict().refine(({windowId: _window, contextId: _context, ...input}) => projectFormatUpgradeConfirmSchema.safeParse(input).success);
 export const projectEntryObserveFormatInputSchema = z.object({projectFile: absolutePath, preview: projectFormatUpgradePreviewSchema}).strict();
 export type ProjectFormatSource = z.infer<typeof projectFormatSourceSchema>;
 export type ProjectEntrySourceObservation = z.infer<typeof projectEntrySourceObservationSchema>;
@@ -92,4 +97,7 @@ export interface ProjectEntryControlPort {
   observeSource?(input: {projectFile:string}): Promise<ProjectEntrySourceObservation>;
   observeFormat?(input: z.infer<typeof projectEntryObserveFormatInputSchema>): Promise<ProjectFormatSource>;
   readOnlyFormat?(input: ProjectFormatSource): Promise<ProjectFormatReadOnlyView>;
+  confirmFormatUpgrade?(input: z.infer<typeof projectEntryConfirmFormatUpgradeInputSchema>,
+    progress?: (event: ProjectFormatUpgradeProgress) => void): ProjectFormatUpgradeStatus | Promise<ProjectFormatUpgradeStatus>;
+  formatUpgradeStatus?(input: z.infer<typeof projectEntryFormatUpgradeStatusInputSchema>): ProjectFormatUpgradeStatus | Promise<ProjectFormatUpgradeStatus>;
 }

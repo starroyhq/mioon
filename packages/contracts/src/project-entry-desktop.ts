@@ -5,10 +5,12 @@ import {recentProjectSchema} from './project-registry.ts';
 import {projectEntriesResponseSchema} from './project-entry.ts';
 import {projectTemplateInputSchema} from './project-copies.ts';
 import {projectEntryOpenFailureSchema} from './project-entry-open-failure.ts';
-import {projectFormatReadOnlyViewSchema, projectFormatUpgradePreviewSchema} from './project-format-upgrade.ts';
+import {projectFormatReadOnlyViewSchema, projectFormatUpgradePreviewSchema, projectFormatUpgradeStatusInputSchema, projectFormatUpgradeActionSchema} from './project-format-upgrade.ts';
+import type {ProjectFormatUpgradeProgress, ProjectFormatUpgradeStatus} from './project-format-upgrade.ts';
 
 export const PROJECT_ENTRY_DESKTOP_CHANNEL = 'mioon:project-entries:v1';
 export const PROJECT_ENTRY_DESKTOP_PENDING_OPEN_EVENT = 'mioon:project-entries:pending-open:v1';
+export const PROJECT_ENTRY_DESKTOP_FORMAT_UPGRADE_PROGRESS = 'mioon:project-entries:format-upgrade-progress:v1';
 export const PROJECT_ENTRY_DESKTOP_LIMITS = Object.freeze({requestBytes:16*1024,tickets:64,ticketMs:10*60*1000,pending:32});
 const uuid=z.string().uuid(),name=z.string().min(1).max(PROJECT_NAME_MAX_LENGTH).refine(value=>projectNameProblem(value)===null);
 export const projectPendingOpenNoticeSchema=z.object({backendId:uuid,windowId:uuid,contextId:uuid}).strict();
@@ -69,6 +71,9 @@ export const projectEntryDesktopRequestSchema=z.discriminatedUnion('action',[
  z.object({action:z.literal('reveal'),projectId:projectIdSchema.optional(),token:uuid.optional()}).strict(),
  z.object({action:z.literal('openOriginal'),token:uuid}).strict(),
  z.object({action:z.literal('currentLocation')}).strict(),
+ z.object({action:z.literal('confirmFormatUpgrade'), ...projectFormatUpgradeStatusInputSchema.shape,
+  preview:projectFormatUpgradePreviewSchema, edit:projectFormatUpgradeActionSchema}).strict(),
+ z.object({action:z.literal('formatUpgradeStatus'), ...projectFormatUpgradeStatusInputSchema.shape}).strict(),
  z.object({action:z.literal('openRecent'),projectId:projectIdSchema,entryToken:uuid,remember:z.boolean()}).strict(),
  z.object({action:z.literal('resolveFormatUpgrade'),token:uuid,choice:z.enum(['read-only','upgrade'])}).strict(),
  z.object({action:z.literal('discardFormatUpgrade'),token:uuid}).strict(),
@@ -91,6 +96,10 @@ export interface ProjectEntriesDesktopBridge {
  reveal(input:{projectId:string}|{token:string}):Promise<void>;
  openOriginal(input:{token:string}):Promise<ProjectDesktopOpenResult>;
  currentLocation():Promise<z.infer<typeof projectDesktopLocationSchema>>;
+ confirmFormatUpgrade?(input:z.infer<typeof projectFormatUpgradeStatusInputSchema> & {
+  preview:z.infer<typeof projectFormatUpgradePreviewSchema>;action:z.infer<typeof projectFormatUpgradeActionSchema>}):Promise<ProjectFormatUpgradeStatus>;
+ formatUpgradeStatus?(input:z.infer<typeof projectFormatUpgradeStatusInputSchema>):Promise<ProjectFormatUpgradeStatus>;
+ subscribeFormatUpgradeProgress?(listener:(event:ProjectFormatUpgradeProgress)=>void):()=>void;
  openRecent(input:{projectId:string;entryToken:string;remember:boolean}):Promise<ProjectDesktopRecentOpenResult>;
  resolveFormatUpgrade?(input:{token:string;choice:'read-only'|'upgrade'}):Promise<ProjectDesktopFormatUpgradeResult>;
  discardFormatUpgrade?(input:{token:string}):Promise<void>;

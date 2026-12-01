@@ -37,7 +37,7 @@ function rows(db:DatabaseSync,table:Table,projectId?:string):Record<string,unkno
   }
 
 function projectPreset(db:DatabaseSync,timeline:Record<string,unknown>|undefined){
-  const allowProjectFps=timeline!==undefined&&timeline.fps!==30&&process.env.MIOON_FORMAT6_DEV==='1'&&
+  const allowProjectFps=timeline!==undefined&&timeline.fps!==30&&
     timelineStorageFormat(db,timelineStorageSchema(db))===FORMAT6_PROJECT_SCHEMA_VERSION;
   return timelineOutputPreset(timeline??DEFAULT_TIMELINE_OUTPUT_PRESET,{allowProjectFps});
 }

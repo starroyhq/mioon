@@ -347,13 +347,19 @@ ownership remains valid. Changed operation/project/arguments under a key conflic
 This external MCP capability does not authorize built-in Agent writes.
 See [shared mutation replay](MUTATION-REPLAY.md).
 
-For every mutation that requires `requestId`, the caller owns a stable ID. After a lost HTTP or MCP result, repeat the exact original operation and complete input with the **same requestId**, preserving its original revision. The bridge never invents IDs or automatically re-submits paid tasks. Changed reuse of an ID conflicts. A fresh intended edit uses a fresh ID and current revision.
+For every mutation that requires `requestId`, the caller owns a stable ID. Follow the operation's recovery instructions after a lost HTTP or MCP result. For operations that support replay recovery, preserve the **same requestId**, complete input, and original revision. The bridge never invents IDs or automatically re-submits paid tasks. Changed reuse of an ID conflicts. A fresh intended edit uses a fresh ID and current revision.
 
 Timeline operations share a namespace and return the original response on exact replay, even if newer edits exist. Do not overwrite a newer local view with an older replay result. Re-read `timeline_get` before another edit. Timeline revisions are separate from shot/project revisions. `timeline_render` freezes track/clip state and asset hashes into an export job; its result is observed with `export_get`.
 
 A generation in `submission_unknown` may already be accepted and billable. Inspect/reconcile that existing job rather than submitting with another ID. `job_retry` is an explicit new attempt for a failed job and needs a new stable request ID. `job_cancel` stops backend local waiting only; it does not guarantee remote cancellation or a refund. MCP request cancellation and disconnect never call `job_cancel` or a provider cancellation API.
 
 No blocking MCP watch helper is exposed. Agent clients should poll `job_get`/`export_get` with a reasonable interval and explicit deadline, or use the CLI's bounded watch. A timeout/disconnect stops observation; it does not imply a remote task stopped or justify a fresh paid submit.
+
+### Explicit project format upgrade
+
+If `sequence_timeline_edit` returns `PROJECT_FORMAT_UPGRADE_REQUIRED` when previewing a speed change, a freeze frame, or a frame-rate change on an empty timeline, retain `error.details.formatUpgrade`. Explain that Mioon backs up the project before an irreversible upgrade, and that Mioon 0.5 or earlier will no longer open it. Ask the user to confirm.
+
+After confirmation, call `project_format_upgrade` with `{projectId, requestId, preview, confirm: true}`. Pass the preview as received. On `status: "upgraded"`, preview and commit the original edit again. If the upgrade response is lost, only call `project_format_upgrade_get` with the original `{projectId, requestId}`. `status: "unknown"` means the lookup found no receipt.
 
 ### Explicit fixed-source replacement
 

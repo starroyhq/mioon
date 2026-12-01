@@ -13,7 +13,7 @@ import {ensureProjectRow} from '../apps/server/src/project-host/project-initiali
 import {openProjectStore} from '../packages/business/src/project-file/index.ts';
 import {openProjectBackup} from '../packages/business/src/project-file/backup.ts';
 import {FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
-import {PROJECT_READER_UPDATE_REQUIRED, TIMELINE_FPS_READER_FEATURE} from '../packages/contracts/src/project-reader-requirements.ts';
+import {PROJECT_READER_UPDATE_REQUIRED} from '../packages/contracts/src/project-reader-requirements.ts';
 import type {ProjectHostRuntime} from '../apps/server/src/project-host/host.ts';
 
 async function fixture(t: TestContext, targetFormat?: typeof FORMAT6_PROJECT_SCHEMA_VERSION) {
@@ -82,18 +82,22 @@ test('latest-only dedup does not report an unchecked damaged older file as valid
 
 test('retention preserves an older future backup before writing the index, status, or a replacement', async t => {
   const f = await fixture(t, FORMAT6_PROJECT_SCHEMA_VERSION);
+  const futureFeature = 'future-timeline-reader-v1';
   const latest = f.fileFor(f.saved.backups[0]!.backupId), future = f.fileFor(f.saved.backups[2]!.backupId);
   const root = path.dirname(path.dirname(future)), index = path.join(root, 'index.json'), status = path.join(root, 'status.json');
   const db = new DatabaseSync(future);
   try {
-    db.prepare("UPDATE projects SET data=json_set(data,'$.requiredReaderFeatures',json_array(?))").run(TIMELINE_FPS_READER_FEATURE);
+    db.prepare("UPDATE projects SET data=json_set(data,'$.requiredReaderFeatures',json_array(?))").run(futureFeature);
   } finally {db.close();}
   const backupFiles = [index, ...f.saved.backups.map(entry => f.fileFor(entry.backupId))];
   const initial = backupFiles.map(file => fs.readFileSync(file));
   const entries = fs.readdirSync(root);
   f.cold(); await f.reopen();
   assert.deepEqual(f.validations, [latest], 'unchanged open does not use the older backup');
-  await assert.rejects(f.backups.inspect({projectId: f.projectId, backupId: f.saved.backups[2]!.backupId}), {code: PROJECT_READER_UPDATE_REQUIRED});
+  await assert.rejects(f.backups.inspect({projectId: f.projectId, backupId: f.saved.backups[2]!.backupId}), {
+    code: PROJECT_READER_UPDATE_REQUIRED,
+    details: {database: 'project', formatVersion: FORMAT6_PROJECT_SCHEMA_VERSION, unsupportedFeatures: [futureFeature]},
+  });
   let beforeCapture: Buffer | undefined;
   await f.renameAndClose('New revision', () => {beforeCapture = fs.readFileSync(status);});
   assert.ok(beforeCapture);

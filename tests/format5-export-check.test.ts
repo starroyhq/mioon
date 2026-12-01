@@ -184,9 +184,6 @@ test('format-5 capabilities, preflight and real render complete through the expo
 });
 
 test('format-6 project clocks bind preflight, frozen approval and actual ranged float export', {timeout: 180000}, async t => {
-  const savedFlag=process.env.MIOON_FORMAT6_DEV;
-  process.env.MIOON_FORMAT6_DEV='1';
-  t.after(()=>{if(savedFlag===undefined)delete process.env.MIOON_FORMAT6_DEV;else process.env.MIOON_FORMAT6_DEV=savedFlag;});
   const ffmpeg=process.env.MIOON_FFMPEG_PATH??'ffmpeg',ffprobe=process.env.MIOON_FFPROBE_PATH??'ffprobe';
   for(const fps of TIMELINE_FPS)await t.test(`${fps} fps`,async subtest=>{
     const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-format6-fps-export-'));

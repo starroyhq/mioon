@@ -1,9 +1,9 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
+import {closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmdirSync, statfsSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
-import {createPrivateTemporaryDirectory, ensurePrivateDirectory, readPrivateFile, validateManagedFile, validatePrivateDirectory} from '@mioon/contracts/private-storage';
+import {createPrivateTemporaryDirectory, ensurePrivateDirectory, PrivateStorageError, readPrivateFile, validateManagedFile, validatePrivateDirectory} from '@mioon/contracts/private-storage';
 import {AppError} from '../../../contracts/src/app-error.ts';
 import {isProjectId} from '../../../contracts/src/project-file.ts';
 import type {ContentStamp} from '../../../contracts/src/project-file.ts';
@@ -191,28 +191,54 @@ export function verifyFormat4Backup(directory: string, manifest: Format4BackupMa
   if (!hasExpectedFiles(directory, manifest, withManifest)) throw invalid();
 }
 
-export function copyFormat4File(source: number, file: string, name: Format4BackupFile['name']): Format4BackupFile {
+function scanFormatUpgradeSource(source: number, name: Format4BackupFile['name'], destination?: number): Format4BackupFile {
   const before = fstatSync(source, {bigint: true});
-  const fd = openSync(file, 'wx', 0o600), buffer = Buffer.alloc(1024 * 1024), hash = createHash('sha256');
+  const buffer = Buffer.alloc(1024 * 1024), hash = createHash('sha256');
   let sizeBytes = 0n;
-  try {
-    while (sizeBytes < before.size) {
-      const capacity = Number(before.size - sizeBytes > BigInt(buffer.length) ? BigInt(buffer.length) : before.size - sizeBytes);
-      const length = readSync(source, buffer, 0, capacity, sizeBytes);
-      if (length === 0) throw invalid();
+  while (sizeBytes < before.size) {
+    const capacity = Number(before.size - sizeBytes > BigInt(buffer.length) ? BigInt(buffer.length) : before.size - sizeBytes);
+    const length = readSync(source, buffer, 0, capacity, sizeBytes);
+    if (length === 0) throw invalid();
+    if (destination !== undefined) {
       for (let offset = 0; offset < length;) {
-        const written = writeSync(fd, buffer, offset, length - offset);
+        const written = writeSync(destination, buffer, offset, length - offset);
         if (written === 0) throw invalid();
         offset += written;
       }
-      hash.update(buffer.subarray(0, length));
-      sizeBytes += BigInt(length);
     }
-    const after = fstatSync(source, {bigint: true});
-    if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw invalid();
-    fsyncSync(fd);
-  } finally { closeSync(fd); }
+    hash.update(buffer.subarray(0, length));
+    sizeBytes += BigInt(length);
+  }
+  if (!sameFileGeneration(before, fstatSync(source, {bigint: true}))) throw invalid();
   return {name, sizeBytes: Number(sizeBytes), sha256: hash.digest('hex')};
+}
+
+export function copyFormat4File(source: number, file: string, name: Format4BackupFile['name']): Format4BackupFile {
+  const fd = openSync(file, 'wx', 0o600);
+  try {
+    const proof = scanFormatUpgradeSource(source, name, fd);
+    fsyncSync(fd);
+    return proof;
+  } finally { closeSync(fd); }
+}
+
+/** Verify an already published backup against a live source's identity. An
+ * optional byte proof lets legacy upgrades also compare the locked source pair. */
+export function verifyPublishedFormatUpgradeBackup(root: string, id: string, expected: BackupIdentity,
+    projectVersion: number, historyVersion: number | null, sourceFiles?: readonly Format4BackupFile[]): void {
+  const directory = path.join(root, id), manifestFile = path.join(directory, MANIFEST_FILE);
+  const generation = lstatSync(directory, {bigint: true}), manifestGeneration = backupFileInfo(manifestFile);
+  const manifest = readFormat4BackupManifest(root, id);
+  if (manifest.projectId !== expected.projectId || !sameContentStamp(manifest, expected) ||
+      manifest.projectVersion !== projectVersion || manifest.historyVersion !== historyVersion ||
+      sourceFiles && (sourceFiles.length !== manifest.files.length || sourceFiles.some(({name, sizeBytes, sha256}, index) => {
+        const file = manifest.files[index];
+        return file?.name !== name || file.sizeBytes !== sizeBytes || file.sha256 !== sha256;
+      }))) throw invalid();
+  verifyFormat4Backup(directory, manifest);
+  if (!hasExpectedFiles(directory, manifest, true) ||
+      !sameFileGeneration(generation, lstatSync(directory, {bigint: true})) ||
+      !sameFileGeneration(manifestGeneration, backupFileInfo(manifestFile))) throw invalid();
 }
 
 function ownedFiles(directory: string): readonly string[] | null {
@@ -320,22 +346,70 @@ export interface LockedFormatUpgradeBackupInput {
   readonly expected: BackupIdentity;
   readonly projectManifest: SchemaManifest;
   readonly historyManifest?: SchemaManifest;
+  /** Opened before SQLite acquires its locks, and closed only with that connection. */
+  readonly pinnedFiles?: Readonly<{project: number; history: number}>;
+  /** Only on-demand upgrades can associate a published backup with a request. */
+  readonly requestBackupId?: string;
+  readonly reportStorageFailures?: true;
 }
 
-/** Formats 4 -> 5 / 3 -> 5 upgrade entry: the caller already holds the source
- * pair through a live kernel connection, so this reads those same locked files
- * through fresh read-only descriptors and publishes one verified backup of the
- * exact original format before any conversion write. */
+const safeBytes = (value: bigint): number => Number(value > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : value);
+const availableBytes = (directory: string): bigint => {
+  const {bavail, bsize} = statfsSync(directory, {bigint: true});
+  return bavail > 0n ? bavail * bsize : 0n;
+};
+const noBackupRoom = (required: bigint, available: bigint): AppError =>
+  new AppError('PROJECT_FORMAT_UPGRADE_FAILED', '磁盘空间不足，无法写入原格式备份。', 507,
+    {reason: 'BACKUP_NO_SPACE', requiredBytes: safeBytes(required), availableBytes: safeBytes(available)});
+const backupNotWritable = (): AppError =>
+  new AppError('PROJECT_FORMAT_UPGRADE_FAILED', '无法写入升级前备份的位置。', 403, {reason: 'BACKUP_NOT_WRITABLE'});
+
+function verifyRequestBackup(root: string, id: string, expected: BackupIdentity,
+    projectVersion: number, historyVersion: number, source: Readonly<{project: number; history: number}>): void {
+  try {
+    const sourceFiles = [scanFormatUpgradeSource(source.project, PROJECT_FILE), scanFormatUpgradeSource(source.history, HISTORY_FILE)];
+    verifyPublishedFormatUpgradeBackup(root, id, expected, projectVersion, historyVersion, sourceFiles);
+  } catch (cause) {
+    const error = new AppError('PROJECT_FORMAT_BACKUP_FAILED', '无法核对这次升级留下的备份，请重新发起操作。', 409,
+      {reason: 'BACKUP_REPLAY_MISMATCH'});
+    error.cause = cause;
+    throw error;
+  }
+}
+
+/** Publish one verified backup of the exact original format before any
+ * conversion write. Live format-5 projects provide pinned descriptors. */
 export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgradeBackupInput): string {
-  const {projectFile, historyFile, localDir, expected, projectManifest, historyManifest} = input;
+  const {projectFile, historyFile, localDir, expected, projectManifest, historyManifest, pinnedFiles, reportStorageFailures,
+    requestBackupId} = input;
   if ((historyFile === undefined) !== (historyManifest === undefined)) throw invalid();
+  if (reportStorageFailures && (!pinnedFiles || !historyFile)) throw new TypeError('Upgrade storage reporting requires a pinned source pair');
+  if (requestBackupId !== undefined && (!reportStorageFailures || !historyManifest || !isProjectId(requestBackupId)))
+    throw new TypeError('Upgrade backup replay requires a pinned source pair and a valid backup ID');
   const root = path.join(localDir, FORMAT_UPGRADE_BACKUP_DIRECTORY);
   const descriptors: number[] = [];
   let pending: string | undefined;
+  // The pair is copied byte for byte. Reserve one page for its small manifest.
+  const required = reportStorageFailures && pinnedFiles
+    ? fstatSync(pinnedFiles.project, {bigint: true}).size + fstatSync(pinnedFiles.history, {bigint: true}).size + 4096n : 0n;
+  let volume = localDir;
   try {
     if (lstatSync(path.join(localDir, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw invalid();
     ensurePrivateDirectory(root, {create: true});
+    volume = root;
+    if (requestBackupId !== undefined && pinnedFiles && historyManifest &&
+        lstatSync(path.join(root, requestBackupId), {throwIfNoEntry: false})) {
+      verifyRequestBackup(root, requestBackupId, expected, projectManifest.version, historyManifest.version, pinnedFiles);
+      // A process can stop just after rename, before it syncs the parent.
+      syncDirectory(root);
+      syncDirectory(localDir);
+      return requestBackupId;
+    }
     cleanupPendingBackups(root);
+    if (reportStorageFailures) {
+      const available = availableBytes(volume);
+      if (available < required) throw noBackupRoom(required, available);
+    }
     pending = createPrivateTemporaryDirectory(root, '.pending-');
     const project = path.join(pending, PROJECT_FILE), history = path.join(pending, HISTORY_FILE);
     const locked = (file: string): number => {
@@ -345,10 +419,10 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
       if (!info.isFile() || info.nlink !== 1n) throw invalid();
       return fd;
     };
-    const files = [copyFormat4File(locked(projectFile), project, PROJECT_FILE)];
+    const files = [copyFormat4File(pinnedFiles?.project ?? locked(projectFile), project, PROJECT_FILE)];
     verify(project, 'project', expected, projectManifest);
     if (historyFile && historyManifest) {
-      files.push(copyFormat4File(locked(historyFile), history, HISTORY_FILE));
+      files.push(copyFormat4File(pinnedFiles?.history ?? locked(historyFile), history, HISTORY_FILE));
       verify(history, 'history', expected, historyManifest);
     }
     const manifest = path.join(pending, MANIFEST_FILE);
@@ -356,7 +430,7 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
       projectVersion: projectManifest.version, historyVersion: historyManifest?.version ?? null, files}, null, 2) + '\n', {flag: 'wx', mode: 0o600});
     syncFile(manifest);
     syncDirectory(pending);
-    const destination = path.join(root, randomUUID());
+    const destination = path.join(root, requestBackupId ?? randomUUID());
     if (lstatSync(destination, {throwIfNoEntry: false})) throw invalid();
     reserveBackupSlot(root, expected.projectId);
     renameSync(pending, destination);
@@ -365,11 +439,27 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     syncDirectory(localDir);
     return path.basename(destination);
   } catch (error) {
+    if (reportStorageFailures) {
+      if (error instanceof AppError &&
+          (error.code === 'PROJECT_FORMAT_UPGRADE_FAILED' || error.code === 'PROJECT_FORMAT_BACKUP_FAILED')) throw error;
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      let free: bigint | undefined;
+      try {free = availableBytes(volume);} catch { /* The backup volume may be gone. */ }
+      if (code === 'ENOSPC' || code === 'EDQUOT' || error instanceof PrivateStorageError && error.reason === 'IO_ERROR' &&
+          free !== undefined && free < required) {
+        throw noBackupRoom(required, free ?? 0n);
+      }
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS' || code === 'STORAGE_PRIVATE_REQUIRED' || code === 'STORAGE_PRIVACY_UNAVAILABLE') {
+        throw backupNotWritable();
+      }
+    }
     const failure = invalid();
     failure.cause = error;
     throw failure;
   } finally {
     for (const fd of descriptors) try {closeSync(fd);} catch { /* descriptor already closed */ }
-    if (pending) removeOwnedBackup(pending);
+    if (pending && reportStorageFailures) {
+      try {removeOwnedBackup(pending);} catch { /* Retry cleanup on the next backup attempt. */ }
+    } else if (pending) removeOwnedBackup(pending);
   }
 }

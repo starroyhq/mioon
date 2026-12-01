@@ -9,12 +9,12 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {createFormat5SequenceEditService} from './format5-sequence-edit-service.ts';
-import {MioSequencePreviewRejection, sequenceEditFailureEvidence} from './format5-sequence-preview-errors.ts';
+import {explainSequenceEditFailure, MioSequencePreviewRejection, sequenceEditFailureEvidence} from './format5-sequence-preview-errors.ts';
 import {createSequenceEditing, readSequenceEditHistory} from './sequence-edit.ts';
 import {readSequenceEditHistoryEntry} from './format5-editor-history.ts';
 import {assertHeldProjectReaderRequirements} from './project-file/reader-requirements.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
-import {readSequenceSyncContext, sequenceSpeedImpact} from './format5-sequence-sync.ts';
+import {previewSequenceSpeed, readSequenceSyncContext, sequenceSpeedImpact} from './format5-sequence-sync.ts';
 import {sequenceSyncIntent} from '../../contracts/src/sequence-sync.ts';
 import {MIO_SEQUENCE_ACTION_LIMITS} from '../../contracts/src/mio-sequence.ts';
 import type {MioSequenceAction} from '../../contracts/src/mio-sequence.ts';
@@ -199,9 +199,11 @@ function summarize(action: MioSequenceAction, envelope: SequenceEditEnvelope, wa
  * separated-sound clip and a created audio track are named in the language the
  * user talks to Mio in. */
 export function previewMioSequenceAction(store: ProjectStore, projectId: string, requestId: string,
-  action: MioSequenceAction, {origin = 'mio', locale, speedStep}: {
+  action: MioSequenceAction, {origin = 'mio', locale, speedStep, formatStepId, forFormatUpgrade = false}: {
     readonly origin?: 'user' | 'mio'; readonly locale?: AgentTaskLocale;
     readonly speedStep?: {readonly actionId: string; readonly allocation?: SequenceEditAllocation};
+    readonly formatStepId?: string;
+    readonly forFormatUpgrade?: boolean;
   } = {}): MioSequencePlan {
   requireF5(store);
   projectCheck(store, projectId);
@@ -256,8 +258,10 @@ export function previewMioSequenceAction(store: ProjectStore, projectId: string,
   }
   else if (action.kind === 'format-set') request.formatIntent = {side: 'timeline',
     operation: {kind: 'timeline-format', presetId: action.presetId}};
-  else if (action.kind === 'fps-set') request.formatIntent = {side: 'timeline',
-    operation: {kind: 'timeline-fps', fps: action.fps}};
+  else if (action.kind === 'fps-set') {
+    request.formatIntent = {side: 'timeline', operation: {kind: 'timeline-fps', fps: action.fps}};
+    if (formatStepId) request.actionId = formatStepId;
+  }
   else if (action.kind === 'track-add') request.trackIntent = {side: 'timeline',
     operation: {kind: 'track-structure', edit: {kind: 'add', trackId: randomUUID(), trackKind: action.trackKind,
       ...(action.name ? {name: action.name} : {})}}} satisfies SequenceEditTrackIntent;
@@ -280,11 +284,19 @@ export function previewMioSequenceAction(store: ProjectStore, projectId: string,
       ...(action.connectionId ? {connectionId: action.connectionId} : {}),
       ...(action.configurationRevision !== undefined ? {configurationRevision: action.configurationRevision} : {}),
       ...(action.modelEntryId ? {modelEntryId: action.modelEntryId} : {})}}};
-  const result = createFormat5SequenceEditService(store).preview(request);
+  // Before an upgrade, the exact affected clips and cues may be planned
+  // against implicit timing. No commit path accepts this on the old format.
+  const speedPlan = forFormatUpgrade && request.speedIntent
+    ? previewSequenceSpeed(store, {requestId, origin, actionId: speedStep?.actionId,
+      speedIntent: request.speedIntent, allocation: speedStep?.allocation}, {forFormatUpgrade})
+    : undefined;
+  const result = speedPlan
+    ? ('ok' in speedPlan ? explainSequenceEditFailure(speedPlan, locale) : speedPlan)
+    : createFormat5SequenceEditService(store).preview(request);
   if ('ok' in result) {
     const details = sequenceEditFailureEvidence(result.code, result)
       ?? {ids: result.ids, ...(result.reason ? {reason: result.reason} : {})};
-    throw new MioSequencePreviewRejection(result.code, result.message ?? '格式 5 序列动作无法预览，请重新读取后再试。', 409,
+    throw new MioSequencePreviewRejection(result.code, result.message ?? '无法预览剪辑操作，请重新读取后再试。', 409,
       {...details, ...(result.messageKey ? {messageKey: result.messageKey} : {}),
         ...(result.dialogueConflict ? {dialogueConflict: result.dialogueConflict} : {})});
   }
@@ -294,7 +306,7 @@ export function previewMioSequenceAction(store: ProjectStore, projectId: string,
   }
   const summary = summarize(action, result.envelope, warnings);
   if (!result.envelope.speedIntent) return {envelope: result.envelope, planDigest: result.planDigest, summary};
-  const impact = sequenceSpeedImpact(store, result.envelope);
+  const impact = sequenceSpeedImpact(store, result.envelope, {forFormatUpgrade});
   const limit = MIO_SEQUENCE_ACTION_LIMITS.maxTargets;
   return {envelope: result.envelope, planDigest: result.planDigest, summary: {...summary, speed: {
     durationFrames: impact.durationFrames, movedClipIds: impact.movedClipIds.slice(0, limit),

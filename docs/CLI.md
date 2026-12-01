@@ -195,6 +195,14 @@ cat ./request.json | mioon generation submit --input -
 
 The command covers projects, assets, shots, canvas nodes/edges, providers, generation, jobs, versions, timeline tracks/clips, and exports automatically from the contracts. `--input-file` and `--input -` read only explicitly requested client-side input. `--input` and `--input-file` are mutually exclusive. Unknown fields, including nested fields, are rejected. `--json` may be specified but JSON is already the default.
 
+### 升级项目格式
+
+如果变速、定格或空时间线改帧率的预览返回 `PROJECT_FORMAT_UPGRADE_REQUIRED`，请保留 `error.details.formatUpgrade`。升级前会自动备份。升级不可撤销，Mioon 0.5 及更早版本将无法打开此项目，先向用户确认。
+
+确认后，运行 `mioon project format upgrade --input-file ./upgrade-request.json`。JSON 传入 `{projectId, requestId, preview, confirm: true}`，其中 `preview` 原样使用预览返回的 `error.details.formatUpgrade`，`requestId` 由调用方保存。收到 `status: "upgraded"` 后，重新预览并提交原编辑。
+
+响应丢失时，只用原 `projectId` 和 `requestId` 查询 `mioon project format upgrade get`。`status: "unknown"` 表示查不到这次升级的回执。保留原请求 ID，等到结果确认后再继续编辑。
+
 ### Inspect without creating a timeline
 
 The four `.inspect` operations return bounded, allowlisted metadata without

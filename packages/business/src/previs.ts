@@ -155,7 +155,7 @@ function thumbnailFrame(db: DatabaseSync,projectId: string): string {
  const snapshot=readTimelineHeaderStorage(db,projectId,{schema:'project'});
  if(!snapshot)return DEFAULT_TIMELINE_OUTPUT_PRESET;
  const header=snapshot.header as Record<string,unknown>|null;
- const allowProjectFps=snapshot.format5&&header?.fps!==30&&process.env.MIOON_FORMAT6_DEV==='1'&&
+ const allowProjectFps=snapshot.format5&&header?.fps!==30&&
   timelineStorageFormat(db,'project')===FORMAT6_PROJECT_SCHEMA_VERSION;
  const preset=timelineOutputPreset(header,{allowProjectFps});
  if(!preset)return invalid();

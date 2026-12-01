@@ -15,7 +15,7 @@ const geometry=(value:unknown,allowProjectFps=false):TimelineOutputGeometry=>{
 export function freezeStoryboardOutputGeometry(db:DatabaseSync,projectId:string):TimelineOutputGeometry{
   const snapshot=readTimelineHeaderStorage(db,projectId);
   if(!snapshot)return geometry(DEFAULT_TIMELINE_OUTPUT_PRESET);
-  const allowProjectFps=snapshot.format5&&process.env.MIOON_FORMAT6_DEV==='1'&&
+  const allowProjectFps=snapshot.format5&&
     timelineStorageFormat(db,timelineStorageSchema(db))===FORMAT6_PROJECT_SCHEMA_VERSION;
   return geometry(snapshot.header,allowProjectFps);
 }

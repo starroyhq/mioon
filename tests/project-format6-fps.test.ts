@@ -23,7 +23,7 @@ import {createProjectVersions} from '../packages/business/src/project-versions/s
 import {openProjectStore} from '../packages/business/src/project-file/store.ts';
 import type {SequenceEditHistoryView, SequenceEditReceipt} from '../packages/contracts/src/sequence-edit.ts';
 import {projectRpcPath} from '../packages/contracts/src/project-file.ts';
-import {PROJECT_READER_UPDATE_REQUIRED, TIMELINE_FPS_READER_FEATURE} from '../packages/contracts/src/project-reader-requirements.ts';
+import {TIMELINE_FPS_READER_FEATURE} from '../packages/contracts/src/project-reader-requirements.ts';
 import {isTimelineFormatReadResponse} from '../packages/contracts/src/timeline-format.ts';
 import {TIMELINE_FPS} from '../packages/contracts/src/timeline-fps.ts';
 import {testEnv} from './helpers/test-env.ts';
@@ -32,18 +32,10 @@ import {startServer} from './helpers/test-server.ts';
 
 const token = 'synthetic-format-six-fps-token';
 const format6 = {allowFormat6: true} as const;
-const fpsGate = 'MIOON_FORMAT6_DEV';
 
-function fixture(t: test.TestContext, enabled: boolean) {
+function fixture(t: test.TestContext) {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-project-fps-'));
-  const prior = process.env[fpsGate];
-  if (enabled) process.env[fpsGate] = '1';
-  else delete process.env[fpsGate];
-  t.after(() => {
-    if (prior === undefined) delete process.env[fpsGate];
-    else process.env[fpsGate] = prior;
-    rmSync(root, {recursive: true, force: true});
-  });
+  t.after(() => rmSync(root, {recursive: true, force: true}));
   const rpc = async (url: string, operation: string, input: unknown, route = '/api/rpc') => {
     const response = await fetch(url + route, {method: 'POST', headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
       body: JSON.stringify({operation, input})});
@@ -65,9 +57,9 @@ async function runCli(env: Record<string, string>, operation: string[], input: u
   return JSON.parse(result.stdout);
 }
 
-test('the development server creates and reads all four clocks, and copied and restored projects keep them', async t => {
-  const {root, rpc} = fixture(t, true);
-  const options = {dataDir: root, port: 0, token, localDraftChannel: 'development' as const, projectFormatForTest: undefined};
+test('the release server creates and reads all four clocks, and copied and restored projects keep them', async t => {
+  const {root, rpc} = fixture(t);
+  const options = {dataDir: root, port: 0, token, projectFormatForTest: undefined};
   const server = await startServer(options);
   const created = [];
   try {
@@ -158,20 +150,17 @@ test('the development server creates and reads all four clocks, and copied and r
         try {verify(restoredStore);} finally {restoredStore.close();}
       } finally {backup.close();}
     } finally {store.close();}
-    if (fps !== 30) {
-      delete process.env[fpsGate];
-      try {assert.throws(() => inspectProjectFormatReadOnly(entry.projectFile, format6), {code: PROJECT_READER_UPDATE_REQUIRED});}
-      finally {process.env[fpsGate] = '1';}
-    }
+    // The released 0.5 reader profile has no format-6 opt-in, even at 30 fps.
+    assert.throws(() => inspectProjectFormatReadOnly(entry.projectFile), {code: 'PROJECT_FORMAT_NEWER'});
   }
 });
 
-test('with the flag off and in older project formats, the create path stays at 30 fps', async t => {
-  const {root, rpc} = fixture(t, false);
-  for (const projectFormatForTest of [undefined, PROJECT_FILE_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION] as const) {
-    const server = await startServer({dataDir: root, port: 0, token, localDraftChannel: 'development', projectFormatForTest});
+test('older project formats still create projects at 30 fps only', async t => {
+  const {root, rpc} = fixture(t);
+  for (const projectFormatForTest of [PROJECT_FILE_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION] as const) {
+    const server = await startServer({dataDir: root, port: 0, token, projectFormatForTest});
     try {
-      const input = {name: 'Gated project', timelineFps: 24} as const;
+      const input = {name: 'Earlier project format', timelineFps: 24} as const;
       const rejected = await rpc(server.url, 'project.create', input);
       assert.equal(rejected.status, 400);
       assert.equal(rejected.result.error.code, 'VALIDATION_ERROR');
@@ -181,13 +170,12 @@ test('with the flag off and in older project formats, the create path stays at 3
       assert.equal(format.status, 200, JSON.stringify(format.result));
       assert.equal(format.result.data.fps, 30);
     } finally {await server.close();}
-    process.env[fpsGate] = '1';
   }
 });
 
 test('empty project clock uses one confirmed sequence action across HTTP, CLI and MCP', async t => {
-  const {root, rpc} = fixture(t, true);
-  const server = await startServer({dataDir: root, port: 0, token, localDraftChannel: 'development', projectFormatForTest: undefined});
+  const {root, rpc} = fixture(t);
+  const server = await startServer({dataDir: root, port: 0, token, projectFormatForTest: undefined});
   const mcp = new Client({name: 'empty-project-clock', version: '1.0.0'});
   try {
     const {projectId} = await server.projectEntries.create({name: 'First material clock'});
@@ -239,8 +227,8 @@ test('empty project clock uses one confirmed sequence action across HTTP, CLI an
 });
 
 test('Mio loads the empty clock action, uses its approval path and can undo it', async t => {
-  const {root} = fixture(t, true);
-  const server = await startServer({dataDir: root, port: 0, token, localDraftChannel: 'development', projectFormatForTest: undefined});
+  const {root} = fixture(t);
+  const server = await startServer({dataDir: root, port: 0, token, projectFormatForTest: undefined});
   const entry = await (async () => {
     try {return await server.projectEntries.create({name: 'Mio clock'});}
     finally {await server.close();}
@@ -275,8 +263,8 @@ test('Mio loads the empty clock action, uses its approval path and can undo it',
 });
 
 test('CLI and MCP can confirm and reread a format-6 export while project metadata reads its exact receipt', async t => {
-  const {root, rpc} = fixture(t, true);
-  const server = await startServer({dataDir: root, port: 0, token, localDraftChannel: 'development', projectFormatForTest: undefined});
+  const {root, rpc} = fixture(t);
+  const server = await startServer({dataDir: root, port: 0, token, projectFormatForTest: undefined});
   const mcp = new Client({name: 'project-fps-export', version: '1.0.0'});
   try {
     const fps = 25;
@@ -304,6 +292,12 @@ test('CLI and MCP can confirm and reread a format-6 export while project metadat
     assert.equal(cliPreflight.ok, true);
     assert.equal(cliPreflight.data.summary.fps, fps);
     assert.equal(cliPreflight.data.snapshotHash, preflight.snapshotHash);
+    await mcp.connect(new StdioClientTransport({command: process.execPath, args: ['apps/mcp/src/index.ts'], env, stderr: 'pipe'}));
+    const preflightTool = await mcp.callTool({name: 'timeline_export_preflight', arguments: preflightInput});
+    const preflightResult = preflightTool.structuredContent as {ok?: unknown; data?: {status?: unknown; snapshotHash?: unknown}} | undefined;
+    assert.equal(preflightResult?.ok, true, JSON.stringify(preflightResult));
+    assert.equal(preflightResult?.data?.status, 'ready', JSON.stringify(preflightResult));
+    assert.equal(preflightResult?.data?.snapshotHash, preflight.snapshotHash);
     const ack = await runCli(env, ['timeline', 'render'], input);
     assert.equal(ack.ok, true);
     assert.equal(ack.data.snapshot.timeline.fps, fps);
@@ -315,11 +309,6 @@ test('CLI and MCP can confirm and reread a format-6 export while project metadat
     assert.equal(format.fps, fps);
     assert.equal(format.timelineRevision, before.timelineRevision);
 
-    await mcp.connect(new StdioClientTransport({command: process.execPath, args: ['apps/mcp/src/index.ts'], env, stderr: 'pipe'}));
-    const preflightTool = await mcp.callTool({name: 'timeline_export_preflight', arguments: preflightInput});
-    const preflightResult = preflightTool.structuredContent as {ok?: unknown; data?: {snapshotHash?: unknown}} | undefined;
-    assert.equal(preflightResult?.ok, true, JSON.stringify(preflightResult));
-    assert.equal(preflightResult?.data?.snapshotHash, preflight.snapshotHash);
     const replayTool = await mcp.callTool({name: 'timeline_render', arguments: input});
     const replayResult = replayTool.structuredContent as {ok?: unknown; data?: unknown} | undefined;
     assert.equal(replayResult?.ok, true, JSON.stringify(replayResult));

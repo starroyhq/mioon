@@ -102,7 +102,7 @@ test('CLI localizes only prose; default help snapshot, schema, version and error
   expectedOperations.push('project.backup.list', 'project.backup.inspect', 'project.backup.restore', 'project.backup.status');
   expectedOperations.push('project.version.list', 'project.version.save', 'project.version.preview', 'project.version.restore');
   expectedOperations.push('asset.media.status.list','asset.media.location.list','asset.media.prepare','asset.media.relink.preview','asset.media.relink.apply','asset.media.acceptChanged');
-  expectedOperations.push('previs.output.publish','previs.output.lookup','canvas.copy.snapshot','image.service.list');
+  expectedOperations.push('previs.output.publish','previs.output.lookup','project.format.upgrade','project.format.upgrade.get','canvas.copy.snapshot','image.service.list');
   const expectedUsage = [...snapshot.data.usage];
   expectedUsage.splice(expectedUsage.indexOf('mioon capabilities') + 1, 0, 'mioon agent --help');
   expectedUsage.splice(expectedUsage.indexOf('mioon export download --input <JSON> --output <new-local-file>') + 1, 0, 'mioon project export --input <JSON> --output <new-local-file.mioon>', 'mioon project import --file <local-file.mioon> --request-id <id> [--input <JSON>]', 'mioon project duplicate --request-id <id> --input <JSON>');
@@ -131,11 +131,13 @@ test('CLI localizes only prose; default help snapshot, schema, version and error
 });
 test('MCP offline list/instructions translate while schemas, effects and call envelopes stay exact', {timeout:180000}, async t => {
   const legacy=await mcp(t), baseline=(await legacy.request('tools/list')).result.tools as McpToolView[];
+  assert.match(legacy.initialized.instructions ?? '', /project_format_upgrade_get/);
   for (const operation of Object.keys(schemas).filter(isMcpOperationAllowed)) { const tool=baseline.find(value=>value.name===operation.replaceAll('.','_')); assert.ok(tool); assert.equal(tool.description,operationDefinition(operation).description); }
   const schemaResult=await legacy.request('tools/call',{name:'mioon_schema',arguments:{operation:'project.create'}});
   for (const locale of LOCALES) {
     const localized=await mcp(t,['--locale',locale]);
     assert.equal(localized.initialized.instructions,translate(locale,'mcp.instructions'));
+    assert.match(localized.initialized.instructions ?? '', /project_format_upgrade_get/);
     const listing=(await localized.request('tools/list')).result.tools as McpToolView[];
     assert.equal(listing.length,baseline.length);
     for (let i=0;i<listing.length;i++) {

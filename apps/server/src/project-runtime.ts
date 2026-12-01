@@ -97,6 +97,7 @@ export interface ProjectRuntimeOptions extends Pick<ServerOptions,
   readonly serverPort: () => number | undefined;
   readonly listeningPort: () => number;
   readonly editingWindows?: Pick<Parameters<typeof createAgentTaskHttp>[0], 'editingLiveness' | 'editingOwnerAdmission'>;
+  readonly withFormatUpgrade?: <T>(run: () => T) => T;
   readonly application?: ProjectApplication;
   readonly serviceApplication?: ServiceApplicationPorts;
   /** Host-owned app data/cache/temp roots; never model or request input. */
@@ -110,7 +111,7 @@ export interface ProjectRuntimeOptions extends Pick<ServerOptions,
 /** Shared assembly on a real kernel store and explicit application ports.
  * It neither opens a store nor binds a listener; drafts remain an unbound
  * factory until the host supplies its own context. */
-export async function composeProjectRuntime({store, shutdown, deletionGate, port, serverPort, listeningPort, editingWindows,
+export async function composeProjectRuntime({store, shutdown, deletionGate, port, serverPort, listeningPort, editingWindows, withFormatUpgrade,
   agentSettings: suppliedAgentSettings, agentSecretCodecFactory, imageSecretCodec, videoSecretCodec, imageNetwork, comfyNetwork,
   comfyModule = 'load', taskGatewayV2, taskFault, localDraftChannel = 'web', nativeAudioPreview, application, serviceApplication, privateMediaDirectories, settings, deferBackgroundRecovery = false,
 }: ProjectRuntimeOptions) {
@@ -222,7 +223,7 @@ export async function composeProjectRuntime({store, shutdown, deletionGate, port
     // local engine exposes the same dependency. createAgentTaskRuntime re-sanitizes reads.
     const chatSettings = agentSettings as unknown as AgentSettingsService;
     if(isProjectStore(store)&&application)projectRules=createMioProjectRules({store,application,signal:shutdown.signal,assertMutationAllowed:()=>ordinary.assertMutationAllowed()});
-    taskToolsV2=createAgentTaskTools({store:ordinaryStore,services:ordinary,projectMedia:createMioProjectMedia({store,privateDirectories:privateMediaDirectories,signal:shutdown.signal}),projectImport:createMioProjectImport({store,services:ordinary,privateDirectories:privateMediaDirectories,signal:shutdown.signal}),...(projectRules?{rules:projectRules}:{}),...(application?{policyStore:application.agentPolicy}:{})});
+    taskToolsV2=createAgentTaskTools({store:ordinaryStore,services:ordinary,withFormatUpgrade,projectMedia:createMioProjectMedia({store,privateDirectories:privateMediaDirectories,signal:shutdown.signal}),projectImport:createMioProjectImport({store,services:ordinary,privateDirectories:privateMediaDirectories,signal:shutdown.signal}),...(projectRules?{rules:projectRules}:{}),...(application?{policyStore:application.agentPolicy}:{})});
     taskRuntimeV2=createAgentTaskRuntime({store:ordinaryStore,...(application?{policyStore:application.agentPolicy,onDiagnosticCompleted:summary=>application.tx(()=>{
       const raw=application.documents.read('agent-diagnostic-summary-v1.json');
       const previous=raw===null?null:agentDiagnosticSummarySchema.parse(JSON.parse(raw));

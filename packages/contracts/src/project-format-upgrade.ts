@@ -1,5 +1,8 @@
 import {z} from 'zod';
 import {projectIdSchema} from './project-file.ts';
+import {isSequenceEditRequestId, sequenceEditReceiptSchema} from './sequence-edit.ts';
+import {timelineFpsSchema} from './timeline-fps.ts';
+import {clipSpeedOperationSchema, freezeFrameOperationSchema} from './timeline-speed.ts';
 
 const revision = z.number().int().safe().nonnegative();
 const version = revision.positive();
@@ -37,6 +40,55 @@ export function projectFormatUpgradeFromError(error: unknown): ProjectFormatUpgr
 }
 export const projectFormatUpgradeInputSchema = z.object({preview: projectFormatUpgradePreviewSchema}).strict();
 export const projectFormatUpgradeResultSchema = z.object({projectId: projectIdSchema}).strict();
+
+const upgradeRequestId = z.string().refine(isSequenceEditRequestId, 'Invalid request id');
+export const projectFormatUpgradeActionSchema = z.discriminatedUnion('kind', [
+  clipSpeedOperationSchema, freezeFrameOperationSchema,
+  z.object({kind: z.literal('timeline-fps'), fps: timelineFpsSchema}).strict(),
+]);
+export type ProjectFormatUpgradeAction = z.infer<typeof projectFormatUpgradeActionSchema>;
+
+export const projectFormatUpgradeStatusInputSchema = z.object({projectId: projectIdSchema, requestId: upgradeRequestId}).strict();
+export const projectFormatUpgradeConfirmSchema = projectFormatUpgradeStatusInputSchema.extend({
+  preview: projectFormatUpgradePreviewSchema,
+  action: projectFormatUpgradeActionSchema.optional(),
+}).strict().superRefine((value, context) => {
+  if (value.projectId !== value.preview.projectId || value.preview.projectVersion !== 5 || value.preview.targetProjectVersion !== 6) {
+    context.addIssue({code: z.ZodIssueCode.custom, message: 'Expected a matching open-project upgrade preview', path: ['preview']});
+  }
+});
+export type ProjectFormatUpgradeConfirm = z.infer<typeof projectFormatUpgradeConfirmSchema>;
+
+const upgradeStatusFields = projectFormatUpgradeStatusInputSchema.shape;
+const upgraded = {...upgradeStatusFields, projectVersion: z.literal(6)};
+export const projectFormatUpgradeStatusSchema = z.discriminatedUnion('status', [
+  z.object({...upgradeStatusFields, status: z.literal('unknown')}).strict(),
+  z.object({...upgraded, status: z.literal('upgraded')}).strict(),
+  z.object({...upgraded, status: z.literal('applied'), receipt: sequenceEditReceiptSchema}).strict(),
+  z.object({...upgraded, status: z.literal('action-rejected'), error: z.object({
+    code: z.string().min(1).max(200),
+    message: z.string().min(1).max(2000),
+    details: z.record(z.unknown()).optional(),
+    retryable: z.boolean().optional(),
+  }).strict()}).strict(),
+  z.object({...upgraded, status: z.literal('action-not-applied')}).strict(),
+]).superRefine((value, context) => {
+  if (value.status === 'applied' && (value.receipt.status !== 'applied'
+    || value.receipt.projectId !== value.projectId || value.receipt.requestId !== value.requestId)) {
+    context.addIssue({code: z.ZodIssueCode.custom, message: 'Expected the original action receipt', path: ['receipt']});
+  }
+});
+export type ProjectFormatUpgradeStatus = z.infer<typeof projectFormatUpgradeStatusSchema>;
+
+export const projectFormatUpgradeFailureDetailsSchema = z.discriminatedUnion('reason', [
+  z.object({reason: z.literal('BACKUP_NO_SPACE'), requiredBytes: revision, availableBytes: revision}).strict(),
+  z.object({reason: z.literal('BACKUP_NOT_WRITABLE')}).strict(),
+  z.object({reason: z.literal('PROJECT_IN_USE')}).strict(),
+]);
+export const projectFormatUpgradeProgressSchema = projectFormatUpgradeStatusInputSchema.extend({
+  phase: z.literal('upgrading'),
+}).strict();
+export type ProjectFormatUpgradeProgress = z.infer<typeof projectFormatUpgradeProgressSchema>;
 
 /** A bounded summary of the portable project. Local history and media paths do not cross this boundary. */
 export const PROJECT_FORMAT_READ_ONLY_LIMITS = Object.freeze({items: 500, text: 256, bytes: 3 * 1024 * 1024});

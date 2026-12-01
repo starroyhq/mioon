@@ -83,6 +83,7 @@ const projectEntryContractsUrl = data(`export let calls = 0;
   export const projectEntryControlReleaseSchema = projectEntryControlRequestSchema;
   export const projectEntryControlResponseSchema = projectEntryControlRequestSchema;
   export const projectEntryControlRevokedSchema = projectEntryControlRequestSchema;
+  export const projectEntryControlUpgradeProgressSchema = projectEntryControlRequestSchema;
   export const projectEntryControlCommandSchema = projectEntryControlRequestSchema;
   export const projectEntryControlErrorSchema = projectEntryControlRequestSchema;
   export const parseProjectEntryControlResult = forbidden;`);

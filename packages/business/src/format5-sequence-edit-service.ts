@@ -13,7 +13,8 @@ import {randomUUID} from 'node:crypto';
 import {AppError} from '../../contracts/src/app-error.ts';
 import type {SequenceEditAllocation, SequenceEditEnvelope, SequenceEditHistoryCursor, SequenceEditImpact,
   SequenceEditIntent, SequenceEditReceipt, SequenceEditReferenceIntent, SequenceEditSubjectIntent} from '../../contracts/src/sequence-edit.ts';
-import {isSequenceEditEnvelope} from '../../contracts/src/sequence-edit.ts';
+import {isSequenceEditEnvelope, sequenceEditReceiptSchema} from '../../contracts/src/sequence-edit.ts';
+import {projectFormatUpgradeActionSchema, type ProjectFormatUpgradeAction} from '../../contracts/src/project-format-upgrade.ts';
 import {sequenceEditInputDigest} from './format5-editor-history.ts';
 import type {SequenceSyncCommand} from '../../contracts/src/sequence-sync.ts';
 import {sequenceEditIntentPayloadSchema} from '../../contracts/src/sequence-editing.ts';
@@ -46,7 +47,9 @@ import {previewDialogueAction, runDialogueAction} from './format5-dialogue.ts';
 import {prepareSequenceEditHistory} from './format5-editor-history.ts';
 import {readProjectContentStamp} from './project-file/content-stamp.ts';
 import {assertProjectReaderRequirements} from './project-file/reader-requirements.ts';
-import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION, isSequenceProjectFormat} from './project-file/schema/databases.ts';
+import {previewFormat6OnDemand} from './project-file/format6-on-demand.ts';
+import {timelineFpsChangeEligibilityBlock} from './project-file/store.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {deriveFilmChains} from '../../contracts/src/board-sequence.ts';
 import {isBoardIntentOperation} from '../../contracts/src/sequence-edit.ts';
@@ -59,6 +62,30 @@ type SequenceEditPreview = SequenceEditPreviewFailure | {
   readonly planDigest: string;
   readonly warnings: readonly {readonly code: string; readonly clipId?: string}[];
 };
+// Bind a native confirmation to the action actually previewed on the live
+// store. A cancelled dialog leaves neither a database write nor a receipt.
+const formatUpgradeActions = new WeakMap<ProjectStore, Map<string, string>>();
+
+function rememberFormatUpgradeAction(store: ProjectStore, requestId: string, action: unknown): void {
+  let actions = formatUpgradeActions.get(store);
+  if (!actions) formatUpgradeActions.set(store, actions = new Map());
+  const encoded = JSON.stringify(projectFormatUpgradeActionSchema.parse(action));
+  const existing = actions.get(requestId);
+  if (existing !== undefined && existing !== encoded) throw new AppError('SEQUENCE_EDIT_REQUEST_REUSED',
+    '这个请求编号已用于其他操作，请重新发起操作。', 409);
+  actions.delete(requestId);
+  actions.set(requestId, encoded);
+  if (actions.size > 64) actions.delete(actions.keys().next().value!);
+}
+
+export function assertOriginalFormatUpgradeAction(store: ProjectStore, requestId: string, action: ProjectFormatUpgradeAction): void {
+  const encoded = formatUpgradeActions.get(store)?.get(requestId);
+  if (encoded === undefined) throw new AppError('PROJECT_FORMAT_UPGRADE_REQUEST_INVALID',
+    '找不到刚才的编辑操作，请重新发起操作。', 400);
+  if (encoded !== JSON.stringify(projectFormatUpgradeActionSchema.parse(action))) throw new AppError('SEQUENCE_EDIT_REQUEST_REUSED',
+    '这个请求编号已用于其他操作，请重新发起操作。', 409);
+}
+
 const uuid = (value: unknown): value is string => typeof value === 'string' &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[a-f0-9]{12}$/iu.test(value);
 const requireFormat5 = (store: ProjectStore): void => {
@@ -273,6 +300,19 @@ export function createFormat5SequenceEditService(store: ProjectStore, options: {
   function previewIntent(input: any): SequenceEditPreview {
     projectCheck(store, input.projectId);
     requireFormat5(store);
+    if (store.db.prepare('PRAGMA project.user_version').get()?.user_version === FORMAT5_PROJECT_SCHEMA_VERSION) {
+      const fps = input.formatIntent?.operation?.kind === 'timeline-fps' ? input.formatIntent.operation.fps : undefined;
+      if (fps !== undefined) {
+        const reason = timelineFpsChangeEligibilityBlock(store, 'edit');
+        if (reason) return {ok: false, code: 'TIMELINE_FPS_LOCKED', ids: [], reason};
+        if (fps === readFormat5TimelineRecord(store.db, 'project')?.fps) return failure('SEQUENCE_EDIT_NOOP');
+      }
+      if (input.speedIntent || fps !== undefined) {
+        rememberFormatUpgradeAction(store, input.requestId, input.speedIntent?.operation ?? input.formatIntent.operation);
+        throw new AppError('PROJECT_FORMAT_UPGRADE_REQUIRED', '使用变速或更改项目帧率需要升级项目格式。', 409,
+          {formatUpgrade: previewFormat6OnDemand(store)});
+      }
+    }
     // Timeline preview currently owns its own read transaction; subject and
     // board previews only read, so no outer transaction is needed here.
     if (input.speedIntent) return previewSequenceSpeed(store, {requestId: input.requestId,
@@ -360,7 +400,7 @@ export function createFormat5SequenceEditService(store: ProjectStore, options: {
     }
     if (envelope.formatIntent) {
       const result = runTimelineFormatSync(store, envelope) as any;
-      if (result.ok === false) throw sequenceEditCommitError(result, '格式 5 画幅没有完成。', locale);
+      if (result.ok === false) throw sequenceEditCommitError(result, '项目画幅或帧率没有修改。', locale);
       return result.receipt;
     }
     if (envelope.subtitlesIntent) {
@@ -440,6 +480,19 @@ export function createFormat5SequenceEditService(store: ProjectStore, options: {
   function undo(input: any): unknown { return coordinator.call('sequence.undo', input); }
   function redo(input: any): unknown { return coordinator.call('sequence.redo', input); }
   return {preview, commit, history, board, undo, redo};
+}
+
+/** Continue the confirmed editor action on the upgraded connection. */
+export function applyFormatUpgradeEditorAction(store: ProjectStore, action: ProjectFormatUpgradeAction,
+  requestId: string): ReturnType<typeof sequenceEditReceiptSchema.parse> {
+  const projectId = store.projectId;
+  const service = createFormat5SequenceEditService(store);
+  const preview = service.preview({projectId, requestId, origin: 'user', ...(action.kind === 'timeline-fps'
+    ? {formatIntent: {side: 'timeline', operation: action}}
+    : {speedIntent: {side: 'timeline', operation: action}})});
+  if ('ok' in preview) throw sequenceEditCommitError(preview, '编辑操作没有完成。');
+  return sequenceEditReceiptSchema.parse(service.commit({projectId, envelope: preview.envelope,
+    expectedPlanDigest: preview.planDigest}));
 }
 
 /** Read-only projection for UI-B2/UI-E2 mounting. */

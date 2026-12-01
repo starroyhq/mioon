@@ -260,7 +260,7 @@ const saState = (context: SyncContext) => ({board: context.board, filmId: contex
   media: context.media, clips: context.clips, anchored: context.anchored});
 const allowsAssetRange = (context: SyncContext): boolean =>
   context.formatVersion === FORMAT5_PROJECT_SCHEMA_VERSION ||
-  (context.formatVersion === FORMAT6_PROJECT_SCHEMA_VERSION && process.env.MIOON_FORMAT6_DEV === '1');
+  context.formatVersion === FORMAT6_PROJECT_SCHEMA_VERSION;
 
 function derivedChain(context: SyncContext): {nodeIds: readonly string[]} {
   const nodeIds: string[] = [];
@@ -2195,8 +2195,16 @@ function prepareSpeedEdit(store: ProjectStore, context: SyncContext, intent: Seq
     summary: {durationFrames: candidate.durationFrames, movedClipIds, changedAnchorIds}};
 }
 
-export function sequenceSpeedImpact(store: ProjectStore, envelope: SequenceEditEnvelope) {
-  if (!envelope.speedIntent || projectFormat(store) !== FORMAT6_PROJECT_SCHEMA_VERSION) {
+/** Planning only. An approved upgrade can plan against the original implicit
+ * timing, but the commit path still requires the upgraded store. */
+function canPlanSequenceSpeed(store: ProjectStore, forFormatUpgrade: boolean): boolean {
+  const format = projectFormat(store);
+  return format === FORMAT6_PROJECT_SCHEMA_VERSION || forFormatUpgrade && format === FORMAT5_PROJECT_SCHEMA_VERSION;
+}
+
+export function sequenceSpeedImpact(store: ProjectStore, envelope: SequenceEditEnvelope,
+  {forFormatUpgrade = false}: {readonly forFormatUpgrade?: boolean} = {}) {
+  if (!envelope.speedIntent || !canPlanSequenceSpeed(store, forFormatUpgrade)) {
     throw new AppError('SEQUENCE_EDIT_CONTRACT_INVALID', '项目未启用变速编辑。', 409);
   }
   return prepareSpeedEdit(store, readSyncContext(store), envelope.speedIntent, envelope.allocation).summary;
@@ -2209,8 +2217,9 @@ interface SpeedPreviewInput {
   readonly speedIntent: SequenceEditSpeedIntent;
   readonly allocation?: Partial<SequenceEditAllocation>;
 }
-export function previewSequenceSpeed(store: ProjectStore, input: SpeedPreviewInput): SequenceSyncPreview | SequenceEditTransactionFailure {
-  if (projectFormat(store) !== FORMAT6_PROJECT_SCHEMA_VERSION) return failure('SEQUENCE_EDIT_CONTRACT_INVALID');
+export function previewSequenceSpeed(store: ProjectStore, input: SpeedPreviewInput,
+  {forFormatUpgrade = false}: {readonly forFormatUpgrade?: boolean} = {}): SequenceSyncPreview | SequenceEditTransactionFailure {
+  if (!canPlanSequenceSpeed(store, forFormatUpgrade)) return failure('SEQUENCE_EDIT_CONTRACT_INVALID');
   return store.tx(() => {
     try {
       const context = readSyncContext(store);
