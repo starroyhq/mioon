@@ -132,7 +132,7 @@ test('one to three old backups rotate at most once across repeated pre-commit cr
   });
 });
 
-test('a corrupt candidate stays in place while a new verified backup is published', posix, t => {
+for (const changeSize of [false, true]) test(`a corrupt candidate with ${changeSize ? 'changed' : 'unchanged'} size follows released rotation`, posix, t => {
   const f = fixture(t, 4);
   f.kill('before-commit');
   const firstOld = f.ids()[0]!;
@@ -147,33 +147,43 @@ test('a corrupt candidate stays in place while a new verified backup is publishe
   utimesSync(path.join(f.backupRoot, oldId), 1699999999, 1699999999);
   const file = path.join(f.backupRoot, oldId, 'project.mioon'), bytes = readFileSync(file);
   bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1;
-  writeFileSync(file, bytes);
+  writeFileSync(file, changeSize ? Buffer.concat([bytes, Buffer.of(1)]) : bytes);
   const corrupt = f.inventory(false);
   const newId = f.upgrade();
   assert.ok(newId && newId !== oldId);
   const after = f.inventory(false);
-  assert.equal(Object.keys(after).length, 4);
-  for (const id of [firstOld, secondOld, oldId]) assert.equal(after[id], corrupt[id]);
+  assert.equal(Object.keys(after).length, changeSize ? 4 : 3);
+  assert.equal(after[oldId], changeSize ? corrupt[oldId] : undefined);
+  for (const id of [firstOld, secondOld]) assert.equal(after[id], corrupt[id]);
   verifyFormat4Backup(path.join(f.backupRoot, newId), readFormat4BackupManifest(f.backupRoot, newId));
 });
 
-test('a history-only write invalidates a candidate with the same project stamp', posix, t => {
-  const f = fixture(t, 4);
-  f.kill('before-commit');
-  const before = f.inventory(), oldId = f.ids()[0]!, approved = f.preview();
-  const store = openProjectStore(f.old);
-  try {
-    store.tx(() => store.db.prepare('INSERT INTO main.project_mutation_requests(requestId,projectId,digest,response) VALUES(?,?,?,?)')
-      .run(randomUUID(), f.projectId, 'a'.repeat(64), '{}'));
-  } finally {store.close();}
-  assert.deepEqual(f.preview(), approved);
-  const fresh = f.upgrade();
-  assert.ok(fresh && fresh !== oldId);
-  assert.equal(f.inventory()[oldId], before[oldId]);
+test('history-only writes invalidate same-stamp candidates and rotate at three backups', posix, t => {
+  const f = fixture(t, 4), approved = f.preview(), older: string[] = [];
+  for (let round = 0; round < 3; round++) {
+    f.kill('before-commit');
+    const id = f.ids().find(id => !older.includes(id));
+    assert.ok(id);
+    utimesSync(path.join(f.backupRoot, id), 1700000000 + round, 1700000000 + round);
+    older.push(id);
+    const store = openProjectStore(f.old);
+    try {
+      store.tx(() => store.db.prepare('INSERT INTO main.project_mutation_requests(requestId,projectId,digest,response) VALUES(?,?,?,?)')
+        .run(randomUUID(), f.projectId, 'a'.repeat(64), '{}'));
+    } finally {store.close();}
+    assert.deepEqual(f.preview(), approved);
+  }
+  const before = f.inventory(), fresh = f.upgrade();
+  assert.ok(fresh && !older.includes(fresh));
+  const after = f.inventory();
+  assert.deepEqual(Object.keys(after).sort(), [...older.slice(1), fresh].sort());
+  for (const id of older.slice(1)) assert.equal(after[id], before[id]);
   const manifest = readFormat4BackupManifest(f.backupRoot, fresh);
-  const original = readFormat4BackupManifest(f.backupRoot, oldId);
-  assert.equal(manifest.files[0]?.sha256, original.files[0]?.sha256);
-  assert.notEqual(manifest.files[1]?.sha256, original.files[1]?.sha256);
+  for (const id of older.slice(1)) {
+    const original = readFormat4BackupManifest(f.backupRoot, id);
+    assert.equal(manifest.files[0]?.sha256, original.files[0]?.sha256);
+    assert.notEqual(manifest.files[1]?.sha256, original.files[1]?.sha256);
+  }
 });
 
 test('restoring the exact pair can reuse it when explicitly upgrading again', t => {
@@ -212,4 +222,35 @@ test('reusing a backup keeps both source locks until the conversion commits', po
   result.store.close();
   assert.equal(checked, true);
   assert.deepEqual(f.inventory(), before);
+});
+
+
+test('a first upgrade keeps both write locks through backup publication and the conversion commit', posix, t => {
+  const f = fixture(t, 4, false);
+  const blocked: Format5UpgradeBoundary[] = [];
+  function assertExternalWriteLockAcquisition(expected: number) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
+      import {DatabaseSync} from 'node:sqlite';
+      const results = process.argv.slice(1).map(file => {
+        const db = new DatabaseSync(file, {timeout: 0});
+        try {db.exec('BEGIN IMMEDIATE; ROLLBACK'); return 0;}
+        catch (error) {return error.errcode & 255;}
+        finally {db.close();}
+      });
+      process.stdout.write(JSON.stringify(results));
+    `, f.projectFile, f.historyFile], {env: testEnv(), encoding: 'utf8', timeout: 10000});
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), [expected, expected]);
+  }
+  assert.deepEqual(f.ids(), []);
+  const result = upgradeProjectFormatTo5({...f.base, approveUpgrade: () => true, onUpgradeBoundary(phase) {
+    assertExternalWriteLockAcquisition(5); // SQLITE_BUSY
+    blocked.push(phase);
+  }});
+  result.store.close();
+  assert.ok(result.backupId);
+  assert.deepEqual(blocked, ['before-backup', 'after-backup', 'before-conversion', 'after-content', 'after-structure',
+    'before-version-write', 'after-version-write', 'before-commit', 'after-commit']);
+  assertExternalWriteLockAcquisition(0);
 });

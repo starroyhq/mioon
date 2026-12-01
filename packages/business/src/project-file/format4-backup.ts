@@ -271,17 +271,15 @@ function cleanupPendingBackups(root: string): void {
   syncDirectory(root);
 }
 
-function reserveBackupSlot(root: string, projectId: string, protectedIds?: ReadonlySet<string>): void {
+function reserveBackupSlot(root: string, projectId: string): void {
   const published: {id: string; time: bigint}[] = [];
   for (const id of readdirSync(root)) {
-    if (!isProjectId(id) || protectedIds?.has(id)) continue;
+    if (!isProjectId(id)) continue;
     const directory = path.join(root, id);
     try {
       const manifest = readFormat4BackupManifest(root, id);
       if (manifest.projectId !== projectId || !hasExpectedFiles(directory, manifest, true) || !ownedFiles(directory)) continue;
       if (manifest.files.some(entry => backupFileInfo(path.join(directory, entry.name)).size !== BigInt(entry.sizeBytes))) continue;
-      // Legacy re-publication only rotates verified historical backups.
-      if (protectedIds) verifyPublishedFormatUpgradeBackup(root, id, manifest, manifest.projectVersion, manifest.historyVersion);
       published.push({id, time: lstatSync(directory, {bigint: true}).mtimeNs});
     } catch { /* Unrecognized backups belong outside the managed rotation. */ }
   }
@@ -360,7 +358,6 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     if (lstatSync(path.join(localDir, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw invalid();
     ensurePrivateDirectory(root, {create: true});
     cleanupPendingBackups(root);
-    const protectedIds = new Set<string>();
     let sourceFiles: Format4BackupFile[] | undefined;
     for (const id of readdirSync(root)) {
       if (!isProjectId(id)) continue;
@@ -369,9 +366,6 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
       catch {continue;}
       if (manifest.projectId !== expected.projectId || !sameContentStamp(manifest, expected)) continue;
 
-      // A failed match for this snapshot is evidence to preserve, not a slot
-      // to reclaim. Older verified snapshots still follow ordinary rotation.
-      protectedIds.add(id);
       if (manifest.projectVersion !== projectManifest.version || manifest.historyVersion !== historyVersion) continue;
       if (!sourceFiles) {
         sourceFiles = [scanFormatUpgradeSource(sources.project, PROJECT_FILE)];
@@ -399,7 +393,7 @@ export function createFormatUpgradeBackupFromLockedFiles(input: LockedFormatUpgr
     syncDirectory(pending);
     const destination = path.join(root, randomUUID());
     if (lstatSync(destination, {throwIfNoEntry: false})) throw invalid();
-    reserveBackupSlot(root, expected.projectId, protectedIds);
+    reserveBackupSlot(root, expected.projectId);
     renameSync(pending, destination);
     pending = undefined;
     syncDirectory(root);
