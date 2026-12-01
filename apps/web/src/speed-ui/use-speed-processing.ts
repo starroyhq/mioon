@@ -248,7 +248,7 @@ export function createSpeedProcessingPoller(options: {
  * and fencing late responses by both clip ID and monotonic generation. */
 export function createScopedSpeedProcessingController(options: {
   readonly list: (projectId: string, signal: AbortSignal, clipId: string | null) => Promise<unknown>;
-  readonly onItems: (items: readonly SpeedProcessingItem[]) => void;
+  readonly onItems: (items: readonly SpeedProcessingItem[], scope: SpeedProcessingScopeInput) => void;
   readonly onStateChange?: (state: SpeedProcessingPollState, error?: unknown) => void;
   readonly intervalMs?: number;
   readonly maxBackoffMs?: number;
@@ -298,7 +298,7 @@ export function createScopedSpeedProcessingController(options: {
       onItems: (items, requestClipId) => {
         if (disposed || myGeneration !== generation || poller !== nextPoller) return;
         if (requestClipId !== null && boundClipId !== requestClipId) return;
-        options.onItems(items);
+        if (lastScope) options.onItems(items, lastScope);
       },
       onStateChange: (nextState, error) => {
         if (disposed || myGeneration !== generation || poller !== nextPoller) return;
@@ -337,7 +337,7 @@ export function createScopedSpeedProcessingController(options: {
       boundClipId = scope.selectedClipId;
       lastScope = normalized;
       publishState('idle');
-      if (!projectEligible) options.onItems([]);
+      if (!projectEligible) options.onItems([], scope);
       return;
     }
 
@@ -404,12 +404,15 @@ function makeRetryRequestId(): string {
 
 export interface UseSpeedProcessingResult {
   readonly items: readonly SpeedProcessingItem[];
+  readonly previewItems: readonly SpeedProcessingItem[];
   readonly busyTaskIds: ReadonlySet<string>;
   readonly pollState: SpeedProcessingPollState;
   readonly retry: (taskId: string) => Promise<void>;
   readonly cancel: (taskId: string) => Promise<void>;
   readonly refresh: () => void;
 }
+
+const EMPTY_ITEMS: readonly SpeedProcessingItem[] = [];
 
 export function useSpeedProcessing(options: {
   readonly projectId: string | null;
@@ -454,7 +457,8 @@ export function useSpeedProcessing(options: {
   const activeFlag = Boolean(active && speedEnabled && projectId && online && authenticated);
   const timelineRevision = timeline?.revision ?? null;
 
-  const [items, setItems] = useState<readonly SpeedProcessingItem[]>([]);
+  const [snapshot, setSnapshot] = useState<{scope: SpeedProcessingScopeInput; items: readonly SpeedProcessingItem[]} | null>(null);
+  const items = snapshot?.items ?? EMPTY_ITEMS;
   const [pollState, setPollState] = useState<SpeedProcessingPollState>('idle');
   const [busyTaskIds, setBusyTaskIds] = useState<ReadonlySet<string>>(() => new Set());
   const managerRef = useRef<ScopedSpeedProcessingController | null>(null);
@@ -466,7 +470,7 @@ export function useSpeedProcessing(options: {
   useEffect(() => {
     const manager = createScopedSpeedProcessingController({
       list: (pid, signal) => rpcRef.current('timeline.processing.list', {projectId: pid}, {signal}),
-      onItems: next => setItems(next),
+      onItems: (next, scope) => setSnapshot({scope, items: next}),
       onStateChange: nextState => setPollState(nextState),
     });
     managerRef.current = manager;
@@ -540,5 +544,11 @@ export function useSpeedProcessing(options: {
     managerRef.current?.refresh();
   }, []);
 
-  return {items, busyTaskIds, pollState, retry, cancel, refresh};
+  // A previous list can still populate the task center during a refresh, but
+  // it cannot attest that the current timeline's optical result is ready.
+  const previewScope = snapshot?.scope;
+  const previewItems = activeFlag && previewScope && previewScope.projectId === projectId &&
+    previewScope.timelineRevision === timelineRevision && previewScope.clipTriggerKey === clipTriggerKey &&
+    previewScope.scopeKey === scopeKey ? items : EMPTY_ITEMS;
+  return {items, previewItems, busyTaskIds, pollState, retry, cancel, refresh};
 }

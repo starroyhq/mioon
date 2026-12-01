@@ -33,7 +33,8 @@ import {FORMAT5_LIMITS, format5DialogueSchema, format5EdgeSchema, format5Sequenc
 import {sequenceEditHistoryEntrySchema, sequenceEditReceiptSchema} from '../../../contracts/src/sequence-edit.ts';
 import {processingInputWithClipSchema} from '../../../contracts/src/timeline-processing-storage.ts';
 import {CROSS_FILE_RELATIONS, FORMAT4_CROSS_FILE_RELATIONS, FORMAT6_CROSS_FILE_RELATIONS} from '../project-file/cross-file/relations.ts';
-import {FORMAT4_HISTORY_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_HISTORY_SCHEMA_VERSION, FORMAT6_HISTORY_SCHEMA_VERSION} from '../project-file/schema/databases.ts';
+import {FORMAT4_HISTORY_SCHEMA_VERSION, FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_HISTORY_SCHEMA_VERSION,
+  FORMAT6_HISTORY_SCHEMA_VERSION} from '../project-file/schema/databases.ts';
 import {CANVAS_HISTORY_TABLES} from '../project-file/schema/tables.ts';
 import type {ProjectStore} from '../project-file/store.ts';
 import {assertProjectStore} from '../store-runtime.ts';
@@ -280,14 +281,16 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
     return value as unknown as Format5TimelineHeader;
   }
   function sequenceClip(value: unknown, source: string, header: Format5TimelineHeader,
-    frame: {width: number; height: number; fps: number} = header, tracks = header.tracks): void {
+    frame: {width: number; height: number; fps: number} = header, tracks = header.tracks,
+    formatVersion = timelineRecordFormatOf(db)): void {
     if (!object(value)) deny('invalid');
     const track = tracks.find(item => item.id === value.trackId);
     if (!track || getFormat5ClipIssue(value, {...frame, trackKind: track.kind, main: track.id === header.mainTrack.trackId,
-      formatVersion: timelineRecordFormatOf(db)})) deny('invalid');
+      formatVersion})) deny('invalid');
     tree(value, source);
   }
-  function sequenceCell(table: string, row: Value, value: unknown, source: string, header = nativeHeader): void {
+  function sequenceCell(table: string, row: Value, value: unknown, source: string, header = nativeHeader,
+    formatVersion = timelineRecordFormatOf(db)): void {
     if (!header || row.timelineId !== header.id || row.projectId !== store.projectId) deny('invalid');
     if (table === 'sequence_sync_state') {
       if (row.sequenceNodeId !== header.mainTrack.sequenceNodeId) deny('invalid');
@@ -300,7 +303,7 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
       // The SQL projection is read independently by timeline and commit
       // checks. Both encodings must agree before either proves absence.
       if (row.assetId !== value.assetId) deny('invalid');
-      sequenceClip(value, source, header);
+      sequenceClip(value, source, header, header, header.tracks, formatVersion);
     }
     else if (getFormat5CueIssue(value, header)) deny('invalid');
   }
@@ -405,6 +408,8 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
     const tables: {schema: 'main' | 'project' | 'cache'; table: string}[] = [];
     const historyVersion = db.prepare('SELECT version FROM main.schema_version').get()?.version;
     const processingHistory = historyVersion === FORMAT6_HISTORY_SCHEMA_VERSION;
+    nativeSequence = historyVersion === FORMAT5_HISTORY_SCHEMA_VERSION || processingHistory;
+    const hasCanvasHistory = historyVersion === FORMAT4_HISTORY_SCHEMA_VERSION || nativeSequence;
     if (processingHistory) {
       // An active attempt may still read the frozen asset after its clip is
       // removed. Terminal results are derived, and retries require a current
@@ -419,8 +424,6 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
         if (input.data.frozen.assetId === assetId) referenced(source);
       }
     }
-    nativeSequence = historyVersion === FORMAT5_HISTORY_SCHEMA_VERSION || processingHistory;
-    const hasCanvasHistory = historyVersion === FORMAT4_HISTORY_SCHEMA_VERSION || nativeSequence;
     const inspected = nativeSequence ? {project: {...consumerCells.project, ...sequenceProjectCells},
       main: {...consumerCells.main, ...sequenceHistoryCells}, cache: consumerCells.cache} : consumerCells;
     for (const schema of ['project', 'main', 'cache'] as const) {
@@ -630,7 +633,7 @@ export function readMioProjectImportDependenciesInside(store: ProjectStore, asse
         if (Object.hasOwn(sequenceProjectCells, table)) {
           if (!versionHeader) deny('invalid');
           const raw = table === 'sequence_sync_state' ? item.baseline : item.data;
-          sequenceCell(table, item, decode(raw, source), source, versionHeader);
+          sequenceCell(table, item, decode(raw, source), source, versionHeader, document.projectFormatVersion);
           continue;
         }
         if (typeof item.data === 'string') {

@@ -13,6 +13,14 @@ import * as exportSettings from '../apps/web/src/export-settings-state.ts';
 import * as sourceRanges from '../apps/web/src/source-range-state.ts';
 import * as speedRender from '../packages/contracts/src/timeline-speed-render.ts';
 import * as previewPlayback from '../apps/web/src/preview-playback.ts';
+import * as speedPreviewModel from '../apps/web/src/speed-preview/speed-preview-model.ts';
+import {buildClipSpeedPreviewBinding} from '../apps/web/src/speed-preview/speed-preview-model.ts';
+import type {ClipSpeedPreviewBinding} from '../apps/web/src/speed-preview/speed-preview-model.ts';
+import type {UseSpeedPreviewMediaResult} from '../apps/web/src/speed-preview/use-speed-preview-media.ts';
+import * as speedModel from '../apps/web/src/speed-ui/speed-model.ts';
+import type {UseSpeedProcessingResult} from '../apps/web/src/speed-ui/use-speed-processing.ts';
+import {timelineProcessingResponseSchemas} from '../packages/contracts/src/timeline-processing.ts';
+import {timelinePreviewMediaPath} from '../packages/contracts/src/timeline-preview-media.ts';
 import {DEFAULT_UI_PREFERENCES} from '../packages/contracts/src/ui-preferences.ts';
 import {imageEditSourceIssueDescriptor} from '../apps/web/src/image-generation.ts';
 import {generationParameters, providerStatus} from '../apps/web/src/generation-settings.ts';
@@ -20,7 +28,8 @@ import {generationParameters, providerStatus} from '../apps/web/src/generation-s
 // Exercise the real component functions with deterministic hook, ref, media,
 // and animation-frame boundaries. These tests intentionally do not claim DOM
 // or browser playback coverage; browser acceptance covers the integrated UI.
-const componentCode = new Map(['workspace-visibility.tsx', 'Nodes.tsx', 'Preview.tsx', 'Inspector.tsx'].map(file => [file,
+const componentCode = new Map(['workspace-visibility.tsx', 'Nodes.tsx', 'Preview.tsx', 'Inspector.tsx', 'speed-ui/use-speed-processing.ts',
+  'speed-preview/use-speed-preview-media.ts'].map(file => [file,
   transformSync(readFileSync(new URL(`../apps/web/src/${file}`, import.meta.url), 'utf8'), { loader: 'tsx', format: 'cjs', sourcefile: file }).code,
 ]));
 const noop = () => {};
@@ -30,10 +39,11 @@ const secondRenderAssetId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 function makeElement(src:unknown = null) {
   return {
     src, currentTime: 0, duration: 20, readyState: 1, paused: true, seeking: false, isConnected: true,
-    pauses: 0, loads: 0, focuses: 0, scrolls: 0,
+    plays: 0, pauses: 0, loads: 0, focuses: 0, scrolls: 0,
     getAttribute(name: string) { return name === 'src' ? this.src : null; },
     setAttribute(name: string, value: unknown) { if (name === 'src') this.src = value; },
     removeAttribute(name: string) { if (name === 'src') this.src = null; },
+    async play() { this.paused = false; this.plays++; },
     pause() { this.paused = true; this.pauses++; },
     load() { this.loads++; this.currentTime = 0; },
     focus() { this.focuses++; },
@@ -56,12 +66,22 @@ function createHarness(file: string, exportName = 'default') {
     slots[index] = { dependencies, cleanup: previous?.cleanup, callback, kind };
     (kind === 'layout' ? layouts : effects).push(index);
   }
+  function memoValue(factory: () => unknown, dependencies: readonly unknown[]) {
+    const index = cursor++, previous = slots[index];
+    if (previous && dependencies.length === previous.dependencies?.length &&
+        dependencies.every((value, i) => Object.is(value, previous.dependencies![i]))) return previous.value;
+    const value = factory();
+    slots[index] = {dependencies, value};
+    return value;
+  }
   const react = {
     createElement(type: string, props: Partial<UiProps>|null, ...children: unknown[]) { return { type, props: { ...props, children: children.length === 1 ? children[0] : children } }; },
     createContext(value: unknown) { return { defaultValue: value, Provider: 'VisibilityProvider' }; },
     useContext(context: { defaultValue: unknown; }) { return h.ancestorVisible ?? context.defaultValue; },
     useRef(value: unknown) { const index = cursor++; return slots[index] ||= { current: value }; },
     useState(value: () => unknown) { const index = cursor++; slots[index] ||= { value: typeof value === 'function' ? value() : value }; return [slots[index].value, (next: (arg0: unknown) => unknown) => { slots[index].value = typeof next === 'function' ? next(slots[index].value) : next; }]; },
+    useMemo: memoValue,
+    useCallback: (callback: unknown, dependencies: readonly unknown[]) => memoValue(() => callback, dependencies),
     useEffect: (callback: ()=>void|(()=>void), dependencies: unknown[]) => effect('effect', callback, dependencies),
     useLayoutEffect: (callback: ()=>void|(()=>void), dependencies: unknown[]) => effect('layout', callback, dependencies),
     memo: (component: unknown) => component,
@@ -94,6 +114,9 @@ function createHarness(file: string, exportName = 'default') {
     './PreviewRenderProgress.tsx': { default: 'PreviewRenderProgress', __esModule: true },
     './AspectFrameControls.tsx': { AspectFrameFeedback: 'AspectFrameFeedback', AspectFrameMenu: 'AspectFrameMenu', AspectFrameSuggestion: 'AspectFrameSuggestion' },
     './preview-playback.ts': previewPlayback,
+    './speed-model.ts': speedModel,
+    './speed-preview-model.ts': speedPreviewModel,
+    '../../../../packages/contracts/src/timeline-processing.ts': {timelineProcessingResponseSchemas},
     '../../../packages/contracts/src/timeline-speed-render.ts': speedRender,
     './UiPreferencesProvider.tsx': {useUiPreferences:()=>({preferences:DEFAULT_UI_PREFERENCES})},
     './image-generation.ts': {imageEditSourceIssueDescriptor},
@@ -122,6 +145,7 @@ function createHarness(file: string, exportName = 'default') {
     const require = (id: string) => {
       if (id === './project-media-read-gate.tsx') return {useProjectMediaReadGate: () => null, mediaReadIdentity: (asset: unknown, version?: {assetId?: string; projectId?: string}) => version ? {id: version.assetId, projectId: version.projectId} : asset, ProjectMediaImage: 'img'};
       if (id === './project-file/MediaStatus.tsx') return {MediaStatusBadge: 'MediaStatusBadge', MediaStatusNote: 'MediaStatusNote'};
+      if (id === '../speed-ui/use-speed-processing.ts') return load('speed-ui/use-speed-processing.ts');
       if (mocks[id]) return mocks[id];
       if (id.endsWith('.css')) return {};
       if (id.startsWith('@mioon/ui/')) return ui;
@@ -173,6 +197,67 @@ const inspectorProps = (patch?: Record<string,unknown>) => ({
   project: { id: 'project-one' }, assets: [], versions: [{ id: 'version-one', shotId: 'shot-one', number: 1, createdAt: '2026-10-09T12:00:00Z' }],
   jobs: [], providers: [], busy: {}, tab: 'versions', highlightedVersionId: 'version-one', onDirtyChange: noop,
   ...patch,
+});
+
+test('speed preview ignores ready processing rows from a previous timeline revision', async t => {
+  const h = createHarness('speed-ui/use-speed-processing.ts', 'useSpeedProcessing');
+  t.after(() => h.unmount());
+  const requests: ((value: unknown) => void)[] = [];
+  const clip = {id: secondRenderAssetId, timing: {profile: 'timeline-speed-v1', view: {direction: 'forward'},
+    basis: {speed: {kind: 'constant'}}, interpolation: 'optical'}};
+  const timeline = {capabilities: {speed: true}, clips: [clip], revision: 1};
+  const props = {projectId: renderProjectId, online: true, authenticated: true,
+    rpc: () => new Promise(resolve => requests.push(resolve))};
+  const render = (revision: number, passive = true) =>
+    h.render({...props, timeline: {...timeline, revision}}, {passive}) as unknown as UseSpeedProcessingResult;
+
+  render(1);
+  assert.equal(requests.length, 1);
+  const old = {taskId: firstRenderAssetId, clipId: clip.id, kind: 'optical', status: 'ready'};
+  requests[0]!({items: [old]});
+  await Promise.resolve();
+  assert.deepEqual(render(1).previewItems, [old]);
+
+  const changed = render(2, false);
+  assert.deepEqual(changed.items, [old]);
+  assert.deepEqual(changed.previewItems, []);
+  h.flushPassive();
+  assert.equal(requests.length, 2);
+  const next = {...old, taskId: renderProjectId, status: 'queued'};
+  requests[1]!({items: [next]});
+  await Promise.resolve();
+  assert.deepEqual(render(2).previewItems, [next]);
+});
+
+test('speed preview holds the off proxy through the optical lookup and fences the saved revision', async t => {
+  const h = createHarness('speed-preview/use-speed-preview-media.ts', 'useSpeedPreviewMedia');
+  t.after(() => h.unmount());
+  const requests: ((value: unknown) => void)[] = [];
+  const projectId = renderProjectId, clipId = secondRenderAssetId, assetId = firstRenderAssetId;
+  const clip = {id: clipId, timing: {profile: 'timeline-speed-v1', interpolation: 'optical'}};
+  const props = {projectId, clip, asset: asset(), active: true, online: true, authenticated: true,
+    rpc: () => new Promise(resolve => requests.push(resolve))};
+  const readyOptical = {taskId: assetId, clipId, kind: 'optical', status: 'ready'};
+  const proxy = (taskId: string) => ({mode: 'proxy', status: 'ready', durationFrames: 90,
+    url: timelinePreviewMediaPath({projectId, assetId, clipId, taskId, digest: 'a'.repeat(64)})});
+  const off = proxy(clipId), optical = proxy(assetId);
+  const render = (revision: number, ready: boolean) => h.render({...props,
+    timeline: {revision, capabilities: {speed: true}}, processingItems: ready ? [readyOptical] : [],
+  }) as unknown as UseSpeedPreviewMediaResult;
+  render(1, false);
+  requests[0]!(off);
+  await Promise.resolve();
+  assert.deepEqual(render(1, true).media, off);
+  requests[1]!({mode: 'proxy', status: 'queued', taskId: assetId});
+  await Promise.resolve();
+  const pending = render(1, true);
+  assert.deepEqual(pending.media, off);
+  assert.equal(pending.awaitingOpticalProxy, true);
+  pending.refresh();
+  requests[2]!(optical);
+  await Promise.resolve();
+  assert.deepEqual(render(1, true).media, optical);
+  assert.equal(render(2, false).media, null);
 });
 
 test('visibility defaults to visible and nested visible panels cannot override a hidden ancestor', () => {
@@ -231,7 +316,8 @@ test('retimed clip preview never binds the original video or an old timeline ren
   const h = createHarness('Preview.tsx');
   const timing = {profile: 'timeline-freeze-v1', sourceFrame: 0, sourceVersionId: null, sourceSha256: 'a'.repeat(64)};
   const clip = {id: 'clip-one', sourceInFrame: 0, startFrame: 0, durationFrames: 60, timing};
-  const timeline = {fps: 30, revision: 2, durationFrames: 60, clips: [clip]};
+  const timeline = {id: 'timeline-one', projectId: renderProjectId, fps: 30, width: 1920, height: 1080,
+    revision: 2, durationFrames: 60, clips: [clip]};
   const job = {id: 'render-one', projectId: renderProjectId, assetId: firstRenderAssetId, status: 'succeeded',
     url: '/render', timelineRevision: 1};
   for (const kind of ['source', 'timeline']) {
@@ -241,6 +327,12 @@ test('retimed clip preview never binds the original video or an old timeline ren
   }
   h.render(previewProps({kind: 'source', clip: null, timeline, job}));
   assert.ok(h.mediaNode(), 'standalone source playback has its own explicit source coordinates');
+  const currentRender = {...job, timelineRevision: timeline.revision, snapshot: {timeline}};
+  h.render(previewProps({kind: 'timeline', clip, timeline, job: currentRender}));
+  assert.equal(h.mediaNode(), undefined, 'matching revision alone is not a speed-render result');
+  h.render(previewProps({kind: 'timeline', clip, timeline, job: {...currentRender,
+    snapshot: {...currentRender.snapshot, speedExport: {profileId: 'timeline-speed-export-v1'}}}}));
+  assert.ok(h.mediaNode(), 'a current speed-render result can be played');
 });
 
 for (const kind of ['source', 'timeline'] as const) {
@@ -290,6 +382,53 @@ test('timeline clip preview seeks and reports frames in the project clock', () =
   }
 });
 
+test('0.1×, 0.25× and 0.5× preview seek on heard PCM sample boundaries', async () => {
+  const samplesPerFrame = 1600;
+  const maxSampleError = 2 * samplesPerFrame;
+  for (const denominator of [10, 4, 2]) {
+    const h = createHarness('Preview.tsx');
+    const startFrame = 300, sourceInFrame = 40, durationFrames = 120 * denominator;
+    const clip = {id: 'clip-one', trackId: 'track-one', startFrame, sourceInFrame, durationFrames,
+      timing: {profile: 'timeline-speed-v1', basis: {profile: 'timeline-speed-v1',
+        sourceFps: {fpsNumerator: 30, fpsDenominator: 1}, outputFps: {fpsNumerator: 30, fpsDenominator: 1},
+        sourceRange: {start: {kind: 'rational', numerator: '40', denominator: '1'}, end: {kind: 'rational', numerator: '160', denominator: '1'}},
+        speed: {kind: 'constant', rate: {numerator: 1, denominator}}},
+        view: {direction: 'forward', loTime: {anchor: 'start', offsetOutputFrames: 0}, hiTime: {anchor: 'end', offsetOutputFrames: 0}},
+        outputWindow: {fromFrame: 0, toFrame: durationFrames}, pitchShift: true, interpolation: 'off'}} as const;
+    const timeline = {id: 'timeline', revision: 1, fps: 30, durationFrames: startFrame + durationFrames,
+      capabilities: {speed: true}};
+    const playhead = startFrame + 30 * denominator;
+    let sample = playhead * samplesPerFrame;
+    const speedPreview = buildClipSpeedPreviewBinding({timeline, clip, asset: asset(), sourceUrl: '/preview-source',
+      media: null, fps: 30, processingItems: [], t: createI18nTestContext('zh-Hans').t,
+      onPlaybackStateChange: async state => state.playing ? () => sample : undefined});
+    assert.ok(speedPreview?.frameDrivenPlayback, `1/${denominator}× uses the shared audio clock`);
+    h.render(previewProps({timeline, clip, speedPreview, playhead}));
+    const element = h.mediaNode().props.ref.current;
+    const controls = h.nodes().find(node => node.type === 'PreviewPlaybackControls')?.props.customPlayback as
+      {toggle(): void;isPlaying(): boolean};
+    assert.ok(controls);
+    controls.toggle();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(controls.isPlaying(), true);
+    assert.equal(element.paused, true);
+    for (let frame = 1; frame <= 4; frame++) {
+      const transition = (playhead + frame * denominator) * samplesPerFrame;
+      sample = transition - 1;
+      h.flushFrames();
+      assert.equal(Math.floor(element.currentTime * 30), sourceInFrame + 30 + frame - 1);
+      sample = transition + samplesPerFrame / 2;
+      h.flushFrames();
+      const displayed = Math.floor(element.currentTime * 30);
+      const expected = sourceInFrame + Math.floor((sample / samplesPerFrame - startFrame) / denominator);
+      assert.equal(displayed, expected, 'The source frame matches the PCM position of the same animation tick');
+      assert.ok(Math.abs(sample - (startFrame + (displayed - sourceInFrame) * denominator) * samplesPerFrame) <= maxSampleError,
+        'Capture the transition within two output frames (3200 samples at 48 kHz)');
+    }
+    h.unmount();
+  }
+});
+
 test('replaced Preview sources reject old callbacks and Strict Mode disposal restores the current source', () => {
   const h = createHarness('Preview.tsx'), seeks: unknown[] = [], props = previewProps({ kind: 'timeline', timeline: { revision: 1 }, job: { id: 'render-one', projectId: renderProjectId, assetId: firstRenderAssetId, status: 'succeeded', url: '/first', timelineRevision: 1 }, onSeek: (value: unknown) => seeks.push(value) });
   h.render(props); const old = h.mediaNode(), original = old.props.ref.current;
@@ -301,6 +440,61 @@ test('replaced Preview sources reject old callbacks and Strict Mode disposal res
   assert.deepEqual(seeks, []); assert.equal(original.paused, true);
   h.replayEffects(); assert.equal(current.src, mediaUrl(renderProjectId, secondRenderAssetId)); assert.equal(current.paused, true);
 });
+
+for (const playing of [true, false]) {
+  test(`the optical proxy takes over the same output frame while ${playing ? 'playing' : 'paused'}`, async t => {
+    const h = createHarness('Preview.tsx');
+    t.after(() => h.unmount());
+    const clip = {id: 'optical-clip', startFrame: 12, durationFrames: 300, sourceInFrame: 0};
+    const timeline = {id: 'timeline', revision: 1, fps: 30, durationFrames: 312};
+    const audio: boolean[] = [];
+    const seek = (frame: number) => (frame - clip.startFrame) / timeline.fps;
+    const off: ClipSpeedPreviewBinding = {
+      mode: 'proxy-ready', mediaUrl: '/off-proxy', mediaKey: 'off',
+      playbackRate: 1, muteVideo: true, frameDrivenPlayback: false, silent: false,
+      clipStartFrame: clip.startFrame, clipDurationFrames: clip.durationFrames, fps: timeline.fps, overlay: null,
+      outputFrameToMediaSeconds: seek,
+      mediaSecondsToOutputFrame: seconds => clip.startFrame + Math.round(seconds * timeline.fps),
+      onPlaybackStateChange: ({playing}) => {audio.push(playing);},
+    };
+    const optical = {...off, mediaUrl: '/optical-proxy', mediaKey: 'optical'};
+    const props = previewProps({timeline, clip, speedPreview: off, playhead: 50});
+    h.render(props);
+    const current = () => h.find('source-preview-video')!.props.ref.current as unknown as ReturnType<typeof makeElement>;
+    const old = current();
+    old.readyState = 4;
+    if (playing) {
+      const controls = h.nodes().find(node => node.type === 'PreviewPlaybackControls')!.props.customPlayback as {toggle(): void};
+      controls.toggle();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(old.paused, false);
+    }
+    h.render({...props, speedPreview: optical});
+    const candidate = h.nodes().find(node => node.props.className === 'preview-proxy-candidate')!
+      .props.ref.current as unknown as ReturnType<typeof makeElement>;
+    candidate.readyState = 1;
+    h.flushFrames();
+    const targetFrame = playing ? 53 : 50;
+    assert.ok(Math.abs(candidate.currentTime - seek(targetFrame)) < 0.00001);
+    assert.equal(current(), old, 'the old proxy stays visible while the candidate decodes');
+    assert.equal(old.paused, !playing);
+    old.currentTime = seek(targetFrame) + 0.000002;
+    candidate.readyState = 4;
+    candidate.seeking = true;
+    h.flushFrames();
+    assert.equal(current(), old, 'do not promote while the candidate seek is still pending');
+    candidate.seeking = false;
+    h.flushFrames();
+    h.render({...props, speedPreview: optical});
+    assert.equal(current(), candidate, 'reuse the decoded candidate element');
+    assert.equal(candidate.paused, !playing);
+    assert.equal(candidate.plays, playing ? 1 : 0);
+    assert.equal(candidate.src, '/optical-proxy');
+    assert.ok(Math.abs(candidate.currentTime - seek(targetFrame)) < 0.00001, 'replace at the same output frame');
+    assert.equal(old.src, null);
+    assert.deepEqual(audio, playing ? [true] : [], 'handoff neither stops nor starts another PCM session');
+  });
+}
 
 test('an old render seeks and steps within its frozen duration, in either direction of the duration change', () => {
   const h = createHarness('Preview.tsx'), seeks: unknown[] = [];

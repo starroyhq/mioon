@@ -7,7 +7,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {readFormat5AudioProjection} from '../packages/business/src/format5-timeline-render.ts';
 import {validateManagedSource, verifiedManagedHash} from '../packages/business/src/managed-media.ts';
-import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createProjectStore} from '../packages/business/src/project-file/store.ts';
 import {referenceForPublishedMedia, registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
 import {createProjectAudioSnapshotStamp, createTimelineAudioContinuousServices} from '../packages/business/src/timeline-audio-continuous.ts';
@@ -193,10 +193,11 @@ test('saved revision and exact source stat changes reject publication without st
   }
 });
 
-async function format5SnapshotFixture(t: TestContext) {
+async function formatSnapshotFixture(t: TestContext, format6 = false) {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-continuous-format5-'));
   const projectFile = path.join(root, 'audio.mioon');
-  const store = createProjectStore({projectId: randomUUID(), projectFile, targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION,
+  const store = createProjectStore({projectId: randomUUID(), projectFile, targetFormat: format6 ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION,
+    ...(format6 ? {allowFormat6: true} : {}),
     locate: () => ({localDir: path.join(root, 'history'), cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'temp')})});
   const {db, projectId} = store, unregister = registerProjectMediaStore(store);
   let service: ReturnType<typeof createTimelineAudioContinuousServices> | undefined;
@@ -233,12 +234,12 @@ async function format5SnapshotFixture(t: TestContext) {
   });
   const calls = {snapshots: 0, sourceChecks: 0, reads: 0};
   let beforeDecode: (() => void | Promise<void>) | undefined;
-  const readStamp = createProjectAudioSnapshotStamp(db, FORMAT5_PROJECT_SCHEMA_VERSION);
+  const readStamp = createProjectAudioSnapshotStamp(db, format6 ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION);
   const owned = service = createTimelineAudioContinuousServices(store, {runtime: {
-    assertOrdinaryWorkspace() {}, ownsLock: () => true, readSnapshotStamp: readStamp,
+    assertOrdinaryWorkspace() {}, ownsLock: () => true, speedPreview: format6, readSnapshotStamp: readStamp,
     readSavedTimeline: () => {
       calls.snapshots++;
-      const snapshot = readFormat5AudioProjection(store);
+      const snapshot = readFormat5AudioProjection(store, {previewSpeed: format6});
       return snapshot && {timeline: snapshot.legacy, assets: [...snapshot.assets.values()]};
     },
     validateSource: (...args) => {calls.sourceChecks++; return validateManagedSource(...args);},
@@ -277,7 +278,28 @@ async function format5SnapshotFixture(t: TestContext) {
 }
 
 test('format-5 audio snapshot reuses the saved proof only when the attached DB is unchanged and in autocommit', async t => {
-  const f = await format5SnapshotFixture(t);
+  const f = await formatSnapshotFixture(t);
+  const planReads = f.calls.snapshots;
+  await f.consume(1);
+  assert.equal(f.calls.snapshots, planReads + 1);
+  const sourceChecks = f.calls.sourceChecks;
+  await f.consume(2);
+  assert.equal(f.calls.snapshots, planReads + 1);
+  assert.ok(f.calls.sourceChecks > sourceChecks);
+
+  f.db.exec('BEGIN DEFERRED');
+  try {
+    assert.equal(f.readStamp(), undefined);
+    await f.consume(3);
+    assert.ok(f.calls.snapshots > planReads + 2, 'Every fence in a transaction must re-read the saved state');
+  } finally {f.db.exec('ROLLBACK');}
+  const transactionReads = f.calls.snapshots;
+  await f.consume(4);
+  assert.equal(f.calls.snapshots, transactionReads + 1);
+});
+
+test('format-6 audio snapshot reuses the saved proof only when the attached DB is unchanged and in autocommit', async t => {
+  const f = await formatSnapshotFixture(t, true);
   const planReads = f.calls.snapshots;
   await f.consume(1);
   assert.equal(f.calls.snapshots, planReads + 1);
@@ -299,7 +321,7 @@ test('format-5 audio snapshot reuses the saved proof only when the attached DB i
 
 for (const writer of ['same connection', 'external connection'] as const) {
   test(`format-5 audio snapshot refuses a same-revision edit during decode from ${writer}`, async t => {
-    const f = await format5SnapshotFixture(t);
+    const f = await formatSnapshotFixture(t);
     await f.consume(1);
     if (writer === 'external connection') {
       // The production owner holds an exclusive SQLite lock. Release that
@@ -329,7 +351,7 @@ for (const writer of ['same connection', 'external connection'] as const) {
 }
 
 test('format-5 audio snapshot still refuses a changed source inode without a DB write', async t => {
-  const f = await format5SnapshotFixture(t);
+  const f = await formatSnapshotFixture(t);
   await f.consume(1);
   const stamp = f.readStamp(), {snapshots, sourceChecks} = f.calls;
   f.onDecode(f.replaceSourceIdentity);
@@ -343,7 +365,7 @@ test('format-5 audio snapshot still refuses a changed source inode without a DB 
 });
 
 test('format-5 audio snapshot revalidates the asset locator even when the plan hash is unchanged', async t => {
-  const f = await format5SnapshotFixture(t);
+  const f = await formatSnapshotFixture(t);
   await f.consume(1);
   const stamp = f.readStamp();
   // The reference revision is part of the managed locator, outside the PCM plan digest.

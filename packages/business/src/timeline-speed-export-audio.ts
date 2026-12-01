@@ -48,9 +48,12 @@ export interface TimelineSpeedAudioInput {
   readonly destination: string;
 }
 
-export interface TimelineSpeedAudioOptions {
+interface TimelineSpeedAudioEffects {
   readonly signal?: AbortSignal;
   readonly beforeEffect?: () => void;
+}
+
+export interface TimelineSpeedAudioOptions extends TimelineSpeedAudioEffects {
   readonly openOwnedFile: (file: string) => Promise<FileHandle>;
 }
 
@@ -169,7 +172,7 @@ function sourceFrameTimestamp(result: string, kind: 'audio' | 'video'): number {
 }
 
 async function firstDecodedSample(source: TimelineSpeedAudioSource, selector: string, kind: 'audio' | 'video',
-  options: TimelineSpeedAudioOptions): Promise<number> {
+  options: TimelineSpeedAudioEffects): Promise<number> {
   try {
     const probe = await withProbePermit(options.signal, () => run('ffprobe', [
       '-v', 'error', '-threads', '1', '-protocol_whitelist', 'file,pipe', '-format_whitelist', demuxers,
@@ -185,7 +188,7 @@ async function firstDecodedSample(source: TimelineSpeedAudioSource, selector: st
   }
 }
 
-async function sourceClockOrigin(source: TimelineSpeedAudioSource, options: TimelineSpeedAudioOptions,
+async function sourceClockOrigin(source: TimelineSpeedAudioSource, options: TimelineSpeedAudioEffects,
   parallelCurveProbes: boolean): Promise<number> {
   // Reverse artifacts use the provider-verified PCM sample interval directly.
   if (source.reversed) {
@@ -215,7 +218,7 @@ async function sourceClockOrigin(source: TimelineSpeedAudioSource, options: Time
 }
 
 async function verifyRawReverseAudio(source: TimelineSpeedAudioSource, clock: ReverseAudio, raw: RawReverseAudio,
-  options: TimelineSpeedAudioOptions): Promise<void> {
+  options: TimelineSpeedAudioEffects): Promise<void> {
   if (!Number.isSafeInteger(raw.sampleRate) || raw.sampleRate < 8_000 || raw.sampleRate > 192_000 ||
       !Number.isSafeInteger(raw.channels) || raw.channels < 1 || raw.channels > 8 ||
       typeof raw.layout !== 'string' || !/^[a-zA-Z0-9_ .()+-]{1,64}$/u.test(raw.layout)) throw unverifiedSourceClock();
@@ -236,9 +239,10 @@ async function verifyRawReverseAudio(source: TimelineSpeedAudioSource, clock: Re
 }
 
 type PcmConsumer = (chunk: Buffer) => Promise<void>;
+type PcmWriter = (chunk: Buffer) => void | Promise<void>;
 type Fence = () => void;
 
-async function readPcm(source: TimelineSpeedAudioSource, origin: number, window: SampleWindow, options: TimelineSpeedAudioOptions,
+async function readPcm(source: TimelineSpeedAudioSource, origin: number, window: SampleWindow, options: TimelineSpeedAudioEffects,
   onStdout: PcmConsumer, stretch?: {readonly filter: string; readonly start: number; readonly end: number}): Promise<number> {
   const length = (stretch ? stretch.end - stretch.start : window.end - window.start) * bytesPerSample;
   if (!(length > 0 && length <= MEDIA_RUNTIME_LIMITS.streamingStdoutBytes)) throw budget();
@@ -336,8 +340,10 @@ export function timelineReverseAudioClock(plan: CompiledTimeMap, timing: ClipTim
   return {fromSample: end - window.end, toSample: end - window.start};
 }
 
-async function pitchShift(input: TimelineSpeedAudioInput, timing: Extract<ClipTiming, {profile: 'timeline-speed-v1'}>,
-  options: TimelineSpeedAudioOptions, handle: FileHandle, fence: Fence,
+type SpeedPcmInput = Omit<TimelineSpeedAudioInput, 'destination'>;
+
+async function pitchShift(input: SpeedPcmInput, timing: Extract<ClipTiming, {profile: 'timeline-speed-v1'}>,
+  options: TimelineSpeedAudioEffects, writePcm: PcmWriter, fence: Fence,
   motionSamples: number, from: number, to: number, origin: number): Promise<void> {
   if (to <= from) return;
   const reversed = input.source.reversed;
@@ -375,7 +381,7 @@ async function pitchShift(input: TimelineSpeedAudioInput, timing: Extract<ClipTi
       outputSample++;
       if (outputSample < to) position = localPosition(outputSample);
       if (written === batch.length) {
-        await writeBytes(handle, batch, fence);
+        await writePcm(batch);
         written = 0;
       }
     }
@@ -390,11 +396,11 @@ async function pitchShift(input: TimelineSpeedAudioInput, timing: Extract<ClipTi
     cursor = next;
   }
   if (outputSample !== to || pending.length) throw invalid('RESAMPLED_SAMPLE_COUNT');
-  await writeBytes(handle, batch.subarray(0, written), fence);
+  if (written) await writePcm(batch.subarray(0, written));
 }
 
-async function tempo(input: TimelineSpeedAudioInput, timing: Extract<ClipTiming, {profile: 'timeline-speed-v1'}>,
-  options: TimelineSpeedAudioOptions, handle: FileHandle, fence: Fence, motionSamples: number, from: number, to: number,
+async function tempo(input: SpeedPcmInput, timing: Extract<ClipTiming, {profile: 'timeline-speed-v1'}>,
+  options: TimelineSpeedAudioEffects, writePcm: PcmWriter, fence: Fence, motionSamples: number, from: number, to: number,
   rate: TimeMapSpeedRate, origin: number): Promise<number> {
   if (to <= from) return 0;
   // All windows with this view start in the same WSOLA state. Trim after the
@@ -414,17 +420,20 @@ async function tempo(input: TimelineSpeedAudioInput, timing: Extract<ClipTiming,
     for (let offset = 0; offset < end; offset += 4) {
       if (!Number.isFinite(buffer.readFloatLE(offset))) throw invalid('NONFINITE_PCM');
     }
-    await writeBytes(handle, buffer.subarray(0, end), fence);
+    if (end) {fence(); await writePcm(buffer.subarray(0, end));}
     pending = Buffer.from(buffer.subarray(end));
   }, {filter, start: from, end: to});
   if (pending.length || to - from - emitted > maximumTempoTailSamples) throw invalid('TEMPO_TAIL_TOO_SHORT');
   return emitted;
 }
 
-/** Private output-coordinate PCM consumed by every export segment. */
-export async function prepareTimelineSpeedAudio(input: TimelineSpeedAudioInput, options: TimelineSpeedAudioOptions):
-  Promise<{readonly path: string; readonly samples: number} | null> {
-  const {timing, plan, source, destination} = input;
+export const invalidSpeedPreviewPcm = () => Object.assign(new Error('The retimed preview PCM does not match its saved output window.'),
+  {code: 'AUDIO_PREVIEW_INVALID_PCM'});
+
+/** One output sample clock for both export staging and audition windows. */
+async function renderTimelineSpeedAudioPcm(input: SpeedPcmInput, options: TimelineSpeedAudioEffects,
+  destination: Buffer | (() => Promise<PcmConsumer>)): Promise<number | null> {
+  const {timing, plan, source} = input;
   const fence = (): void => checkMediaEffect(options.beforeEffect, options.signal);
   fence();
   if (timing.profile === 'timeline-freeze-v1') return null;
@@ -434,6 +443,7 @@ export async function prepareTimelineSpeedAudio(input: TimelineSpeedAudioInput, 
   const tempoRate = pitchPreservingRate(timing);
   const samples = plan.durationFrames * samplesPerFrame;
   if (samples <= 0 || !Number.isSafeInteger(samples) || samples > maximumPipeSamples) throw budget();
+  if (Buffer.isBuffer(destination) && destination.length !== samples * bytesPerSample) throw invalidSpeedPreviewPcm();
   const motionSamples = motionLength(plan, timing);
   if (!(motionSamples > 0)) throw invalid('EMPTY_VIEW_PCM');
   const from = plan.outputWindow.fromFrame * samplesPerFrame;
@@ -441,23 +451,61 @@ export async function prepareTimelineSpeedAudio(input: TimelineSpeedAudioInput, 
   const parallelCurveProbes = plan.direction === 'forward' && timing.basis.speed.kind === 'curve';
   const origin = to === from ? 0 : await sourceClockOrigin(source, options, parallelCurveProbes);
   fence();
+  let offset = 0;
+  let writePcm: PcmWriter;
+  if (Buffer.isBuffer(destination)) {
+    // A copy into this private buffer does not read a source or publish audio.
+    // Recheck the lease after rendering, before returning the completed window.
+    writePcm = chunk => {
+      if (chunk.length > destination.length - offset || chunk.copy(destination, offset) !== chunk.length)
+        throw invalidSpeedPreviewPcm();
+      offset += chunk.length;
+    };
+  } else {
+    const consume = await destination();
+    fence();
+    writePcm = async chunk => {fence(); await consume(chunk); fence();};
+  }
+  let emitted = to - from;
+  if (tempoRate) emitted = await tempo(input, timing, options, writePcm, fence, motionSamples, from, to, tempoRate, origin);
+  else await pitchShift(input, timing, options, writePcm, fence, motionSamples, from, to, origin);
+  const silence = Buffer.alloc(outputBatchSamples * bytesPerSample);
+  for (let pending = samples - emitted; pending > 0;) {
+    const count = Math.min(pending, outputBatchSamples);
+    await writePcm(silence.subarray(0, count * bytesPerSample));
+    pending -= count;
+  }
+  if (Buffer.isBuffer(destination)) {
+    fence();
+    if (offset !== destination.length) throw invalidSpeedPreviewPcm();
+  }
+  return samples;
+}
+
+/** Render into the caller's private, preallocated preview window. */
+export function renderTimelineSpeedAudioPcmIntoBuffer(input: SpeedPcmInput, options: TimelineSpeedAudioEffects,
+  destination: Buffer): Promise<number | null> {
+  return renderTimelineSpeedAudioPcm(input, options, destination);
+}
+
+/** Private output-coordinate PCM consumed by every export segment. */
+export async function prepareTimelineSpeedAudio(input: TimelineSpeedAudioInput, options: TimelineSpeedAudioOptions):
+  Promise<{readonly path: string; readonly samples: number} | null> {
+  const {destination} = input;
+  const fence = (): void => checkMediaEffect(options.beforeEffect, options.signal);
   let handle: FileHandle | undefined;
   let failed = false;
   try {
-    handle = await options.openOwnedFile(destination);
+    const samples = await renderTimelineSpeedAudioPcm(input, options, async () => {
+      const output = await options.openOwnedFile(destination);
+      handle = output;
+      return chunk => writeBytes(output, chunk, fence);
+    });
+    if (samples === null) return null;
+    const info = await handle?.stat();
     fence();
-    let emitted = to - from;
-    if (tempoRate) emitted = await tempo(input, timing, options, handle, fence, motionSamples, from, to, tempoRate, origin);
-    else await pitchShift(input, timing, options, handle, fence, motionSamples, from, to, origin);
-    const silence = Buffer.alloc(outputBatchSamples * bytesPerSample);
-    for (let pending = samples - emitted; pending > 0;) {
-      const count = Math.min(pending, outputBatchSamples);
-      await writeBytes(handle, silence.subarray(0, count * bytesPerSample), fence);
-      pending -= count;
-    }
-    const info = await handle.stat();
-    fence();
-    if (!info.isFile() || info.size !== samples * bytesPerSample) throw invalid('STAGED_SAMPLE_COUNT');
+    if (!info?.isFile() || info.size !== samples * bytesPerSample) throw invalid('STAGED_SAMPLE_COUNT');
+    return {path: destination, samples};
   } catch (error) {
     failed = true;
     if (error && typeof error === 'object' && 'code' in error && ['ENOSPC', 'EDQUOT'].includes(String(error.code))) throw budget();
@@ -465,5 +513,4 @@ export async function prepareTimelineSpeedAudio(input: TimelineSpeedAudioInput, 
   } finally {
     await handle?.close().catch(error => {if (!failed) throw error;});
   }
-  return {path: destination, samples};
 }
