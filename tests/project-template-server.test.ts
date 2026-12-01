@@ -22,7 +22,7 @@ import {projectCopyResponseSchema} from '../packages/contracts/src/project-copie
 import type {MediaReference} from '../packages/contracts/src/media-reference.ts';
 import {readProjectState, changeMarks} from './helpers/project-state.ts';
 import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
-import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {failProjectMountRead, mountProjectVolumeFixture, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {interruptTemplateWrite} from './helpers/template-write-fault.ts';
 
@@ -163,6 +163,37 @@ for (const bad of ['project-hash', 'asset-hash', 'asset-missing'] as const)
     assert.deepEqual(readdirSync(f.target), []); assert.equal((await f.native.listRecent()).registered.length, 0);
     assert.equal(f.application(db => db.prepare('SELECT count(*) n FROM app_operation_receipts WHERE requestId=?').get(input.requestId)!.n), 0);
   });
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
+  test(`unknown mount table on ${format} stages and resumes example creation with exact ownership`, {timeout: 90_000}, async t => {
+    const volume = await projectWriteVolumeFixture(t, format);
+    if (!volume) return;
+    const f = await fixture(t, volume.mount);
+    const probe = failProjectMountRead(t);
+    const input = f.input();
+    const record = path.join(f.dataDir, 'project-copy-actions', `project.template.instantiate-${input.requestId}.json`);
+    let failedWrite = false;
+    const restore = interruptTemplateWrite(f.target, () => {
+      failedWrite = true;
+      throw Object.assign(Error('synthetic full volume'), {code: 'ENOSPC'});
+    });
+    try {denied(await f.rpc(input), 507, 'PROJECT_COPY_CAPACITY');}
+    finally {restore();}
+    assert.equal(failedWrite, true);
+    assert.deepEqual(readdirSync(f.target).filter(name => !name.startsWith('._')), []);
+    const intent = JSON.parse(readFileSync(record, 'utf8'));
+    assert.equal(intent.resumableTemplate, true);
+    await f.restart();
+    const result = success(await f.rpc(input));
+    assert.deepEqual(success(await f.rpc(input)), result);
+    assert.equal(result.project.projectId, intent.projectId);
+    assert.equal(result.contentToken, intent.contentToken);
+    assert.deepEqual(readFileSync(path.join(f.target, input.name, 'media', 'scene.png')), f.bytes);
+    assert.equal(f.application(db => db.prepare('SELECT count(*) n FROM app_operation_receipts WHERE requestId=?').get(input.requestId)!.n), 1);
+    assert.deepEqual(readdirSync(f.target).filter(name => !name.startsWith('._')), [input.name]);
+    assert.ok(probe.calls > 0);
+  });
+}
 
 for (const format of ['exFAT', 'FAT32'] as const) {
   test(`${format} example copies verify all bytes, clean a full-volume write, and replay the same request after SIGKILL`, {timeout: 120_000}, async t => {

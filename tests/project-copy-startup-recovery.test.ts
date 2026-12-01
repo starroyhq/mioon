@@ -12,7 +12,7 @@ import {inspectCopiedProjectFile} from '../packages/business/src/project-file/ba
 import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {fileIdentityOfStats} from '../packages/business/src/app-db/identity.ts';
 import {isProjectFileHeld} from '../packages/business/src/project-file/index.ts';
-import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {failProjectMountRead, mountProjectVolumeFixture, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 
 const token = 'synthetic-copy-startup-token';
@@ -101,6 +101,62 @@ for (const family of ['duplicate', 'copy-to'] as const) {
     finally {library.close();}
     await assert.rejects(f.restart(), {code: 'PROJECT_COPY_INTENT_INVALID'});
     assert.equal(f.read().phase, 'ready'); assert.equal(f.read().projectId, f.intent.projectId); f.unchanged();
+  });
+
+  test(`unknown mount table on APFS preserves an unproved legacy ${family} stage`, {skip: process.platform !== 'darwin'}, async t => {
+    const f = await fixture(t, family);
+    const probe = failProjectMountRead(t);
+    await listening(await f.restart());
+    assert.ok(probe.calls > 0);
+    assert.equal(f.read().phase, 'abandoned');
+    assert.equal(f.read().retainedFatStage, true);
+    assert.equal(fs.readFileSync(path.join(f.intent.stageDirectory, 'project.mioon'), 'utf8'), 'owned incomplete stage');
+    f.unchanged();
+  });
+}
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
+  test(`unknown mount table on ${format} uses allocated staging for project copies`, {timeout: 90_000}, async t => {
+    const volume = await projectWriteVolumeFixture(t, format);
+    if (!volume) return;
+    const {root, mount} = volume;
+    const targets = path.join(mount, 'copies');
+    fs.mkdirSync(targets);
+    const allocatedRequests = new Set<string>();
+    const observeChunk = (phase: string, input: {requestId: string}) => {
+      if (phase === 'copy-build-chunk') allocatedRequests.add(input.requestId);
+    };
+    const probe = failProjectMountRead(t);
+    const server = await startServer({dataDir: path.join(root, 'app'), projectsDir: path.join(root, 'projects'),
+      port: 0, token, localDraftChannel: 'development', projectFormatForTest: 5,
+      projectCopyBoundaryForTest: observeChunk, projectCopyActionBoundaryForTest: observeChunk});
+    try {
+      const native = server.projectEntries;
+      const source = await native.create({name: 'Source'});
+      const duplicate = {projectId: source.projectId, requestId: randomUUID(), projectFile: path.join(targets, 'Duplicate.mioon')};
+      const duplicated = await native.duplicate!(duplicate);
+      assert.deepEqual(await native.duplicate!(duplicate), duplicated);
+      assert.equal(inspectCopiedProjectFile(duplicate.projectFile).projectId, duplicated.project.projectId);
+
+      const {source: observed} = await native.observeSource!({projectFile: source.projectFile});
+      assert.ok(observed);
+      const copyTo = {...observed, requestId: randomUUID(), projectFile: path.join(targets, 'Copy to.mioon')};
+      const copied = await native.copyTo!(copyTo);
+      assert.deepEqual(await native.copyTo!(copyTo), copied);
+      assert.equal(inspectCopiedProjectFile(copyTo.projectFile).projectId, copied.project.projectId);
+
+      const windowId = randomUUID();
+      await native.acquire({projectId: source.projectId, windowId});
+      const saveAs = {...duplicate, windowId, requestId: randomUUID(), projectFile: path.join(targets, 'Save as.mioon')};
+      const saved = await native.saveAs!(saveAs);
+      assert.deepEqual(await native.saveAs!(saveAs), saved);
+      native.release({windowId});
+      assert.equal(saved.copy.project.projectFile, saveAs.projectFile);
+      assert.deepEqual(allocatedRequests, new Set([duplicate.requestId, copyTo.requestId, saveAs.requestId]));
+      assert.ok(probe.calls >= 3);
+    } finally {await server.close();}
+    // Save as attaches the new project to its window. Check after SQLite closes its journal.
+    assert.deepEqual(fs.readdirSync(targets).filter(name => !name.startsWith('._')).sort(), ['Copy to.mioon', 'Duplicate.mioon', 'Save as.mioon']);
   });
 }
 

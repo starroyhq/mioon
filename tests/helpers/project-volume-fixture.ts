@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import childProcess, {spawnSync} from 'node:child_process';
 import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, unlinkSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import {mkdir,mkdtemp,realpath,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
+import {syncBuiltinESMExports} from 'node:module';
 import path from 'node:path';
 import type {TestContext} from 'node:test';
+import {inspectLocation} from '../../packages/business/src/media-reference/location.ts';
 import {testEnv} from './test-env.ts';
 
 function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: string): void {
@@ -65,4 +68,39 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
  if(!mounted()){unavailable(`hdiutil did not mount the ${format} image at the test mountpoint`);return;}
  if(required) diagnoseVolumeIdentity(t,format,mount);
  return {root,mount};
+}
+
+export async function projectWriteVolumeFixture(t: TestContext, format: 'APFS'|'exFAT'|'FAT32') {
+ if (format !== 'APFS') return mountProjectVolumeFixture(t, format);
+ if (process.platform !== 'darwin') {
+  t.skip('APFS project fixture requires a macOS host');
+  return;
+ }
+ const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-project-volume-'));
+ t.after(() => rm(root, {recursive: true, force: true}));
+ const mount = path.join(root, 'volume');
+ await mkdir(mount);
+ assert.equal((await inspectLocation(path.join(mount, 'probe.mioon'))).fileSystem, 'apfs');
+ return {root, mount};
+}
+
+/** Make the system mount table unavailable after the fixture is mounted. */
+export function failProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>) {
+ const original = childProcess.execFile;
+ let calls = 0;
+ const unavailable = (file: string): never => {
+  assert.equal(file, '/sbin/mount', 'unexpected execFile in the mount fixture');
+  calls++;
+  throw Object.assign(new Error('Synthetic mount table process limit'), {code: 'EAGAIN'});
+ };
+ // Assign a new function so promisify does not retain execFile's native wrapper.
+ Object.defineProperty(childProcess, 'execFile', {value: unavailable});
+ const statfs = fsPromises.statfs;
+ const probe = t.mock.method(fsPromises, 'statfs', (...args: Parameters<typeof statfs>) => {
+  if (args[0] === '/System/Volumes/Data') return Promise.reject(Object.assign(new Error('Synthetic missing startup type'), {code: 'EIO'}));
+  return statfs(...args);
+ });
+ syncBuiltinESMExports();
+ t.after(() => {childProcess.execFile = original; probe.mock.restore(); syncBuiltinESMExports();});
+ return {get calls() {return calls;}};
 }
