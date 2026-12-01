@@ -450,8 +450,9 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   }
   const frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input,reverseProxy,opticalProxy) as
    {delivery: unknown; timeline: {id: string; revision: number}};
-  if(process.env.MIOON_FORMAT6_DEV==='1'&&input.preflightSnapshotHash!==undefined&&
-     timelineStorageFormat(db,timelineStorageSchema(db))===FORMAT6_PROJECT_SCHEMA_VERSION&&hash(frozen)!==input.preflightSnapshotHash)
+  if(input.preflightSnapshotHash!==undefined&&
+     (Object.hasOwn(frozen,'speedExport')||timelineStorageFormat(db,timelineStorageSchema(db))===FORMAT6_PROJECT_SCHEMA_VERSION)&&
+     hash(frozen)!==input.preflightSnapshotHash)
    throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409);
   return {replayed:false as const,frozen,requestHash};
  }

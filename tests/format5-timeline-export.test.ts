@@ -214,6 +214,13 @@ test('format 6 rejects missing reverse and optical proxies before any media work
 });
 
 test('format 6 preflight freezes the same timing and digest accepted and rendered by the worker', async t => {
+ // The fixture opens the format 6 store explicitly. Once admitted, confirmation
+ // must enforce the frozen hash independently of the public development gate.
+ const prior = process.env.MIOON_FORMAT6_DEV;
+ delete process.env.MIOON_FORMAT6_DEV;
+ t.after(() => {
+   if (prior !== undefined) process.env.MIOON_FORMAT6_DEV = prior;
+ });
  for (const [direction, interpolation] of [['forward', 'off'], ['reverse', 'off'], ['forward', 'blend'], ['forward', 'optical']] as const)
   await t.test(direction + ' ' + interpolation, async t => {
   const {createServices} = await import('../packages/business/src/services.ts');
