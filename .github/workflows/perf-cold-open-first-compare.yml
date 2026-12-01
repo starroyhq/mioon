@@ -1,0 +1,41 @@
+name: First project open measurement
+on:
+  push:
+    branches: [howard/perf-cold-open]
+    paths: [.github/workflows/perf-cold-open-first-compare.yml]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996
+        with:
+          version: 11.25.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: 24.21.0
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Compare elapsed time and check first-open-only delays
+        run: |
+          suite="$RUNNER_TEMP/cold-open-first"
+          mkdir -p "$suite"
+          cp .github/first-open-measurement/* "$suite/"
+          python3 "$suite/measure.py" "$suite" > "$suite/measure.log" 2>&1
+          cat "$suite/measure.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: cold-open-first
+          path: |
+            ${{ runner.temp }}/cold-open-first/measure.jsonl
+            ${{ runner.temp }}/cold-open-first/metadata.json
+            ${{ runner.temp }}/cold-open-first/measure.log
+            ${{ runner.temp }}/cold-open-first/*.budgets.jsonl
+          retention-days: 14
