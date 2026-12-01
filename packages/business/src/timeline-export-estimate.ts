@@ -26,7 +26,8 @@ import {timeline4kRasterBudget} from './timeline-4k-raster-budget.ts';
 import type {TimelineExportRange} from '../../contracts/src/timeline-export-range.ts';
 import {assertProjectStore} from './store-runtime.ts';
 import {readOwnedTimelineAsset} from './timeline-sources.ts';
-import {estimatedVideoPixels} from './timeline-export-picture-estimate.ts';
+import {estimateVideoPicture} from './timeline-export-picture-estimate.ts';
+import {EXPORT_STAGING_DIRECTORY} from './output-artifact-storage.ts';
 
 interface ExportBasis {
   readonly id: string;
@@ -53,6 +54,7 @@ interface ExportInput {
 export interface TimelineExportResourceOptions {
   /** Trusted service ports; never read from an RPC request. */
   availableBytes?: (store: ProjectStore) => number | null;
+  stagingSpace?: (store: ProjectStore) => StagingSpace;
   memoryAllows?: (requiredBytes: number) => boolean;
 }
 
@@ -77,24 +79,46 @@ export function readTimelineExportBasis(store: ProjectStore, projectId: string):
     height: value.height, durationFrames: value.durationFrames};
 }
 
-function targetVolumeAvailableBytes(store: ProjectStore): number | null {
+interface StagingSpace {
+  readonly stagingBytes: number | null;
+  readonly sameVolume: boolean;
+}
+const unknownStagingSpace: StagingSpace = {stagingBytes: null, sameVolume: false};
+
+function volumeSpace(root: string, name: string): {device: bigint; bytes: number | null} {
+  const unavailable = () => new AppError('PROJECT_UNAVAILABLE', '导出位置已改变，请重新打开项目', 409);
+  const check = (file: string) => {
+    const stat = lstatSync(file, {bigint: true, throwIfNoEntry: false});
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(file) !== file)) throw unavailable();
+    return stat;
+  };
+  const directory = join(root, name), base = check(root), before = check(directory);
+  if (!base) throw unavailable();
+  let bytes: number | null = null;
+  try {
+    const info = statfsSync(before ? directory : root, {bigint: true});
+    const free = info.bavail * info.bsize;
+    if (free >= 0n) bytes = Number(free > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : free);
+  } catch (error) {
+    if (!['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(String((error as NodeJS.ErrnoException)?.code))) throw unavailable();
+  }
+  const after = check(directory), baseAfter = check(root);
+  const same = (a: typeof before, b: typeof before) => a && b
+    ? sameOutputIdentity(outputFileIdentity(a), outputFileIdentity(b)) : a === b;
+  if (!same(before, after) || !same(base, baseAfter)) throw unavailable();
+  return {device: (before ?? base).dev, bytes};
+}
+
+function exportVolumeSpace(store: ProjectStore) {
   const unavailable = () => new AppError('PROJECT_UNAVAILABLE', '导出位置已改变，请重新打开项目', 409);
   try {
     const owner = verifyProjectOutputStore(store);
-    const directory = join(store.projectDir, PROJECT_OUTPUT_FOLDERS.exports);
-    const before = lstatSync(directory, {bigint: true, throwIfNoEntry: false});
-    if (before && (!before.isDirectory() || before.isSymbolicLink() || realpathSync(directory) !== directory))
-      throw unavailable();
-    const info = statfsSync(before ? directory : store.projectDir, {bigint: true});
-    const after = lstatSync(directory, {bigint: true, throwIfNoEntry: false});
-    if (!sameOutputIdentity(owner, verifyProjectOutputStore(store)) ||
-        (before && after ? !sameOutputIdentity(outputFileIdentity(before), outputFileIdentity(after)) : before !== after))
-      throw unavailable();
-    const bytes = info.bavail * info.bsize;
-    return bytes < 0n ? null : Number(bytes > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : bytes);
+    const output = volumeSpace(store.projectDir, PROJECT_OUTPUT_FOLDERS.exports);
+    const staging = volumeSpace(store.tempDir, EXPORT_STAGING_DIRECTORY);
+    if (!sameOutputIdentity(owner, verifyProjectOutputStore(store))) throw unavailable();
+    return {targetBytes: output.bytes, stagingBytes: staging.bytes, sameVolume: output.device === staging.device};
   } catch (error) {
     if (error instanceof AppError) throw error;
-    if (['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(String((error as NodeJS.ErrnoException)?.code))) return null;
     throw unavailable();
   }
 }
@@ -116,20 +140,32 @@ const CRF23_BITS_PER_PIXEL_FRAME = 0.04;
 // Measured on SDR 4K with the software compositor and x264 veryfast.
 const RENDER_PIXELS_PER_SECOND = 150_000_000;
 const MP4_OVERHEAD = 1.01;
-// Advisory high side at a 30% underestimate relative to the actual size.
-const CRF_ESTIMATE_FRACTION = 0.7;
-const MP4_MEDIA_BOX_HEADER_BYTES = 8;
+// Minimum actual / forecast in the retained samples: 0.922 fully
+// covered, 0.780 fitted, and 0.329 when using the uncorrected full-raster
+// model on letterboxed content. Reserve further margin per picture class.
+const CRF_LOW_FRACTION = {full: 0.90, fitted: 0.75, fallback: 0.30} as const;
+
+function exportStorageNeeds(outputBytes: number, pcmBytes: number, sameVolume: boolean) {
+  // Segments retain H.264 + PCM until concat completes. The temporary MP4
+  // then remains while publication writes a copy. These phases do not overlap.
+  // Reuse the MP4 estimate for the segment video/container as a conservative
+  // allowance, including its small AAC allowance.
+  const concat = 2 * outputBytes + pcmBytes;
+  return sameVolume ? [{location: 'shared', bytes: Math.max(concat, 2 * outputBytes)}] as const
+    : [{location: 'output', bytes: outputBytes}, {location: 'staging', bytes: concat}] as const;
+}
 
 export function estimateTimelineExportRow(timeline: ExportBasis, settings: TimelineExportSettings, frames: number,
-    availableBytes: number | null, memoryAllows: (requiredBytes: number) => boolean, raster?: RasterContext): TimelineExportEstimateResponse['estimates'][number] {
+    availableBytes: number | null, memoryAllows: (requiredBytes: number) => boolean, raster?: RasterContext,
+    staging: StagingSpace = unknownStagingSpace): TimelineExportEstimateResponse['estimates'][number] {
   const {effective} = resolveTimelineExportDelivery({...timeline, fps: TIMELINE_EXPORT_4K_MAX_FPS}, settings);
   const {width, height, rateControl, audioKbps} = effective;
   const pixels = width * height, duration = frames / timeline.fps;
-  const videoPixels = rateControl.mode === 'crf' && raster
-    ? estimatedVideoPixels(raster.timeline, effective, frames, settings.resolution === 'short_2160', raster.range, raster.sourceSize)
-    : pixels;
+  const picture = rateControl.mode === 'crf' && raster
+    ? estimateVideoPicture(raster.timeline, effective, frames, settings.resolution === 'short_2160', raster.range, raster.sourceSize)
+    : {pixels, kind: 'fallback' as const};
   const videoKbps = rateControl.mode === 'bitrate' ? rateControl.targetKbps
-    : CRF23_BITS_PER_PIXEL_FRAME * videoPixels * timeline.fps / 1000 * 2 ** ((23 - rateControl.crf) / 6);
+    : CRF23_BITS_PER_PIXEL_FRAME * picture.pixels * timeline.fps / 1000 * 2 ** ((23 - rateControl.crf) / 6);
   const estimatedBytes = Math.ceil((videoKbps + audioKbps) * 1000 / 8 * duration * MP4_OVERHEAD);
   const estimatedSeconds = frames ? 1 + pixels * frames / RENDER_PIXELS_PER_SECOND : 0;
   const issues: TimelineExportResourceIssue[] = [];
@@ -147,24 +183,39 @@ export function estimateTimelineExportRow(timeline: ExportBasis, settings: Timel
       details: {requiredBytes},
     });
   }
-  // Both render profiles verify one H.264 sample per output frame. Each sample
-  // occupies at least one byte in the MP4 media data box, whatever its content.
-  const lowerBoundBytes = rateControl.mode === 'bitrate' ? estimatedBytes : frames ? MP4_MEDIA_BOX_HEADER_BYTES + frames : 0;
+  const crf = rateControl.mode === 'crf';
+  const lowerBoundBytes = crf ? Math.floor(estimatedBytes * CRF_LOW_FRACTION[picture.kind]) : estimatedBytes;
   if (lowerBoundBytes > OUTPUT_ARTIFACT_MAX_BYTES) issues.push({
-    code: 'EXPORT_OUTPUT_TOO_LARGE', severity: 'error', message: rateControl.mode === 'bitrate'
-      ? '预计成品将超过单个文件 8 GiB 的上限' : '成品大小下界已超过单个文件 8 GiB 的上限',
+    code: 'EXPORT_OUTPUT_TOO_LARGE', severity: 'error', message: '预计成品将超过单个文件 8 GiB 的上限',
     details: {estimatedBytes, maxBytes: OUTPUT_ARTIFACT_MAX_BYTES},
   });
-  if (availableBytes !== null && lowerBoundBytes > availableBytes) issues.push({
-    code: 'EXPORT_DISK_SPACE_INSUFFICIENT', severity: 'error', message: '导出位置的可用空间不足',
-    details: {estimatedBytes, availableBytes},
+  const pcmBytes = Math.ceil(duration * effective.audioSampleRate * effective.audioChannels *
+    (settings.profileId === 'mp4_h264_float_checked_v2' ? 4 : 2));
+  const lowerNeeds = exportStorageNeeds(lowerBoundBytes, pcmBytes, staging.sameVolume);
+  const estimatedNeeds = exportStorageNeeds(estimatedBytes, pcmBytes, staging.sameVolume);
+  const sharedBytes = availableBytes === null ? staging.stagingBytes : staging.stagingBytes === null
+    ? availableBytes : Math.min(availableBytes, staging.stagingBytes);
+  const space = {output: availableBytes, staging: staging.stagingBytes, shared: sharedBytes};
+  const locations = {output: '导出位置', staging: '编码暂存位置', shared: '编码暂存和导出所在卷'};
+  const insufficient = lowerNeeds.find(({location, bytes}) => bytes > (space[location] ?? Infinity));
+  if (insufficient) issues.push({
+    code: 'EXPORT_DISK_SPACE_INSUFFICIENT', severity: 'error', message: `${locations[insufficient.location]}的可用空间不足`,
+    details: {estimatedBytes, availableBytes: space[insufficient.location]!,
+      requiredBytes: insufficient.bytes, location: insufficient.location},
   });
-  if (rateControl.mode === 'crf' && !issues.length) {
-    const warningThresholdBytes = Math.ceil(estimatedBytes / CRF_ESTIMATE_FRACTION);
-    if (warningThresholdBytes > Math.min(OUTPUT_ARTIFACT_MAX_BYTES, availableBytes ?? OUTPUT_ARTIFACT_MAX_BYTES)) issues.push({
-      code: 'EXPORT_CRF_SIZE_UNCERTAIN', severity: 'warning', message: '实际成品大小可能超过导出位置的可用空间或单个文件上限',
-      details: {estimatedBytes, availableBytes, maxBytes: OUTPUT_ARTIFACT_MAX_BYTES, lowerBoundBytes, warningThresholdBytes},
-    });
+  if (crf && !issues.length) {
+    const uncertainIndex = estimatedNeeds.findIndex(({location, bytes}) => bytes > (space[location] ?? Infinity));
+    if (uncertainIndex >= 0 || estimatedBytes > OUTPUT_ARTIFACT_MAX_BYTES) {
+      const need = estimatedNeeds[uncertainIndex], lower = lowerNeeds[uncertainIndex];
+      const location = need?.location ?? 'file-limit';
+      issues.push({
+        code: 'EXPORT_CRF_SIZE_UNCERTAIN', severity: 'warning',
+        message: need ? `实际大小可能超出可用空间：${locations[need.location]}` : '实际成品可能超过单个文件 8 GiB 的上限',
+        details: {estimatedBytes, availableBytes: need ? space[need.location] : availableBytes,
+          maxBytes: OUTPUT_ARTIFACT_MAX_BYTES, lowerBoundBytes: lower?.bytes ?? lowerBoundBytes,
+          warningThresholdBytes: need?.bytes ?? estimatedBytes, location},
+      });
+    }
   }
   return {resolution: settings.resolution, width, height, estimatedBytes, estimatedSeconds, issues};
 }
@@ -175,11 +226,12 @@ function outputFrames(input: unknown, timeline: ExportBasis): number {
 }
 
 export function createTimelineExportResourceServices(store: ProjectStore, {
-  availableBytes = targetVolumeAvailableBytes, memoryAllows = encoderMemoryAllows,
+  availableBytes, stagingSpace, memoryAllows = encoderMemoryAllows,
 }: TimelineExportResourceOptions = {}) {
   const readSpace = () => {
-    const bytes = availableBytes(store);
-    return bytes === null || Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+    if (!availableBytes && !stagingSpace) return exportVolumeSpace(store);
+    const targetBytes = availableBytes?.(store) ?? null;
+    return {targetBytes, ...(stagingSpace?.(store) ?? unknownStagingSpace)};
   };
 
   function rasterContext(timeline: ExportBasis, input: ExportInput): RasterContext {
@@ -214,7 +266,8 @@ export function createTimelineExportResourceServices(store: ProjectStore, {
     if (fpsIssue) return [fpsIssue];
     const raster = settings.resolution === 'short_2160' || settings.rateControl.mode === 'crf'
       ? rasterContext(timeline, input) : undefined;
-    return estimateTimelineExportRow(timeline, settings, outputFrames(input, timeline), readSpace(), memoryAllows, raster).issues;
+    const space = readSpace();
+    return estimateTimelineExportRow(timeline, settings, outputFrames(input, timeline), space.targetBytes, memoryAllows, raster, space).issues;
   }
 
   function selectedIssue(input: ExportInput, timeline: ExportBasis): TimelineExportResourceRejection | null {
@@ -232,13 +285,13 @@ export function createTimelineExportResourceServices(store: ProjectStore, {
         {expectedRevision: input.expectedRevision, timelineRevision: timeline.revision});
     const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
     if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
-    const frames = outputFrames(input, timeline), free = readSpace();
+    const frames = outputFrames(input, timeline), space = readSpace();
     const raster = timelineExport4KFrameRateSupported(timeline.fps) ? rasterContext(timeline, input) : undefined;
     return {
       projectId: input.projectId, timelineId: timeline.id, timelineRevision: timeline.revision,
-      expectedRevision: input.expectedRevision, fps: timeline.fps, availableBytes: free,
+      expectedRevision: input.expectedRevision, fps: timeline.fps, availableBytes: space.targetBytes,
       estimates: TIMELINE_EXPORT_RESOLUTIONS.map(resolution => estimateTimelineExportRow(timeline,
-        {profileId: input.profileId, rateControl: input.rateControl, resolution}, frames, free, memoryAllows, raster)),
+        {profileId: input.profileId, rateControl: input.rateControl, resolution}, frames, space.targetBytes, memoryAllows, raster, space)),
     };
   }
 

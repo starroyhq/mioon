@@ -19,7 +19,8 @@ import type {MediaFileInfo} from './media.ts';
 export const outputArtifactDigest=(value:string):string=>createHash('sha256').update(value).digest('hex');
 const invalid=():never=>{throw Object.assign(Error('已完成的本地产物回执无法核对'),{code:'INVALID_OUTPUT_ARTIFACT'});};
 const sameOwner=(a:ProjectOutputOwner,b:ProjectOutputOwner):boolean=>a.kind===b.kind&&a.id===b.id&&a.requestId===b.requestId&&a.inputHash===b.inputHash;
-function folder(kind:OutputArtifact['kind']):string{return kind==='generation'?'job-results':'export-staging';}
+export const EXPORT_STAGING_DIRECTORY = 'export-staging';
+function folder(kind:OutputArtifact['kind']):string{return kind==='generation'?'job-results':EXPORT_STAGING_DIRECTORY;}
 function directory(store:ProjectStore,owner:ProjectOutputOwner,kind:OutputArtifact['kind'],create=false):string{
  assertProjectOutputStore(store);if(owner.kind!==kind||!/^[a-f0-9-]{36}$/u.test(owner.id))invalid();
  const base=path.join(store.tempDir,folder(kind)),directory=path.join(base,owner.id);

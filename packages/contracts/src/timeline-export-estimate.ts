@@ -15,6 +15,7 @@ export const TIMELINE_EXPORT_RESOURCE_REJECTION_CODES = [
   'EXPORT_DISK_SPACE_INSUFFICIENT',
 ] as const;
 const [fpsCode, memoryCode, rasterCode, stagingCode, artifactCode, diskCode] = TIMELINE_EXPORT_RESOURCE_REJECTION_CODES;
+const spaceLocation = z.enum(['output', 'staging', 'shared']);
 const crfSizeWarningCode = 'EXPORT_CRF_SIZE_UNCERTAIN';
 export const TIMELINE_EXPORT_RESOURCE_ISSUE_CODES = [...TIMELINE_EXPORT_RESOURCE_REJECTION_CODES, crfSizeWarningCode] as const;
 
@@ -26,9 +27,10 @@ export const timelineExportResourceIssueSchema = z.discriminatedUnion('code', [
     requiredPixels: bytes, maxPixels: bytes.positive(), requiredLayers: bytes, maxLayers: bytes.positive(),
   }).strict()}).strict(),
   z.object({...issueFields, code: z.literal(artifactCode), details: z.object({estimatedBytes: bytes, maxBytes: bytes}).strict()}).strict(),
-  z.object({...issueFields, code: z.literal(diskCode), details: z.object({estimatedBytes: bytes, availableBytes: bytes}).strict()}).strict(),
+  z.object({...issueFields, code: z.literal(diskCode), details: z.object({estimatedBytes: bytes, availableBytes: bytes, requiredBytes: bytes, location: spaceLocation}).strict()}).strict(),
   z.object({code: z.literal(crfSizeWarningCode), severity: z.literal('warning'), message: issueFields.message, details: z.object({
     estimatedBytes: bytes, availableBytes: bytes.nullable(), maxBytes: bytes, lowerBoundBytes: bytes, warningThresholdBytes: bytes,
+    location: spaceLocation.or(z.literal('file-limit')),
   }).strict()}).strict(),
 ]);
 

@@ -16,7 +16,8 @@ import {openStore} from '../packages/business/src/project-file/test-store.ts';
 import {readTimelineHeaderStorage} from '../packages/business/src/project-file/timeline-storage.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {createTimelineExportResourceServices, estimateTimelineExportRow} from '../packages/business/src/timeline-export-estimate.ts';
-import {estimatedVideoPixels} from '../packages/business/src/timeline-export-picture-estimate.ts';
+import {estimateVideoPicture} from '../packages/business/src/timeline-export-picture-estimate.ts';
+import {EXPORT_STAGING_DIRECTORY} from '../packages/business/src/output-artifact-storage.ts';
 import {createTimelinePreflightServices} from '../packages/business/src/timeline-preflight.ts';
 import {png} from './helpers/timeline-image-fixtures.ts';
 
@@ -25,6 +26,7 @@ const exportSettings = {profileId: 'mp4_h264_v1', resolution: 'short_2160', rate
 const crf = {mode: 'crf', quality: 'standard'} as const;
 const crfSettings = {...exportSettings, rateControl: crf};
 const alwaysFits = () => true;
+const estimatedVideoPixels = (...args: Parameters<typeof estimateVideoPicture>) => estimateVideoPicture(...args).pixels;
 
 async function fixture(t: test.TestContext, {availableBytes, memoryAllows}: {
   availableBytes?: () => number | null;
@@ -97,7 +99,8 @@ test('resource blocks agree across estimates, preflight and direct admission wit
   const estimate = await f.services.call('timeline.export.estimate', f.estimateInput) as TimelineExportEstimateResponse;
   const expected = estimate.estimates.at(-1)!.issues[0]!;
   assert.equal(expected.code, 'EXPORT_DISK_SPACE_INSUFFICIENT');
-  assert.deepEqual(expected.details, {estimatedBytes: estimate.estimates.at(-1)!.estimatedBytes, availableBytes});
+  assert.deepEqual(expected.details, {estimatedBytes: estimate.estimates.at(-1)!.estimatedBytes, availableBytes,
+    location: 'output', requiredBytes: estimate.estimates.at(-1)!.estimatedBytes});
   const preflightInput = {...f.binding, exportSettings};
   const preflight = await f.services.call('timeline.export.preflight', preflightInput) as {status: string;issues: unknown[];checks: {checkedAssets: number}};
   assert.ok(isExportPreflightResponse(preflight, preflightInput));
@@ -150,11 +153,14 @@ test('a saved transform beyond the 4K raster bound blocks preflight before a pro
 });
 
 test('a CRF space warning survives preflight and allows an exact export request and replay', async t => {
-  let availableBytes = 98;
+  let availableBytes = 2 ** 40;
   let memoryAllows = true;
   const space = () => availableBytes;
   const f = await fixture(t, {availableBytes: space, memoryAllows: () => memoryAllows});
   const estimateInput = {...f.estimateInput, rateControl: crf};
+  const baseline = await f.services.call('timeline.export.estimate', estimateInput) as TimelineExportEstimateResponse;
+  // The fixture is a square image inside a portrait canvas (fitted CRF).
+  availableBytes = Math.floor(baseline.estimates.at(-1)!.estimatedBytes * 0.75);
   const result = await f.services.call('timeline.export.estimate', estimateInput) as TimelineExportEstimateResponse;
   assert.ok(isTimelineExportEstimateResponse(result, estimateInput));
   const {estimatedBytes, issues} = result.estimates.at(-1)!;
@@ -164,7 +170,7 @@ test('a CRF space warning survives preflight and allows an exact export request 
   assert.equal(warning.severity, 'warning');
   assert.ok(estimatedBytes > availableBytes);
   assert.deepEqual(warning.details, {estimatedBytes, availableBytes, maxBytes: OUTPUT_ARTIFACT_MAX_BYTES,
-    lowerBoundBytes: availableBytes, warningThresholdBytes: Math.ceil(estimatedBytes / 0.7)});
+    lowerBoundBytes: availableBytes, warningThresholdBytes: estimatedBytes, location: 'output'});
 
   const input = {...f.binding, exportSettings: crfSettings};
   const report = await f.services.call('timeline.export.preflight', input) as {status: string; issues: unknown[]; snapshotHash: string; checks: {checkedAssets: number}};
@@ -205,23 +211,45 @@ test('a CRF space warning survives preflight and allows an exact export request 
   assert.equal(f.probes, 1);
 });
 
-test('the CRF floor and risk threshold only cross an exact cap when strictly larger', () => {
+test('uncertain-layout CRF uses its calibrated floor and warns up to the estimate', () => {
   const basis = {id: randomUUID(), revision: 1, width: 1920, height: 1080, fps: 30, durationFrames: 90};
   const row = (frames: number, free: number | null) => estimateTimelineExportRow(basis, crfSettings, frames, free, alwaysFits);
   const estimatedBytes = row(90, null).estimatedBytes;
-  const threshold = Math.ceil(estimatedBytes / 0.7);
+  const floor = Math.floor(estimatedBytes * 0.30);
   assert.deepEqual(row(0, 0).issues, []);
-  assert.deepEqual(row(90, threshold).issues, []);
-  assert.deepEqual(row(90, threshold - 1).issues.map(issue => issue.code), ['EXPORT_CRF_SIZE_UNCERTAIN']);
-  assert.deepEqual(row(90, 97).issues.map(issue => [issue.code, issue.severity]), [['EXPORT_DISK_SPACE_INSUFFICIENT', 'error']]);
+  assert.deepEqual(row(90, estimatedBytes).issues, []);
+  assert.deepEqual(row(90, floor).issues.map(issue => issue.code), ['EXPORT_CRF_SIZE_UNCERTAIN']);
+  assert.deepEqual(row(90, floor - 1).issues.map(issue => [issue.code, issue.severity]), [['EXPORT_DISK_SPACE_INSUFFICIENT', 'error']]);
 
-  const sizeCap = OUTPUT_ARTIFACT_MAX_BYTES;
-  const capOnly = row(sizeCap - 8, null).issues;
-  assert.deepEqual(capOnly.map(issue => [issue.code, issue.severity]), [['EXPORT_CRF_SIZE_UNCERTAIN', 'warning']]);
-  assert.equal((capOnly[0]!.details as {availableBytes: number | null}).availableBytes, null);
-  assert.deepEqual(row(sizeCap - 8, sizeCap).issues.map(issue => issue.code), ['EXPORT_CRF_SIZE_UNCERTAIN'],
-    'overlap between the file cap and free space returns only one warning');
-  assert.deepEqual(row(sizeCap - 7, null).issues.map(issue => [issue.code, issue.severity]), [['EXPORT_OUTPUT_TOO_LARGE', 'error']]);
+  const cap = OUTPUT_ARTIFACT_MAX_BYTES;
+  const firstOverEstimate = Math.floor(90 * cap / estimatedBytes) + 1;
+  const overEstimate = row(firstOverEstimate, null);
+  assert.ok(overEstimate.estimatedBytes > cap);
+  assert.deepEqual(overEstimate.issues.map(issue => [issue.code, issue.severity]), [['EXPORT_CRF_SIZE_UNCERTAIN', 'warning']]);
+  assert.deepEqual(row(firstOverEstimate, cap).issues.map(issue => issue.code), ['EXPORT_CRF_SIZE_UNCERTAIN']);
+  assert.deepEqual(row(Math.ceil(firstOverEstimate / 0.30), null).issues.map(issue => issue.code), ['EXPORT_OUTPUT_TOO_LARGE']);
+});
+
+test('storage gates the segment and MP4 peak for both profiles on shared and separate volumes', () => {
+  const basis = {id: randomUUID(), revision: 1, width: 1920, height: 1080, fps: 30, durationFrames: 90};
+  for (const [profileId, pcmSampleBytes] of [['mp4_h264_v1', 2], ['mp4_h264_float_checked_v2', 4]] as const) {
+    const settings = {...exportSettings, profileId};
+    const row = (available: number, stagingBytes: number, sameVolume: boolean) =>
+      estimateTimelineExportRow(basis, settings, 90, available, alwaysFits, undefined, {stagingBytes, sameVolume});
+    const {estimatedBytes} = row(Infinity, Infinity, false);
+    const peak = 2 * estimatedBytes + 3 * 48000 * 2 * pcmSampleBytes;
+    assert.deepEqual(row(estimatedBytes, peak, false).issues, []);
+    assert.deepEqual(row(peak, peak, true).issues, []);
+    for (const [available, stagingBytes, sameVolume, location, requiredBytes] of [
+      [estimatedBytes - 1, peak, false, 'output', estimatedBytes],
+      [estimatedBytes, peak - 1, false, 'staging', peak],
+      [peak - 1, peak, true, 'shared', peak],
+    ] as const) {
+      const issue = row(available, stagingBytes, sameVolume).issues[0]!;
+      assert.equal(issue.code, 'EXPORT_DISK_SPACE_INSUFFICIENT');
+      assert.deepEqual(issue.details, {location, estimatedBytes, requiredBytes, availableBytes: requiredBytes - 1});
+    }
+  }
 });
 
 test('future FPS and the artifact size cap have separate details and do not affect other tiers', () => {
@@ -269,6 +297,11 @@ test('space lookup does not create the export folder or follow a substituted sym
   const valid = await f.services.call('timeline.export.estimate', f.estimateInput) as TimelineExportEstimateResponse;
   assert.ok(valid.availableBytes === null || valid.availableBytes >= 0);
   assert.equal(existsSync(outputFolder), false);
+  const staging = join(f.store.tempDir, EXPORT_STAGING_DIRECTORY);
+  assert.equal(existsSync(staging), false);
+  symlinkSync(f.store.projectDir, staging, 'dir');
+  await assert.rejects(f.services.call('timeline.export.estimate', f.estimateInput), {code: 'PROJECT_UNAVAILABLE'});
+  rmSync(staging);
   symlinkSync(f.store.tempDir, outputFolder, 'dir');
   await assert.rejects(f.services.call('timeline.export.estimate', f.estimateInput),
     (error: unknown) => (error as {code: string}).code === 'PROJECT_UNAVAILABLE' && !String(error).includes(f.root));
@@ -289,7 +322,10 @@ test('CRF picture estimate weights visible coverage over the selected frames and
   approx(estimatedVideoPixels(timeline, output, 60, true, {startFrame: 0, endFrame: 60}, sourceSize), wanted);
   approx(estimatedVideoPixels(timeline, output, 60, true, {startFrame: 30, endFrame: 90}, sourceSize), (wanted + fullPixels) / 2);
   assert.equal(estimatedVideoPixels(timeline, output, 60, true, {startFrame: 60, endFrame: 120}, sourceSize), fullPixels);
-  assert.equal(estimatedVideoPixels(timeline, output, 120, true, undefined, () => null), fullPixels);
+  assert.deepEqual(estimateVideoPicture(timeline, output, 120, true, undefined, () => null), {pixels: fullPixels, kind: 'fallback'});
+  assert.deepEqual(estimateVideoPicture(timeline, output, 60, true, {startFrame: 60, endFrame: 120}, sourceSize),
+    {pixels: fullPixels, kind: 'full'});
+  assert.equal(estimateVideoPicture(timeline, output, 60, true, {startFrame: 0, endFrame: 60}, sourceSize).kind, 'fitted');
   const overlap = {...timeline, tracks: [video, {...video, id: 'overlay', orderIndex: 1}],
     clips: [wide, {...tall, trackId: 'overlay', startFrame: 50}]};
   assert.equal(estimatedVideoPixels(overlap, output, 110, true, undefined, sourceSize), fullPixels);
