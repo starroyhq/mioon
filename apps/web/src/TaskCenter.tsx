@@ -64,7 +64,7 @@ export interface TaskCenterProps {
   scenes?: readonly { key: string; label: string; status: string; active: boolean; warning: boolean; detail: React.ReactNode }[];
   /** Final Cut Pro (.fcpxmld) export tasks, prepared by App with their detail cards. */
   fcpExports?: readonly { key: string; label: string; status: string; active: boolean; warning: boolean; group: string; detail: React.ReactNode }[];
-  processing?: readonly SpeedProcessingTaskView[];
+  processing?: readonly (SpeedProcessingTaskView & {detail?: React.ReactNode})[];
 }
 export interface DurableTaskProps { task: DurableTaskView; uncertain: boolean; busy: boolean; onRecover: () => unknown; onAcknowledge: () => unknown; dispositionAction?: React.ReactNode }
 
@@ -216,7 +216,7 @@ export default function TaskCenter({ activeCount, pending, busy, jobs, data, rec
       </section>}
       {scenes.map(item => detail(item.key, item.detail))}
       {fcpExports.map(item => detail(item.key, item.detail))}
-      {processing.map(item => (item.progress !== undefined || item.reason) && detail(item.key, <>
+      {processing.map(item => (item.detail || item.progress !== undefined || item.reason) && detail(item.key, item.detail ?? <>
         {item.progress !== undefined && <WorkbenchProgress value={item.progress} label={item.label} />}
         {item.reason && <p className="job-error" data-text-selectable>{item.reason}</p>}
       </>))}
