@@ -92,14 +92,14 @@ export function failProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>) {
  }, {hideStartupType: true});
 }
 
-export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>, read: (timeout: number) => string | Promise<string>,
- {hideStartupType = false} = {}) {
+export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>,
+ read: (timeout: number, signal?: AbortSignal) => string | Promise<string>, {hideStartupType = false, hideStartupDevice = false} = {}) {
  const original = childProcess.execFile;
  let calls = 0;
- const query = async (file: string, _args: string[], {timeout}: {timeout: number}) => {
+ const query = async (file: string, _args: string[], {timeout, signal}: {timeout: number; signal?: AbortSignal}) => {
   assert.equal(file, '/sbin/mount', 'unexpected execFile in the mount fixture');
   calls++;
-  return {stdout: await read(timeout), stderr: ''};
+  return {stdout: await read(timeout, signal), stderr: ''};
  };
  // Match execFile's promisified shape with separate stdout and stderr fields.
  Object.defineProperty(query, promisify.custom, {value: query, configurable: true});
@@ -109,7 +109,12 @@ export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>, rea
   if (args[0] === '/System/Volumes/Data') return Promise.reject(Object.assign(new Error('Synthetic missing startup type'), {code: 'EIO'}));
   return statfs(...args);
  }) : undefined;
+ const lstat = fsPromises.lstat;
+ const device = hideStartupDevice ? t.mock.method(fsPromises, 'lstat', (...args: Parameters<typeof lstat>) => {
+  if (args[0] === '/System/Volumes/Data') return Promise.reject(Object.assign(new Error('Synthetic missing startup device'), {code: 'EIO'}));
+  return lstat(...args);
+ }) : undefined;
  syncBuiltinESMExports();
- t.after(() => {childProcess.execFile = original; probe?.mock.restore(); syncBuiltinESMExports();});
+ t.after(() => {childProcess.execFile = original; probe?.mock.restore(); device?.mock.restore(); syncBuiltinESMExports();});
  return {get calls() {return calls;}};
 }

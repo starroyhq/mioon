@@ -34,7 +34,7 @@ import {timelineDeliveryContentDisposition} from '../packages/contracts/src/time
 import {readTimelineDeliveryDownload} from '../packages/business/src/timeline-delivery-read.ts';
 import {readOwnedTimelineAsset} from '../packages/business/src/timeline-sources.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
-import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {failProjectMountRead,mockProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
 async function sourceFile(root:string,duration=0.2):Promise<string>{const file=path.join(root,'source.mp4');await run('ffmpeg',['-hide_banner','-loglevel','error','-n','-f','lavfi','-i',`color=c=blue:s=144x256:r=30:d=${duration}`,'-an','-c:v','libx264','-preset','ultrafast','-threads','1','-pix_fmt','yuv420p',file],{timeout:30000});return file;}
@@ -294,7 +294,11 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
    localDir: path.join(volume.root, 'local'), cacheDir: path.join(volume.root, 'cache'),
    tempDir: path.join(volume.root, 'scratch'),
   })}, path.join(volume.root, 'app'));
-  const mountRead = failProjectMountRead(t);
+  let interruptedProbes = 0;
+  const mountRead = format === 'APFS' ? mockProjectMountRead(t, (_timeout, signal) => new Promise((_, reject) => {
+   assert.ok(signal);
+   signal.addEventListener('abort', () => {interruptedProbes++; reject(signal.reason);}, {once: true});
+  }), {hideStartupType: true}) : failProjectMountRead(t);
   const calls = {submit: 0, poll: 0, download: 0, image: 0};
   const provider: Provider = {
    id: 'ark',
@@ -420,13 +424,15 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
     assert.equal(store.list('versions', projectId).length, 0);
     assert.equal(store.list('assets', projectId).length, 1);
     assert.deepEqual(stopped, ['generation', 'image']);
-    assert.equal(mountRead.calls, 1, 'the project reuses the result of the failed probe');
+    assert.equal(mountRead.calls, 1, 'the project shares the unresolved or failed probe');
+    assert.equal(interruptedProbes, 0);
     assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
    } finally {clear();}
 
    services.saveJob(store.get('jobs', jobId) as JobRecord, {nextPollAt: 0});
    await services.drain();
    store.close();
+   assert.equal(interruptedProbes, format === 'APFS' ? 1 : 0);
    store = opened();
    services = assembly(new Map());
    worker = startWorker(store, services, new Map());

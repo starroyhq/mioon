@@ -20,7 +20,7 @@ import {referenceForPublishedMedia} from './project-media-storage.ts';
 import {NODE_MEDIA_FILE_SYSTEM} from './media-reference/file-system.ts';
 import {hashSamples, isNotDownloaded, mediaMtimeMs, readHeader} from './media-reference/fingerprint.ts';
 import {detectMediaType} from './media-reference/media-type.ts';
-import {detectFatProjectVolume} from './media-reference/location.ts';
+import {outputNeedsPrivateCopy} from './project-output-volume.ts';
 import {assertProjectOutputStore, outputFileIdentity, sameOutputIdentity,isProjectOutputAdmissionFailure} from './project-output-owner.ts';
 import type {OutputFileIdentity} from './project-output-owner.ts';
 import {isPublishedProjectOutput} from './project-output-proof.ts';
@@ -48,8 +48,6 @@ type RegisterExport = (output: PublishedProjectOutput) => void;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const extensions: Readonly<Record<string, string>> = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a'};
 const inFlight = new WeakMap<ProjectStore, Map<string, Promise<PublishedProjectOutput>>>();
-const unknownOutputVolumeCacheMs = 30_000;
-const outputVolumeProbes = new WeakMap<ProjectStore, {needsPrivateCopy: Promise<boolean>; retryAt: number}>();
 const ordinaryOutputMode = 0o666;
 export interface ProjectOutputPublicationTestHooks {
   readonly forceCopy?: boolean;
@@ -80,21 +78,9 @@ function failRecovery(store: ProjectStore, receipt: Receipt, failure: RecoveryFa
   writeReceipt(store, {...receipt, failure}, options);
   throw new UnrecoverableProjectOutput(failure);
 }
-function outputNeedsPrivateCopy(store: ProjectStore): Promise<boolean> {
-  const cached = outputVolumeProbes.get(store);
-  if (cached && performance.now() < cached.retryAt) return cached.needsPrivateCopy;
-  const inspection = detectFatProjectVolume(store.projectFile).then(detected => {
-    // Match requiresAllocatedProjectVolumeIdentity. Share the pending probe
-    // and briefly reuse unknown results without pinning them for this store.
-    if (detected === null) entry.retryAt = performance.now() + unknownOutputVolumeCacheMs;
-    return detected !== false;
-  }).catch(error => {
-    outputVolumeProbes.delete(store);
-    throw error;
-  });
-  const entry = {needsPrivateCopy: inspection, retryAt: Infinity};
-  outputVolumeProbes.set(store, entry);
-  return inspection;
+async function mediaReceiptNeedsPrivateCopy(store: ProjectStore, receipt: Receipt | null): Promise<boolean> {
+  if (receipt?.phase === 'registered') return receipt.privateCopy === true;
+  return receipt?.privateCopy ?? await outputNeedsPrivateCopy(store, assertProjectOutputStore(store));
 }
 function conflict(): never {throw new AppError('IDEMPOTENCY_CONFLICT', '产物发布身份与原请求不一致', 409);}
 type VerificationPoint = 'stage-hash' | 'stage-sync' | 'copy-source' | 'copy-target' | 'final-hash' |
@@ -448,7 +434,7 @@ export async function inspectProjectOutput(store: ProjectStore, input: {owner: P
   if (!visible) return null;
   if (receipt.targetIdentity && !sameOutputIdentity(receipt.targetIdentity, outputFileIdentity(visible)) &&
       receipt.phase !== 'registered' && receipt.proof.targetKind !== 'exports' &&
-      (receipt.privateCopy || await outputNeedsPrivateCopy(store))) {
+      await mediaReceiptNeedsPrivateCopy(store, receipt)) {
     checkReceiptDirectories(store, receipt, options);
     const current = lstatSync(file, {bigint: true, throwIfNoEntry: false});
     if (!current) return null;
@@ -794,13 +780,17 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   projectOutputOwnerSchema.parse(input.owner); uuid.parse(input.assetId); if (store.db.isTransaction) throw new TypeError('Output I/O must run outside SQLite transactions');
   fence(store, options);
   let receipt = readReceipt(store, input.owner, input.assetId, options);
-  const privateMedia = input.targetKind !== 'exports' && (receipt?.privateCopy === true || await outputNeedsPrivateCopy(store));
+  const privateMedia = input.targetKind !== 'exports' && await mediaReceiptNeedsPrivateCopy(store, receipt);
   if (input.targetKind !== 'exports') fence(store, options);
   let stageInfo: BigIntStats | undefined;
   if (receipt) {
     if (receipt.proof.targetKind !== input.targetKind || receipt.proof.sha256 !== input.sha256 || receipt.proof.sizeBytes !== input.sizeBytes || receipt.proof.mimeType !== input.mimeType || input.publicationId && receipt.proof.publicationId !== input.publicationId) conflict();
     checkReceiptDirectories(store, receipt, options);
     assertRecoverableReceipt(receipt);
+    if (input.targetKind !== 'exports' && receipt.phase === 'intent' && receipt.privateCopy === undefined) {
+      receipt.privateCopy = privateMedia;
+      writeReceipt(store, receipt, options);
+    }
   } else {
     const stageRelativePath = path.relative(store.tempDir, input.stageFile).split(path.sep).join('/');
     const file = stagePath(store, {stageRelativePath});
@@ -828,7 +818,8 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
     const proof = projectOutputPublicationProofSchema.parse({version: 1, publicationId: index.publicationId, projectId: store.projectId, assetId: input.assetId, owner: input.owner,
       targetKind: input.targetKind, relativePath: nextOutputPath(store, input, index.publicationId, 1), sha256: input.sha256, sizeBytes: input.sizeBytes, mimeType: input.mimeType});
     receipt = {version: 1, proof, stageRelativePath, stageIdentity: outputFileIdentity(stage), rootIdentity: assertProjectOutputStore(store), directoryIdentity: directory.identity,
-      mode: 'link', phase: 'intent', targetIdentity: null, attempt: 1, abandoned: []};
+      mode: 'link', phase: 'intent', targetIdentity: null, attempt: 1, abandoned: [],
+      ...(input.targetKind === 'exports' ? {} : {privateCopy: privateMedia})};
     writeReceipt(store, receipt, options); testHooks.get(store)?.fault?.('after_intent', proof); fence(store, options);
   }
   while (true) {
@@ -943,7 +934,9 @@ export async function markProjectOutputRegistered(store: ProjectStore, proof: Pr
   // committed result is observable, this writer must not change its inode epoch.
   try {
     checkRegistration(store, receipt, options);
-    receipt.phase = 'registered'; writeReceipt(store, receipt, options);
+    receipt.phase = 'registered';
+    if (receipt.privateCopy === false) delete receipt.privateCopy;
+    writeReceipt(store, receipt, options);
     testHooks.get(store)?.fault?.('after_registered', proof); fence(store, options);
     const before = checkRegistration(store, receipt, options);
     const stage = stagePath(store, receipt);

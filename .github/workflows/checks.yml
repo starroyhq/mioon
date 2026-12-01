@@ -406,7 +406,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Test project publication on macOS FAT disk images
+      - name: Test project publication on macOS APFS and FAT volumes
         id: project-volumes
         timeout-minutes: 10
         env:
@@ -417,7 +417,7 @@ jobs:
           trap 'rmdir "$scratch/home" "$scratch/tmp" "$scratch" 2>/dev/null || true' EXIT
           mkdir -m 700 "$scratch/home" "$scratch/tmp"
           export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
-          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' \
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|APFS|macOS network volumes' \
             tests/project-output-publication.test.ts tests/project-output-crash-recovery.test.ts \
             tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
           node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a v0\.5\.0 exFAT (image|import) residue' \
