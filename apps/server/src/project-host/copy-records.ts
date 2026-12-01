@@ -5,7 +5,7 @@ import {projectCopyIntentSchema as copyIntentSchema} from '../../../../packages/
 import type {ProjectCopyIntent} from '../../../../packages/contracts/src/project-copy-records.ts';
 import {ensurePrivateDirectory, readPrivateFile, writePrivateFileAtomic} from '../../../../packages/contracts/src/private-storage.ts';
 import {syncCopiedDirectory, validateProjectCopyStagingDirectory} from '../../../../packages/business/src/project-file/backup.ts';
-import {detectFatProjectVolume} from '../../../../packages/business/src/media-reference/location.ts';
+import {requiresAllocatedProjectVolumeIdentity} from '../../../../packages/business/src/media-reference/location.ts';
 import {fileIdentityOfStats} from '../../../../packages/business/src/app-db/identity.ts';
 
 const LIMIT = 2 * 1024 * 1024;
@@ -27,13 +27,14 @@ export function isWindowsCopyPlaceholder(file: string, identity: CopyIntent['pla
     sameCopyIdentity(fileIdentityOfStats(info), identity);
 }
 
-/** An old FAT intent owns no entries within its stage. rmdir atomically
- * refuses a nonempty directory, including one populated during recovery. */
+/** A legacy stage on FAT or an unidentified volume has no proof of the
+ * entries it owns. rmdir atomically refuses a nonempty directory, including
+ * one populated during recovery. */
 export async function recoverLegacyFatCopyStage(target: string, directory: string, identity: CopyIntent['stageDirectoryIdentity'],
   assertAllowed: () => void): Promise<'non-fat' | 'cleared' | 'retained'> {
-  const volume = await detectFatProjectVolume(target);
+  const needsAllocatedIdentity = await requiresAllocatedProjectVolumeIdentity(target);
   assertAllowed();
-  if (volume === false) return 'non-fat';
+  if (!needsAllocatedIdentity) return 'non-fat';
   try {
     if (!lstatSync(directory, {throwIfNoEntry: false})) return 'cleared';
     const info = validateProjectCopyStagingDirectory(directory);

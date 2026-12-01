@@ -79,12 +79,14 @@ function failRecovery(store: ProjectStore, receipt: Receipt, failure: RecoveryFa
   writeReceipt(store, {...receipt, failure}, options);
   throw new UnrecoverableProjectOutput(failure);
 }
-function fatOutputVolume(store: ProjectStore): Promise<boolean> {
+function outputNeedsPrivateCopy(store: ProjectStore): Promise<boolean> {
   const known = fatOutputVolumes.get(store);
   if (known) return known;
   const inspection = detectFatProjectVolume(store.projectFile).then(detected => {
-    if (detected === null) throw new AppError('INVALID_MEDIA', '无法确认项目卷的文件系统，请稍后重试。', 409);
-    return detected;
+    // Match requiresAllocatedProjectVolumeIdentity. An unavailable table
+    // selects the safe path for this attempt and may recover on the next.
+    if (detected === null) fatOutputVolumes.delete(store);
+    return detected !== false;
   }).catch(error => {
     fatOutputVolumes.delete(store);
     throw error;
@@ -362,6 +364,9 @@ async function verifiedFinal(store: ProjectStore, receipt: Receipt, options: Pro
   check(); const file = path.join(store.projectDir, receipt.proof.relativePath);
   const identity = receipt.targetIdentity ?? (receipt.mode === 'link' ? receipt.stageIdentity : undefined);
   if (!identity) invalid();
+  if (receipt.privateCopy && receipt.phase === 'copying') {
+    reconcilePrivateMediaLink(store, receipt, file, check);
+  }
   const expectedMtime = mtimeNs ?? (receipt.finalStats ? BigInt(receipt.finalStats.mtimeNs) : undefined);
   const chunkBytes = bytePassChunkSize(options, receipt.proof.sizeBytes);
   const {value, stats} = await verifyStableFile(file, {...receipt.proof, identity, mtimeNs: expectedMtime}, check, 'final-hash', async verification => {
@@ -441,7 +446,7 @@ export async function inspectProjectOutput(store: ProjectStore, input: {owner: P
   if (!visible) return null;
   if (receipt.targetIdentity && !sameOutputIdentity(receipt.targetIdentity, outputFileIdentity(visible)) &&
       receipt.phase !== 'registered' && receipt.proof.targetKind !== 'exports' &&
-      (receipt.privateCopy || await fatOutputVolume(store))) {
+      (receipt.privateCopy || await outputNeedsPrivateCopy(store))) {
     checkReceiptDirectories(store, receipt, options);
     const current = lstatSync(file, {bigint: true, throwIfNoEntry: false});
     if (!current) return null;
@@ -576,6 +581,24 @@ function privateOutputCopyPath(store: ProjectStore, receipt: Receipt): string {
   return path.join(store.projectDir, '.mioon-export-staging',
     receipt.proof.publicationId + '-' + receipt.attempt + '.' + extensions[receipt.proof.mimeType]);
 }
+/** A hard-link install interrupted before unlink may leave both names.
+ * Only the exact pair associated with this private receipt may be collapsed. */
+function reconcilePrivateMediaLink(store: ProjectStore, receipt: Receipt, file: string, check: () => void): void {
+  const final = fileMetadata(file, check);
+  if (final.nlink === 1n) return;
+  const identity = receipt.targetIdentity;
+  if (final.nlink !== 2n || !identity || !sameOutputIdentity(identity, outputFileIdentity(final))) invalid();
+  const candidate = privateOutputCopyPath(store, receipt), directory = path.dirname(candidate);
+  validateManagedDirectory(directory, {root: directory, private: true});
+  const parent = lstatSync(directory, {bigint: true});
+  const staged = lstatSync(candidate, {bigint: true, throwIfNoEntry: false});
+  if (parent.dev !== final.dev || !staged?.isFile() || staged.nlink !== 2n ||
+      !sameOutputIdentity(identity, outputFileIdentity(staged))) invalid();
+  check();
+  removeOwnedOutput(candidate, outputFileIdentity(parent), identity, 2n);
+  const installed = fileMetadata(file, check);
+  if (installed.nlink !== 1n || !sameOutputIdentity(identity, outputFileIdentity(installed))) invalid();
+}
 /** Reconcile an interrupted local install before revalidating render sources.
  * A source may have disappeared while the application was closed. */
 export function reconcileInterruptedExportPublication(store: ProjectStore, owner: ProjectOutputOwner, assetId: string): void {
@@ -615,7 +638,7 @@ async function stagedOutputReference(file: string, proof: ProjectOutputPublicati
   } finally {await source.close();}
 }
 async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage: string, stageInfo: BigIntStats,
-  options: ProjectOutputOptions, register?: RegisterExport, fatMedia = false): Promise<PublishedProjectOutput> {
+  options: ProjectOutputOptions, register?: RegisterExport, privateMedia = false): Promise<PublishedProjectOutput> {
   const {proof} = receipt, file = path.join(store.projectDir, proof.relativePath);
   const workingFile = privateOutputCopyPath(store, receipt), directory = path.dirname(workingFile);
   checkReceiptDirectories(store, receipt, options);
@@ -675,7 +698,7 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
         throw new BytesMismatch('copy-target', 'identity');
       }
       receipt.targetIdentity = candidateIdentity; receipt.mode = 'copy'; receipt.phase = 'copying';
-      if (fatMedia) receipt.privateCopy = true;
+      if (privateMedia) receipt.privateCopy = true;
       writeReceipt(store, receipt, options);
       fault('after_target_identity'); check();
       await copyVerifiedStage(stage, stageInfo, workingFile, target, candidateIdentity, proof, check, () => fault('after_copy_chunk'), chunkBytes);
@@ -769,7 +792,7 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   projectOutputOwnerSchema.parse(input.owner); uuid.parse(input.assetId); if (store.db.isTransaction) throw new TypeError('Output I/O must run outside SQLite transactions');
   fence(store, options);
   let receipt = readReceipt(store, input.owner, input.assetId, options);
-  const fatMedia = input.targetKind !== 'exports' && (receipt?.privateCopy === true || await fatOutputVolume(store));
+  const privateMedia = input.targetKind !== 'exports' && (receipt?.privateCopy === true || await outputNeedsPrivateCopy(store));
   if (input.targetKind !== 'exports') fence(store, options);
   let stageInfo: BigIntStats | undefined;
   if (receipt) {
@@ -829,7 +852,7 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
         }
         catch (error) {
           if (!(error instanceof BytesMismatch) || error.field === 'ctime' || current.phase === 'prepared' || current.phase === 'registered') throw error;
-          if (fatMedia && current.phase === 'copying' && !committedOutput(store, current.proof)) {
+          if (privateMedia && current.phase === 'copying' && !committedOutput(store, current.proof)) {
             // A legacy copy can be incomplete even when its recorded identity
             // still matches. Recover only the exact owned file, then replay.
             check();
@@ -838,7 +861,7 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
           }
         }
       } else if (current.targetIdentity || current.phase === 'prepared' || current.phase === 'registered') {
-        if (fatMedia && current.phase !== 'registered' && !committedOutput(store, current.proof)) {
+        if (privateMedia && current.phase !== 'registered' && !committedOutput(store, current.proof)) {
           failRecovery(store, current, 'target-identity', options);
         }
         invalid();
@@ -847,18 +870,18 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
     }
     if (current.phase === 'registered') invalid();
     const stage = stagePath(store, current);
-    if (fatMedia && !lstatSync(stage, {throwIfNoEntry: false})) failRecovery(store, current, 'stage-identity', options);
+    if (privateMedia && !lstatSync(stage, {throwIfNoEntry: false})) failRecovery(store, current, 'stage-identity', options);
     validateManagedDirectory(path.dirname(stage),{root:store.tempDir,private:true});
     validateManagedFile(stage, {root: store.tempDir, private: true, maxBytes: current.proof.sizeBytes});
     const chunkBytes = bytePassChunkSize(options, current.proof.sizeBytes);
     try {stageInfo = await hashFile(stage, {...current.proof, identity: current.stageIdentity, mtimeNs: stageInfo?.mtimeNs}, check, 'stage-hash', chunkBytes);}
     catch (error) {
-      if (fatMedia && error instanceof BytesMismatch) failRecovery(store, current, 'stage-identity', options);
+      if (privateMedia && error instanceof BytesMismatch) failRecovery(store, current, 'stage-identity', options);
       throw error;
     }
     check();
-    if (current.proof.targetKind === 'exports' || fatMedia) {
-      try {return await copyAndInstallOutput(store, current, stage, stageInfo, options, register, fatMedia);}
+    if (current.proof.targetKind === 'exports' || privateMedia) {
+      try {return await copyAndInstallOutput(store, current, stage, stageInfo, options, register, privateMedia);}
       catch (error) {
         if (!(error instanceof ExportNameOccupied)) throw error;
         receipt = nextAttempt(store, current, input, options, false);

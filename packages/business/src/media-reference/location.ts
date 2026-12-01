@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import {lstat, readFile, realpath} from 'node:fs/promises';
+import {lstat, readFile, realpath, statfs} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import nodePath from 'node:path';
 import {promisify} from 'node:util';
@@ -180,17 +180,33 @@ export async function inspectLocation(file: string, {platform = process.platform
   });
 }
 
-/** FAT volumes can replace the empty-file inode on first allocation. Use the
- * mount table instead of Darwin's boot-dependent statfs type numbers. */
+const darwinType = async (directory: string): Promise<number|null> => {
+  try {return (await statfs(directory)).type || null;}
+  catch {return null;}
+};
+
+/** FAT volumes can replace the empty-file inode on first allocation. On
+ * macOS compare against the APFS startup data volume in this boot, never a
+ * hard-coded type number. Ordinary APFS writes need no subprocess. */
 export async function detectFatProjectVolume(file: string): Promise<boolean | null> {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return false;
-  const {fileSystem, network} = await inspectLocation(file);
-  if (fileSystem === null || network === null) return null;
-  return !network && ['exfat', 'msdos', 'vfat', 'fat', 'fat32'].includes(fileSystem.toLowerCase());
+  const directory = await realOrNull(nodePath.dirname(file));
+  if (directory === null) return null;
+  const macType = process.platform === 'darwin' ? await darwinType(directory) : null;
+  if (macType !== null && macType === await darwinType('/System/Volumes/Data')) return false;
+  const mounts = await readSystemMounts(process.platform);
+  const mount = mounts && mountFor(mounts, directory);
+  if (!mount) return null;
+  // A missing/unparseable external mount row can leave the system root as
+  // the closest parsed ancestor. It does not describe a different FS type.
+  if (process.platform === 'darwin' && (macType === null || macType !== await darwinType(mount.mountPoint))) return null;
+  return !mount.network && ['exfat', 'msdos', 'vfat', 'fat', 'fat32'].includes(mount.fileSystem.toLowerCase());
 }
 
-export async function isFatProjectVolume(file: string): Promise<boolean> {
-  return await detectFatProjectVolume(file) === true;
+/** A missing mount classification carries the same allocation and cleanup
+ * requirements as FAT. Only a known non-FAT volume uses the ordinary path. */
+export async function requiresAllocatedProjectVolumeIdentity(file: string): Promise<boolean> {
+  return (await detectFatProjectVolume(file)) !== false;
 }
 
 export type ProjectFileLocationVerdict =

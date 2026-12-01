@@ -17,14 +17,17 @@ import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
 
-const cases: {point: string; forceCopy: boolean; atomicExport?: true}[]=[
+const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true}[]=[
  {point:'after_intent',forceCopy:false},{point:'after_final',forceCopy:false},
  {point:'after_target_create',forceCopy:true},{point:'after_target_identity',forceCopy:true},{point:'after_copy_chunk',forceCopy:true},
  {point:'after_database_commit',forceCopy:false},{point:'after_registered',forceCopy:false},
  {point:'after_copy_chunk',forceCopy:false,atomicExport:true},{point:'after_final',forceCopy:false,atomicExport:true},
  {point:'after_install',forceCopy:false,atomicExport:true},
+ {point:'after_install',forceCopy:false,unknownMount:true},
 ];
-for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':''}preserves project files and locally registers its exact output once`,async t=>{
+for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':scenario.unknownMount?'with an unknown mount table on APFS ':''}preserves project files and locally registers its exact output once`,{
+ skip: scenario.unknownMount && process.platform!=='darwin' ? 'Requires an APFS host and a macOS mount-table failure' : false,
+},async t=>{
  const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-crash-'));let dispose=()=>{};t.after(()=>{try{dispose();}finally{rmSync(root,{recursive:true,force:true});}});
  const projectDir=path.join(root,'project');mkdirSync(projectDir,{mode:0o755});const projectFile=path.join(projectDir,'movie.mioon'),projectId=createProjectFile(projectFile);
  const locate=()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')});
@@ -33,9 +36,15 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  const bytes=png({extra:[pngChunk('tEXt',Buffer.from('comment\0'+'x'.repeat(150000)))]}),stageFile=path.join(stages,'complete.png');writeFileSync(stageFile,bytes,{mode:0o600});
  const targetKind = scenario.atomicExport ? 'exports' : scenario.forceCopy ? 'generated' : 'assets';
  const publication:ProjectOutputInput={owner:{kind:scenario.atomicExport?'export':scenario.forceCopy?'image':'import',id:randomUUID(),requestId:randomUUID(),inputHash:'a'.repeat(64)},assetId:randomUUID(),stageFile,targetKind,mimeType:'image/png',sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length};
- const child=spawnSync(process.execPath,[fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts',import.meta.url)),JSON.stringify({root,projectFile,publication,...scenario})],{env: testEnv(), stdio:'ignore',timeout:30000});
- assert.equal(child.error,undefined);assert.equal(child.status,null);assert.equal(child.signal,'SIGKILL');
+ const child=spawnSync(process.execPath,[fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts',import.meta.url)),JSON.stringify({root,projectFile,publication,...scenario})],{env: testEnv(), stdio:'pipe',encoding:'utf8',timeout:30000});
+ assert.equal(child.error,undefined);assert.equal(child.status,null, child.stderr);assert.equal(child.signal,'SIGKILL');
  const targetDir=path.join(projectDir,PROJECT_OUTPUT_FOLDERS[targetKind]),prior=readdirSync(targetDir).map(name=>({file:path.join(targetDir,name),bytes:readFileSync(path.join(targetDir,name)),ino:statSync(path.join(targetDir,name),{bigint:true}).ino}));
+ const candidateDir=path.join(projectDir,'.mioon-export-staging');
+ if(scenario.unknownMount){
+  assert.equal(prior.length,1);
+  assert.equal(statSync(prior[0]!.file).nlink,2);
+  assert.equal(readdirSync(candidateDir).length,1);
+ }
  if(scenario.atomicExport){
   assert.deepEqual(prior.map(file=>file.bytes),scenario.point==='after_install'?[bytes]:[]);
   assert.deepEqual(readFileSync(stageFile),bytes);
@@ -54,13 +63,16 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  setProjectOutputPublicationTestHooks(store,{forceCopy:scenario.forceCopy});
  const output=await publishProjectOutput(store,publication,{},scenario.atomicExport?register:undefined);
  if(scenario.atomicExport){
-  const candidateDir=path.join(projectDir,'.mioon-export-staging');
   if(existsSync(candidateDir))assert.deepEqual(readdirSync(candidateDir),[]);
   assert.deepEqual(readdirSync(targetDir),[path.basename(output.relativePath)]);
   if(prior.length)assert.equal(path.join(projectDir,output.relativePath),prior[0]!.file);
  }else{
   for(const old of prior){assert.deepEqual(readFileSync(old.file),old.bytes);assert.equal(statSync(old.file,{bigint:true}).ino,old.ino);}
   if(!committed)store.tx(()=>{assertPublishedProjectOutput(store,output.publication);register(output);});
+ }
+ if(scenario.unknownMount){
+  assert.deepEqual(readdirSync(candidateDir),[]);
+  assert.equal(statSync(path.join(projectDir,output.relativePath)).nlink,1);
  }
  assert.equal(store.list('assets',projectId).length,1);const asset=store.list('assets',projectId)[0];assert.ok(asset&&typeof asset==='object'&&'id' in asset);assert.equal(asset.id,publication.assetId);
  await markProjectOutputRegistered(store,output.publication);assert.equal(existsSync(stageFile),false);
