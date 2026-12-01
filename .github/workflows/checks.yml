@@ -406,6 +406,9 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Set up verified media tools for macOS publication tests
+        uses: ./.github/actions/macos-media-toolchain
+
       - name: Test project publication on macOS FAT disk images
         id: project-volumes
         timeout-minutes: 10
