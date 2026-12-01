@@ -1,3 +1,4 @@
+import {AppError} from '../packages/contracts/src/app-error.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
@@ -1200,13 +1201,14 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
 test('Mio asks before upgrading an existing project, then applies and undoes only the approved edit',
   t => exerciseMioSpeedApproval(t, false));
 
-async function openMioTimingRuntime(store: ProjectStore) {
+async function openMioTimingRuntime(store: ProjectStore, beforeUpgrade?: () => void) {
   const settings = await createTestAgentSettings({persistence: {load: async () => null, save: async () => {}}});
   const services = createServices(store, new Map());
   const journal = createMioJournal(store, mioTestPolicy);
   let upgradeCalls = 0;
   const tools = createAgentTaskTools({store, services, journal, withFormatUpgrade(run) {
     upgradeCalls++;
+    beforeUpgrade?.();
     return run();
   }});
   const authorizations = createTestAuthorizations(store, settings);
@@ -1398,6 +1400,30 @@ test('Mio keeps a locked clock refusal and upgrades an empty project only on app
       assert.equal(fps(), 30);
       assert.equal(edits.projectVersion(), FORMAT6_PROJECT_SCHEMA_VERSION);
     }
+  } finally {await edits.close();}
+});
+
+test('Mio returns the structured backup replay refusal without marking the edit unknown', async t => {
+  const store = fixture(t, {withMioRuntime: true, allowFormatUpgrade: true, emptyTimeline: true});
+  const details = {reason: 'BACKUP_REPLAY_MISMATCH'};
+  const edits = await openMioTimingRuntime(store, () => {
+    throw new AppError('PROJECT_FORMAT_BACKUP_FAILED', '无法核对这次升级留下的备份，请重新发起操作。', 409, details);
+  });
+  try {
+    const {waiting, step, runId} = await edits.submit({kind: 'fps-set', fps: 25});
+    assert.equal(step.status, 'awaiting_approval');
+    await edits.runtime.action(projectId, runId, {action: 'approve', stepId: step.id,
+      expectedRevision: waiting.run.revision, requestId: randomUUID()});
+    const done = await edits.settle(runId);
+    const finished = done.steps.find(item => item.id === step.id);
+    assert.equal(finished?.status, 'failed');
+    assert.equal(finished?.error?.code, 'PROJECT_FORMAT_BACKUP_FAILED');
+    const result = finished?.result as {error: {details: unknown; mutationOutcome: string}; formatUpgrade: {status: string}};
+    assert.deepEqual(result.error.details, details);
+    assert.equal(result.error.mutationOutcome, 'not_applied');
+    assert.equal(result.formatUpgrade.status, 'not_applied');
+    assert.equal(edits.projectVersion(), FORMAT5_PROJECT_SCHEMA_VERSION);
+    assert.deepEqual(done.changes, []);
   } finally {await edits.close();}
 });
 

@@ -1321,7 +1321,7 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
     const saved=journal.step(context.stepId);
     if(saved.status==='completed'&&saved.result!==undefined)return {result:saved.result,changes:[],recorded:true};
    }
-   if(error instanceof AppError&&error.code==='PROJECT_FORMAT_UPGRADE_FAILED')
+   if(error instanceof AppError&&(error.code==='PROJECT_FORMAT_UPGRADE_FAILED'||error.code==='PROJECT_FORMAT_BACKUP_FAILED'))
     throw new MioFormatUpgradeRejection(error.code,error.message,projectResult(error.details),false);
    if(error instanceof AppError&&error.code==='PROJECT_FORMAT_UPGRADE_REQUIRED')
     throw new MioFormatUpgradeRejection(error.code,'项目在确认后有改动，请重新读取后再试。',{},false);
