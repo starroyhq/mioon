@@ -44,7 +44,7 @@ export const projectOutputPublicationReceiptSchema = legacyProjectOutputPublicat
 export const projectOutputRecoverySidecarSchema = z.object({
   version:z.literal(1),
   records:z.array(z.object({digest:z.string().regex(/^[0-9a-f]{64}$/u),...publicationRecoveryFields}).strict()).max(2),
-}).strict();
+}).strict().refine(({records}) => new Set(records.map(record => record.digest)).size === records.length, 'Duplicate publication receipt digest');
 export type ProjectOutputPublicationReceipt = z.infer<typeof projectOutputPublicationReceiptSchema>;
 export const projectOutputPublicationIndexSchema=z.object({version:z.literal(1),projectId:projectIdSchema,assetId:projectIdSchema,owner:projectOutputOwnerSchema,publicationId:projectIdSchema}).strict();
 export type ProjectOutputPublicationIndex=z.infer<typeof projectOutputPublicationIndexSchema>;

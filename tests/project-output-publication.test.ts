@@ -1,7 +1,7 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash,randomUUID} from 'node:crypto';
-import {appendFileSync,chmodSync,closeSync,createReadStream,existsSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmSync,statSync,truncateSync,unlinkSync,utimesSync,writeFileSync,writeSync,type BigIntStats} from 'node:fs';
+import {appendFileSync,chmodSync,closeSync,createReadStream,existsSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmSync,statSync,symlinkSync,truncateSync,unlinkSync,utimesSync,writeFileSync,writeSync,type BigIntStats} from 'node:fs';
 import {open,type FileHandle} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
@@ -571,7 +571,7 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   assert.equal(f.store.list('assets',f.projectId).length,1);
   assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
  });
- for(const state of ['owned', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
+ for(const state of ['owned', 'same-inode-rewrite', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
   const owned = state === 'owned';
   const f=fixture(sub,owned?'assets':'generated',volume.mount);
   let final='',receiptFile='';
@@ -584,7 +584,8 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   }});
   try{await assert.rejects(publishProjectOutput(f.store,f.input),stop);}finally{remove();}
   const receipt=JSON.parse(readFileSync(receiptFile,'utf8')) as Record<string,unknown>;
-  const payload=owned?bytes.subarray(0,65536):bytes;
+  const rewrite = state === 'same-inode-rewrite';
+  const payload=owned || rewrite ? bytes.subarray(0,65536) : bytes;
   const writeLegacyFile=()=>{
    const fd=openSync(final,'wx',0o644);
    try{
@@ -601,15 +602,21 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   // still-open writer, so use the closed file to seed the provably owned case.
   const closed=lstatSync(final,{bigint:true});
   const emptyIdentity=outputFileIdentity(empty), closedIdentity=outputFileIdentity(closed);
-  const targetIdentity=owned?closedIdentity:sameOutputIdentity(emptyIdentity,closedIdentity)
+  const targetIdentity=owned || rewrite ?closedIdentity:sameOutputIdentity(emptyIdentity,closedIdentity)
    ?{...emptyIdentity,ino:String(BigInt(emptyIdentity.ino)-1n)}:emptyIdentity;
   writeFileSync(receiptFile,JSON.stringify({...receipt,phase:'copying',mode:'copy',targetIdentity}));
+  const retained = Buffer.from(payload);
+  if (rewrite) {
+   retained[0] = retained[0]! ^ 0xff;
+   const fd=openSync(final,'r+');
+   try {assert.equal(writeSync(fd,retained,0,retained.length,0),retained.length);fsyncSync(fd);} finally {closeSync(fd);}
+  }
   const beforeRecovery=lstatSync(final,{bigint:true});
   sub.diagnostic(`legacy ${format} file identity ${JSON.stringify({empty:describeOutputStat(empty),written:describeOutputStat(written),
    synced:describeOutputStat(synced),visibleWhileOpen:describeOutputStat(visibleWhileOpen),closed:describeOutputStat(closed),
    receipt:targetIdentity,beforeRecovery:describeOutputStat(beforeRecovery)})}`);
   assert.equal(beforeRecovery.size,BigInt(payload.length));
-  assert.equal(sameOutputIdentity(targetIdentity,outputFileIdentity(beforeRecovery)),owned);
+  assert.equal(sameOutputIdentity(targetIdentity,outputFileIdentity(beforeRecovery)),owned || rewrite);
   if(owned){
    const output=await publishProjectOutput(f.store,f.input);
    assert.equal(output.relativePath,path.relative(f.projectDir,final));
@@ -632,11 +639,51 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
     assert.notEqual(output.relativePath,path.relative(f.projectDir,final));
     assert.deepEqual(readFileSync(path.join(f.projectDir,output.relativePath)),bytes);
     assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+    if (rewrite) {
+     f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+     await markProjectOutputRegistered(f.store, output.publication);
+     assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+    }
    }
    assert.deepEqual(outputFileIdentity(statSync(final,{bigint:true})),identity);
-   assert.deepEqual(readFileSync(final),payload);
+   assert.deepEqual(readFileSync(final),retained);
   }
-  assert.equal(f.store.get('assets',f.input.assetId),null);
+  assert.equal(f.store.list('assets',f.projectId).length,rewrite ? 1 : 0);
+ });
+ for (const damage of ['json','duplicate','oversized','unsafe'] as const) await t.test(`invalid ${damage} sidecar confers no recovery authority`, async sub => {
+  const f = fixture(sub, 'generated', volume.mount);
+  let publicationId = '';
+  const stop = Error('Keep the original primary receipt');
+  const remove = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+   if (point === 'after_intent') {publicationId = proof.publicationId; throw stop;}
+  }});
+  try {await assert.rejects(publishProjectOutput(f.store, f.input), stop);} finally {remove();}
+  const main = path.join(f.store.tempDir, 'publications', publicationId + '.json'), raw = readFileSync(main);
+  const directory = path.join(f.store.tempDir, 'publication-recovery-v1'), file = path.join(directory, publicationId + '.json');
+  const digest = sha(raw), foreign = path.join(f.root, 'foreign.txt');
+  const bad = damage === 'duplicate' ? JSON.stringify({version: 1, records: [{digest, failure: 'target-identity'}, {digest, privateCopy: true}]})
+   : damage === 'oversized' ? 'x'.repeat(4097) : '{bad';
+  if (damage === 'unsafe') {unlinkSync(file);writeFileSync(foreign, bad);symlinkSync(foreign, file);}
+  else writeFileSync(file, bad);
+  assert.equal(await inspectProjectOutput(f.store, f.key()), null);
+  if (damage === 'unsafe') {
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'INVALID_MEDIA', details: {publicationFailure: 'sidecar-unavailable'}});
+   assert.ok(lstatSync(file).isSymbolicLink());
+   assert.equal(readFileSync(foreign, 'utf8'), bad);
+   assert.deepEqual(readFileSync(main), raw);
+   assert.deepEqual(readdirSync(path.join(f.projectDir, '生成')), []);
+  } else {
+   const output = await publishProjectOutput(f.store, f.input);
+   assert.equal(output.publication.publicationId, publicationId);
+   assert.deepEqual(await readPublishedProjectOutput(f.store, f.key(), {maxBytes: bytes.length}), bytes);
+   const quarantined = readdirSync(directory).filter(name => name.startsWith('corrupt-'));
+   assert.equal(quarantined.length, 1);
+   assert.equal(readFileSync(path.join(directory, quarantined[0]!, path.basename(file)), 'utf8'), bad);
+   const receipt = JSON.parse(readFileSync(main, 'utf8'));
+   assert.equal(receipt.privateCopy, undefined);assert.equal(receipt.failure, undefined);
+   f.register(output);await markProjectOutputRegistered(f.store, output.publication);
+   assert.deepEqual(await publishProjectOutput(f.store, f.input), output);
+  }
  });
  await t.test('rollback after private install and before registration',async t=>{
   const f=fixture(t,'generated',volume.mount),published=await publishProjectOutput(f.store,f.input);

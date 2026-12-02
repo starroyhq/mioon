@@ -231,7 +231,7 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
  const volume=await mountProjectVolumeFixture(t,'exFAT');
  if(!volume)return;
  const source=await sourceFile(volume.root),payload=await readFile(source);
- for (const condition of ['available','missing','wrong-size','previously-failed'] as const) await t.test(condition,async()=>{
+ for (const condition of ['available','missing','wrong-size','previously-failed','attempt-limit'] as const) await t.test(condition,async()=>{
   const projectDir=path.join(volume.mount,condition);await mkdir(projectDir);
   const projectFile=path.join(projectDir,'project.mioon');createProjectFile(projectFile);
   const scratch=path.join(volume.root,condition);
@@ -265,6 +265,10 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
    assert.equal(pending.status,'downloading');
    if(condition==='missing')await unlink(legacy.stageFile);
    if(condition==='wrong-size')await writeFile(legacy.stageFile,payload.subarray(0,-1));
+   if(condition==='attempt-limit'){
+    const draft=row(JSON.parse(await readFile(legacy.receiptFile,'utf8')));
+    await writeFile(legacy.receiptFile,JSON.stringify({...draft,attempt:16}));
+   }
    if(condition==='previously-failed'){
     const draft=row(JSON.parse(await readFile(legacy.receiptFile,'utf8')));
     await writeFile(legacy.receiptFile,JSON.stringify({...draft,failure:'target-identity'}));
@@ -289,12 +293,19 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
    }
    worker=startWorker(store,services,providers);await worker.tick();await worker.tick();
    const finished=row(await services.call('job.get',{jobId}));
-   if(condition==='missing'||condition==='wrong-size'){
+   if(condition==='missing'||condition==='wrong-size'||condition==='attempt-limit'){
     assert.equal(finished.status,'failed');
     assert.equal(finished.phase,'output_publication_failed');
     assert.equal(row(finished.error).code,'INVALID_MEDIA');
     assert.equal(row(finished.error).retryable,false);
     assert.equal(store.list('assets').length,0);assert.equal(store.list('versions').length,0);
+    if(condition==='attempt-limit'){
+     assert.match(String(row(finished.error).message),/多次尝试保存/u);
+     assert.equal(finished.nextPollAt,0);
+     assert.deepEqual(await readFile(legacy.stageFile),payload);
+     await worker.tick();
+     assert.deepEqual(await services.call('job.get',{jobId}),finished);
+    }
    }else{
     assert.equal(finished.status,'succeeded',JSON.stringify(finished.error));
     const version=row(store.get('versions',String(finished.versionId))),asset=row(store.get('assets',String(version.assetId)));
@@ -306,7 +317,7 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
     assert.equal(store.list('assets').length,1);assert.equal(store.list('versions').length,1);
    }
    assert.equal(finished.requestId,request.requestId);
-   assert.deepEqual(await services.call('job.reconcile',{jobId}),finished);
+   if(condition!=='attempt-limit')assert.deepEqual(await services.call('job.reconcile',{jobId}),finished);
    assert.deepEqual(calls,{submit:1,poll:1,download:1,reconcile:0});
    assert.equal(row(await services.call('generation.submit',request)).id,jobId);
    legacy.assertOriginalFile();

@@ -16,6 +16,7 @@ import {mediaMtimeMs} from '../packages/business/src/media-reference/fingerprint
 import type {ProjectCopyInput, ProjectCopyResponse, ProjectCopyToInput, ProjectTemplateInput, projectCopySourceSchema} from '../packages/contracts/src/project-copies.ts';
 import type {ProjectTemplateCatalogEntry} from '../apps/server/src/project-host/templates.ts';
 import {ensureProjectRow} from '../apps/server/src/project-host/project-initialization.ts';
+import {projectLocation, serverAppDirectories} from '../apps/server/src/project-host/directories.ts';
 import * as currentPublications from '../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput, ProjectOutputOwner, PublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
 import {registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
@@ -75,6 +76,25 @@ const earlyCopy = (boundary: string) => ['prepared', 'captured', 'copy-build-chu
 const mayEndInterrupted = (item: CopyCase) => earlyCopy(item.boundary) || item.family === 'instantiateTemplate'
   && ['ready', 'records-prepared', 'records-published', 'directory-placeholder'].includes(item.boundary);
 const foreignContents = 'not created by the publisher';
+type LegacyFailure = 'fileIdentity.ino' | 'placeholderIdentity.ino' | 'copy-target/identity' | 'final-hash/identity';
+
+function legacyFailure(error: unknown): LegacyFailure | undefined {
+  const rejected = error as {name?: string; code?: string; details?: {point?: string; field?: string};
+    issues?: {code: string; validation?: string; path: string[]}[]};
+  const issue = rejected.issues?.[0];
+  if (rejected.name === 'ZodError' && rejected.issues?.length === 1 && issue?.code === 'invalid_string' && issue.validation === 'regex') {
+    const field = issue.path.join('.');
+    if (field === 'fileIdentity.ino' || field === 'placeholderIdentity.ino') return field;
+  }
+  if (rejected.code === 'INVALID_MEDIA' && rejected.details?.field === 'identity') {
+    if (rejected.details.point === 'copy-target') return 'copy-target/identity';
+    if (rejected.details.point === 'final-hash') return 'final-hash/identity';
+  }
+}
+
+function usesLegacyFat(release: Release, volume: Volume): boolean {
+  return release.tag === 'v0.5.0' && (volume === 'exFAT' || volume === 'FAT32');
+}
 
 function invokeCopy(server: Server, request: CopyRequest): Promise<ProjectCopyResponse> {
   switch (request.family) {
@@ -135,7 +155,7 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
   return cases;
 }
 
-async function replayCopies(server: Server, volume: Volume, cases: readonly CopyCase[], releaseTag?: string): Promise<Map<string, ProjectCopyResponse>> {
+async function replayCopies(server: Server, cases: readonly CopyCase[], priorFailures?: ReadonlyMap<Family, LegacyFailure>): Promise<Map<string, ProjectCopyResponse>> {
   const completed = new Map<string, ProjectCopyResponse>();
   for (const item of cases) {
     const invoke = () => invokeCopy(server, item);
@@ -150,16 +170,10 @@ async function replayCopies(server: Server, volume: Volume, cases: readonly Copy
       }
       completed.set(item.requestId, response);
     } catch (error) {
-      const rejected = error as {name?: string; code?: string; issues?: {code: string; validation?: string; path: string[]}[]};
-      const issue = rejected.issues?.[0];
-      // v0.5.0 serializes the empty FAT placeholder before its first
-      // allocation. A negative inode fails the old writer's regex. Its
-      // fallback must remove that exact placeholder before returning.
-      const safeFatRefusal = releaseTag === 'v0.5.0' && (volume === 'exFAT' || volume === 'FAT32') && item.family !== 'instantiateTemplate'
-        && ['ready', 'records-prepared', 'records-published'].includes(item.boundary) && rejected.name === 'ZodError'
-        && rejected.issues?.length === 1 && issue?.code === 'invalid_string' && issue.validation === 'regex'
-        && issue.path.length === 2 && issue.path[0] === 'placeholderIdentity' && issue.path[1] === 'ino';
-      const interrupted = mayEndInterrupted(item) && rejected.code === priorInterrupted.code;
+      const rejected = legacyFailure(error);
+      const safeFatRefusal = rejected === 'placeholderIdentity.ino' && priorFailures?.get(item.family) === rejected
+        && ['ready', 'records-prepared', 'records-published'].includes(item.boundary);
+      const interrupted = mayEndInterrupted(item) && (error as {code?: string}).code === priorInterrupted.code;
       if ((!safeFatRefusal && !interrupted) || existsSync(item.projectFile)) throw error;
     }
     if (item.occupant) {
@@ -185,12 +199,52 @@ async function verifyHost(server: Server, projectId: string, token: string): Pro
   finally {server.projectEntries.release({windowId});}
 }
 
+async function pureLegacyCopyBaseline(t: TestContext, startOlder: Start, options: ServerOptions, base: string, targets: string) {
+  const failures = new Map<Family, LegacyFailure>(), projectsDir = path.join(base, 'legacy-projects');
+  mkdirSync(projectsDir);
+  const server = await startOlder({...options, projectsDir, dataDir: path.join(base, 'legacy-app')});
+  let openFailure: LegacyFailure | undefined;
+  try {
+    const health = await server.projectEntries.create({projectFile: path.join(projectsDir, 'Independent.mioon'), name: 'Independent'});
+    await verifyHost(server, health.projectId, options.token!);
+    const source = await server.projectEntries.create({projectFile: path.join(projectsDir, 'Source.mioon'), name: 'Legacy source'});
+    const {source: observed} = await server.projectEntries.observeSource!({projectFile: source.projectFile});
+    assert.ok(observed);
+    const file = path.join(targets, 'LegacyOpen.mioon');
+    try {
+      const created = await server.projectEntries.create({projectFile: file, name: 'Legacy FAT'});
+      await verifyHost(server, created.projectId, options.token!);
+    } catch (error) {
+      if (legacyFailure(error) !== 'fileIdentity.ino') throw error;
+      openFailure = 'fileIdentity.ino';
+      t.diagnostic('Pure v0.5.0 FAT project registry rejects fileIdentity.ino');
+    }
+    for (const family of ['duplicate', 'copyTo'] as const) {
+      const projectFile = path.join(targets, 'Legacy-' + family + '.mioon'), requestId = randomUUID();
+      const request: CopyRequest = family === 'duplicate'
+        ? {family, input: {projectId: source.projectId, projectFile, requestId}}
+        : {family, input: {...observed, projectFile, requestId}};
+      try {await invokeCopy(server, request);}
+      catch (error) {
+        const failure = legacyFailure(error);
+        if (failure !== 'placeholderIdentity.ino') throw error;
+        assert.equal(existsSync(projectFile), false);
+        failures.set(family, failure);
+        t.diagnostic('Pure v0.5.0 ' + family + ' rejects ' + failure);
+      }
+    }
+    await verifyHost(server, health.projectId, options.token!);
+  } finally {await server.close();}
+  return {openFailure, failures};
+}
+
 async function copyRoundTrip(t: TestContext, release: Release, base: string, targets: string, volume: Volume): Promise<void> {
   const loadServer = await release.load('apps/server/src/index.ts') as {startServer: Start};
   const {projectCopyIntentSchema: duplicate} = await release.load('packages/contracts/src/project-copy-records.ts') as {projectCopyIntentSchema: Schema};
   const {projectCopyActionIntentSchema: action} = await release.load('packages/contracts/src/project-copy-action-records.ts') as {projectCopyActionIntentSchema: Schema};
   const token = randomUUID(), options: ServerOptions = {dataDir: path.join(base, 'app'), projectsDir: targets, token, port: 0,
     localDraftChannel: 'development', projectFormatForTest: FORMAT5_PROJECT_SCHEMA_VERSION, comfyModule: 'skip', projectTemplates: [templateFixture(base)]};
+  const baseline = usesLegacyFat(release, volume) ? await pureLegacyCopyBaseline(t, loadServer.startServer, options, base, targets) : undefined;
   const fault = new Map<string, string>();
   const stop = (point: string, input: {requestId: string}) => {
     if (fault.get(input.requestId) === point) throw Error('Synthetic release interruption ' + point);
@@ -198,6 +252,7 @@ async function copyRoundTrip(t: TestContext, release: Release, base: string, tar
   const probe = volume === 'unidentified APFS' ? failProjectMountRead(t) : undefined;
   let current = await startServer({...options, projectCopyBoundaryForTest: stop, projectCopyActionBoundaryForTest: stop});
   const source = await current.projectEntries.create({projectFile: path.join(targets, 'Existing.mioon'), name: 'Existing'});
+  const independent = await current.projectEntries.create({projectFile: path.join(base, 'Other.mioon'), name: 'Other project'});
   let cases: CopyCase[];
   try {
     const {source: observed} = await current.projectEntries.observeSource!({projectFile: source.projectFile});
@@ -208,19 +263,26 @@ async function copyRoundTrip(t: TestContext, release: Release, base: string, tar
   const prior = await loadServer.startServer(options);
   let replayed: Map<string, ProjectCopyResponse>;
   try {
-    await verifyHost(prior, source.projectId, token);
-    replayed = await replayCopies(prior, volume, cases, release.tag);
+    await verifyHost(prior, independent.projectId, token);
+    try {await verifyHost(prior, source.projectId, token);}
+    catch (error) {
+      if (baseline?.openFailure !== 'fileIdentity.ino' || legacyFailure(error) !== baseline.openFailure) throw error;
+      t.diagnostic('Downgraded v0.5.0 reproduces its FAT registry failure and still serves the independent project');
+    }
+    replayed = await replayCopies(prior, cases, baseline?.failures);
+    await verifyHost(prior, independent.projectId, token);
   } finally {await prior.close();}
   current = await startServer(options);
   try {
     await verifyHost(current, source.projectId, token);
-    const resumed = await replayCopies(current, volume, cases);
+    const resumed = await replayCopies(current, cases);
     for (const item of cases) if (!mayEndInterrupted(item)) assert.ok(resumed.has(item.requestId));
     for (const [id, result] of replayed) assert.deepEqual(resumed.get(id), result);
     if (probe) assert.ok(probe.calls > 0);
   } finally {await current.close();}
   assert.deepEqual(readFileSync(source.projectFile), original);
   if (process.platform === 'darwin') await verifyCrashedTemplate(release, options, base, targets, action);
+  if (release.tag === 'v0.5.0') await verifyMovedTemplate(release, options, base, targets, action);
 }
 
 async function verifyCrashedTemplate(release: Release, options: ServerOptions, base: string, targets: string, schema: Schema): Promise<void> {
@@ -278,6 +340,48 @@ async function verifyCrashedTemplate(release: Release, options: ServerOptions, b
   }
 }
 
+async function verifyMovedTemplate(release: Release, options: ServerOptions, base: string, targets: string, schema: Schema): Promise<void> {
+  const parentDir = path.join(targets, 'template-moved'), dataDir = path.join(base, 'moved-app');
+  mkdirSync(parentDir);
+  const isolated = {...options, dataDir};
+  const input = {templateId: 'downgrade-example', templateVersion: 1, name: 'Moved example', parentDir, requestId: randomUUID()};
+  const target = path.join(parentDir, input.name);
+  const child = [
+    'import {startServer} from ' + JSON.stringify(new URL('./helpers/test-server.ts', import.meta.url).href),
+    'import fs from "node:fs"; import path from "node:path"; import {syncBuiltinESMExports} from "node:module";',
+    'const server = await startServer(' + JSON.stringify(isolated) + ')',
+    'const rename = fs.renameSync; const target = ' + JSON.stringify(target),
+    'fs.renameSync = (from, to) => { rename(from, to); if (to === target && path.basename(from).startsWith(".project-copy-")) process.kill(process.pid, "SIGKILL"); };',
+    'syncBuiltinESMExports();',
+    'try { await server.projectEntries.instantiateTemplate(' + JSON.stringify(input) + ') } finally { await server.close() }',
+  ].join('\n');
+  const stopped = spawnSync(process.execPath, ['--input-type=module', '--eval', child], {env: testEnv(), encoding: 'utf8', timeout: 90000});
+  assert.equal(stopped.error, undefined);
+  assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+  const record = path.join(dataDir, 'project-copy-actions', 'project.template.instantiate-' + input.requestId + '.json');
+  const raw = readFileSync(record), intent = JSON.parse(raw.toString('utf8'));
+  assert.deepEqual(raw, Buffer.from(JSON.stringify(schema.parse(intent))));
+  assert.equal(intent.phase, 'captured');
+  assert.equal(intent.stageDirectory, null);
+  const {localDir} = projectLocation(serverAppDirectories(dataDir), intent.projectId);
+  const project = path.join(target, input.name + '.mioon'), asset = path.join(target, 'media', 'scene.png'), history = path.join(localDir, 'history.db');
+  const preserved = [project, asset, history].map(file => ({file, bytes: readFileSync(file), identity: lstatSync(file, {bigint: true})}));
+  assert.deepEqual(preserved[1]!.bytes, bytes);
+  const {startServer: startOlder} = await release.load('apps/server/src/index.ts') as {startServer: Start};
+  for (const launch of [startOlder, startServer]) {
+    const server = await launch(isolated);
+    try {
+      await assert.rejects(server.projectEntries.instantiateTemplate!(input), priorInterrupted);
+      await assert.rejects(server.projectEntries.acquire({projectId: intent.projectId, windowId: randomUUID()}), {code: 'PROJECT_NOT_FOUND'});
+    } finally {await server.close();}
+    for (const {file, bytes: original, identity} of preserved) {
+      const actual = lstatSync(file, {bigint: true});
+      assert.deepEqual([actual.dev, actual.ino, actual.birthtimeNs], [identity.dev, identity.ino, identity.birthtimeNs]);
+      assert.deepEqual(readFileSync(file), original);
+    }
+  }
+}
+
 type PublicationApi = Pick<typeof currentPublications, 'publishProjectOutput' | 'readPublishedProjectOutput' |
   'assertPublishedProjectOutput' | 'markProjectOutputRegistered' | 'setProjectOutputPublicationTestHooks' | 'registerVerifiedProjectOutputs'>;
 type MediaCase = {input: ProjectOutputInput; bytes: Buffer; state: 'intent' | 'copying' | 'prepared' | 'registered'; artifact?: OutputArtifact; priorPath?: string};
@@ -289,7 +393,7 @@ const outputKinds: readonly {kind: ProjectOutputOwner['kind']; target: ProjectOu
   {kind: 'previs', target: 'generated', mime: 'image/png'},
 ];
 
-async function publicationRoundTrip(release: Release, base: string, projectDirectory: string, volume: Volume): Promise<void> {
+async function publicationRoundTrip(t: TestContext, release: Release, base: string, projectDirectory: string, volume: Volume): Promise<void> {
   const prior = await release.load('packages/business/src/project-output-publication.ts') as PublicationApi;
   const {openProjectStore: openOldProject} = await release.load('packages/business/src/project-file/index.ts') as {openProjectStore: typeof openProjectStore};
   const {registerProjectMediaStore: registerOldStore} = await release.load('packages/business/src/project-media-storage.ts') as
@@ -300,6 +404,8 @@ async function publicationRoundTrip(release: Release, base: string, projectDirec
   const {outputArtifactSchema} = await release.load('packages/contracts/src/output-artifact.ts') as {outputArtifactSchema: Schema};
   const {readOutputArtifact: readPriorArtifact} = await release.load('packages/business/src/output-artifact-storage.ts') as
     {readOutputArtifact: typeof import('../packages/business/src/output-artifact-storage.ts').readOutputArtifact};
+  const oldKernel = await release.load('packages/business/src/project-file/index.ts') as
+    {createProjectFile: typeof createProjectFile};
   mkdirSync(projectDirectory);
   const projectFile = path.join(projectDirectory, 'Media.mioon');
   const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
@@ -362,6 +468,46 @@ async function publicationRoundTrip(release: Release, base: string, projectDirec
     assert.deepEqual(raw, Buffer.from(JSON.stringify(indexSchema.parse(JSON.parse(raw.toString('utf8'))))));
   }
   const foreignFiles = new Map<string, {dev: bigint; ino: bigint; bytes: Buffer}>();
+  const baselineResults = new Map<ProjectOutputOwner['kind'], Set<LegacyFailure>>();
+  let baselineStore: ReturnType<typeof openProjectStore> | undefined, releaseBaseline: (() => void) | undefined;
+  const runBaseline = async ({input, bytes: payload}: MediaCase, expected: LegacyFailure): Promise<boolean> => {
+    const observed = baselineResults.get(input.owner.kind) ?? new Set<LegacyFailure>();
+    baselineResults.set(input.owner.kind, observed);
+    if (observed.has(expected)) return true;
+    if (!baselineStore) {
+      const folder = path.join(path.dirname(projectDirectory), 'legacy-media');
+      mkdirSync(folder);
+      const file = path.join(folder, 'Media.mioon');
+      oldKernel.createProjectFile(file, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+      baselineStore = openOldProject({projectFile: file, locate: () => ({
+        localDir: path.join(base, 'legacy-media-local'), cacheDir: path.join(base, 'legacy-media-cache'), tempDir: path.join(base, 'legacy-media-temp'),
+      })});
+      releaseBaseline = registerOldStore(baselineStore);
+      const {ensureProjectRow: oldEnsureProjectRow} = await release.load('apps/server/src/project-host/project-initialization.ts') as
+        {ensureProjectRow: typeof ensureProjectRow};
+      oldEnsureProjectRow(baselineStore, {name: 'Legacy media', description: ''});
+      mkdirSync(path.join(baselineStore.tempDir, 'verified-artifacts'), {mode: 0o700});
+    }
+    // These are independent old-version writes. A driver can expose the new
+    // inode during a write or only after its descriptor closes.
+    for (let sample = 0; sample < 3; sample++) {
+      const stageFile = path.join(baselineStore.tempDir, 'verified-artifacts', randomUUID() + '.stage');
+      writeFileSync(stageFile, payload, {mode: 0o600, flag: 'wx'});
+      const owner = {...input.owner, id: randomUUID(), requestId: randomUUID()}, assetId = randomUUID();
+      try {
+        await prior.publishProjectOutput(baselineStore, {...input, owner, assetId, stageFile, publicationId: randomUUID()});
+      } catch (error) {
+        const failure = legacyFailure(error);
+        if (failure !== 'copy-target/identity' && failure !== 'final-hash/identity') throw error;
+        assert.equal(baselineStore.get('assets', assetId), null);
+        assert.deepEqual(readFileSync(stageFile), payload);
+        if (!observed.has(failure)) t.diagnostic('Pure v0.5.0 ' + owner.kind + ' publication on ' + volume + ' rejects ' + failure);
+        observed.add(failure);
+        if (failure === expected) return true;
+      }
+    }
+    return false;
+  };
   const old = openOldProject(open), releaseOld = registerOldStore(old);
   try {
     for (const scenario of cases) {
@@ -386,17 +532,20 @@ async function publicationRoundTrip(release: Release, base: string, projectDirec
       } catch (error) {
         // v0.5.0 does not know FAT first allocation changes an inode. The
         // new version must resume that original request using its sealed bytes.
-        const value = error as {code?: string; details?: {point?: string; field?: string}};
-        if (release.tag !== 'v0.5.0' || !['exFAT', 'FAT32'].includes(volume) || state === 'prepared' || state === 'registered' || input.targetKind === 'exports'
-          || value.code !== 'INVALID_MEDIA' || value.details?.point !== 'copy-target' || value.details.field !== 'identity') throw error;
+        const failure = legacyFailure(error);
+        if (!usesLegacyFat(release, volume) || (state !== 'intent' && state !== 'copying') || input.targetKind === 'exports' ||
+          (failure !== 'copy-target/identity' && failure !== 'final-hash/identity') || !await runBaseline(scenario, failure)) throw error;
+        assert.equal(old.get('assets', input.assetId), null);
+        assert.deepEqual(readFileSync(input.stageFile), payload);
         const residue = readReleaseReceipt(ledger, input.publicationId!, receiptSchema);
         const file = path.join(old.projectDir, residue.proof.relativePath), info = lstatSync(file, {bigint: true});
-        const partial = readFileSync(file);
-        assert.ok(partial.length < payload.length, 'the old FAT copy stopped before publishing all verified bytes');
-        foreignFiles.set(file, {dev: info.dev, ino: info.ino, bytes: partial});
+        const leftover = readFileSync(file);
+        assert.deepEqual(leftover, payload.subarray(0, leftover.length));
+        assert.ok(leftover.length < payload.length || failure === 'final-hash/identity');
+        foreignFiles.set(file, {dev: info.dev, ino: info.ino, bytes: leftover});
       }
     }
-  } finally {releaseOld(); old.close();}
+  } finally {releaseBaseline?.(); baselineStore?.close(); releaseOld(); old.close();}
 
   const reopened = openProjectStore(open), releaseNew = registerProjectMediaStore(reopened);
   try {
@@ -457,6 +606,6 @@ test('persisted projects and publications survive a round trip through the last 
     const projects = mounted?.mount ?? targets;
     mkdirSync(projects, {recursive: true});
     await copyRoundTrip(sub, release, base, projects, volume);
-    await publicationRoundTrip(release, base, path.join(projects, 'media-project'), volume);
+    await publicationRoundTrip(sub, release, base, path.join(projects, 'media-project'), volume);
   });
 });

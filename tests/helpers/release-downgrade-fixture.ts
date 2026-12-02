@@ -3,6 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync} from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
+import {testEnv} from './test-env.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
 interface Manifest {
@@ -45,14 +46,14 @@ function linkDependencies(source: string): void {
 export function prepareDowngradeRelease(root: string) {
   // A release-ref build must exercise its predecessor even if HEAD is tagged.
   const tag = execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
-    '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8'}).trim();
+    '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
   assert.match(tag, /^v\d+\.\d+\.\d+$/u);
-  const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8'}).trim();
+  const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();
   const source = path.join(root, 'release'), archive = path.join(root, 'release.tar');
   mkdirSync(source, {mode: 0o700});
   execFileSync('git', ['-C', repository, 'archive', '--format=tar', '--output', archive, revision, '--',
-    'package.json', 'apps/server', 'packages']);
-  execFileSync('tar', ['-xf', archive, '-C', source]);
+    'package.json', 'apps/server', 'packages'], {env: testEnv()});
+  execFileSync('tar', ['-xf', archive, '-C', source], {env: testEnv()});
   rmSync(archive);
   assert.equal('v' + manifest(source).version, tag);
   linkDependencies(source);

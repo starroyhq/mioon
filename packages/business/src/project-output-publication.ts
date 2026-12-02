@@ -1,12 +1,12 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
-import {constants, lstatSync, openSync, fstatSync, closeSync, fsyncSync, realpathSync, mkdirSync, unlinkSync, linkSync, renameSync, statfsSync} from 'node:fs';
+import {accessSync, constants, lstatSync, openSync, fstatSync, closeSync, fsyncSync, realpathSync, mkdirSync, unlinkSync, linkSync, renameSync, statfsSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import {open, link} from 'node:fs/promises';
 import type {FileHandle} from 'node:fs/promises';
 import path from 'node:path';
 import {AppError} from '../../contracts/src/app-error.ts';
-import {ensurePrivateDirectory, validateManagedDirectory, validateManagedFile, readPrivateFile, writePrivateFileAtomic,getWindowsManagedFileIO,PrivateStorageError} from '../../contracts/src/private-storage.ts';
+import {createPrivateTemporaryDirectory,ensurePrivateDirectory,validateManagedDirectory,validateManagedFile,readPrivateFile,writePrivateFileAtomic,getWindowsManagedFileIO,PrivateStorageError} from '../../contracts/src/private-storage.ts';
 import type {MediaReference} from '../../contracts/src/media-reference.ts';
 import {PROJECT_OUTPUT_FOLDERS, projectOutputOwnerSchema, projectOutputPublicationProofSchema, projectOutputPublicationReceiptSchema as receiptSchema, legacyProjectOutputPublicationReceiptSchema as legacyReceiptSchema, projectOutputRecoverySidecarSchema as recoverySidecarSchema, projectOutputPublicationIndexSchema as indexSchema} from '../../contracts/src/project-output-publication.ts';
 import type {ProjectOutputOwner, ProjectOutputPublicationProof, ProjectOutputPublicationReceipt as Receipt, ProjectOutputPublicationIndex} from '../../contracts/src/project-output-publication.ts';
@@ -66,10 +66,15 @@ export function setProjectOutputPublicationTestHooks(store: ProjectStore, hooks:
 function invalid(): never {throw new AppError('INVALID_MEDIA', '本地产物或发布回执无法验证', 409);}
 type RecoveryFailure = NonNullable<Receipt['failure']>;
 class UnrecoverableProjectOutput extends AppError {
-  constructor(failure: RecoveryFailure) {
-    super('INVALID_MEDIA', failure === 'stage-identity'
-      ? '无法核对原任务的完整暂存文件。已有文件已保留，此任务无法恢复。'
-      : '原任务留下的文件身份不符，已保留文件并停止发布。', 409, {publicationFailure: failure});
+  constructor(failure: RecoveryFailure | 'attempt-limit' | 'sidecar-unavailable') {
+    const messages = {
+      'stage-identity': '无法核对原任务的完整暂存文件。已有文件已保留，此任务无法恢复。',
+      'target-identity': '原任务留下的文件身份不符，已保留文件并停止发布。',
+      'candidate-identity': '原任务留下的文件身份不符，已保留文件并停止发布。',
+      'attempt-limit': '多次尝试保存时文件名都被占用，已保留原任务的暂存文件。',
+      'sidecar-unavailable': '无法安全写入发布恢复记录，已保留现有文件。',
+    };
+    super('INVALID_MEDIA', messages[failure], 409, {publicationFailure: failure});
   }
 }
 export const isUnrecoverableProjectOutput = (error: unknown): error is AppError => error instanceof UnrecoverableProjectOutput;
@@ -159,28 +164,71 @@ function receiptDigest(raw: Buffer | string): string {
 function recoverySidecar(store: ProjectStore, publicationId: string): string {
   return path.join(store.tempDir, 'publication-recovery-v1', publicationId + '.json');
 }
+function isSidecarAccessDenied(file: string): boolean {
+  try {accessSync(file, constants.R_OK); return false;}
+  catch (error) {return record(error) && ['EACCES', 'EPERM', 'ELOOP', 'ENOTDIR'].includes(String(error.code));}
+}
 function readRecoverySidecar(store: ProjectStore, file: string) {
-  const saved = readPrivateFile(file, {root: store.tempDir, maxBytes: 4096, allowMissing: true, encoding: 'utf8'});
-  if (saved === null) return null;
-  try {return recoverySidecarSchema.safeParse(JSON.parse(String(saved)));}
-  catch {return {success: false as const};}
+  try {
+    const saved = readPrivateFile(file, {root: store.tempDir, maxBytes: 4096, allowMissing: true, encoding: 'utf8'});
+    if (saved === null) return {kind: 'missing' as const};
+    let json: unknown;
+    try {json = JSON.parse(String(saved));} catch {return {kind: 'invalid' as const};}
+    const parsed = recoverySidecarSchema.safeParse(json);
+    return parsed.success ? {kind: 'valid' as const, data: parsed.data} : {kind: 'invalid' as const};
+  } catch (error) {
+    if (!(error instanceof PrivateStorageError)) throw error;
+    if (error.reason === 'SIZE_LIMIT') return {kind: 'invalid' as const};
+    const refusal = error.reason === 'IO_ERROR' && isSidecarAccessDenied(file)
+      ? new UnrecoverableProjectOutput('sidecar-unavailable') : error;
+    return {kind: 'unavailable' as const, error: refusal};
+  }
+}
+function quarantineRecoverySidecar(store: ProjectStore, file: string): void {
+  const options = {root: store.tempDir, private: true};
+  const expected = validateManagedFile(file, options)!;
+  if (readRecoverySidecar(store, file).kind !== 'invalid') {
+    throw new PrivateStorageError('FILE_CHANGED', 'Publication recovery record changed before quarantine.');
+  }
+  const directory = path.dirname(file);
+  const saved = path.join(createPrivateTemporaryDirectory(directory, 'corrupt-'), path.basename(file));
+  if (process.platform === 'win32') {
+    getWindowsManagedFileIO().renameNoReplace(file, saved, {root: store.tempDir, expected});
+  } else {
+    const current = validateManagedFile(file, options)!;
+    if (expected.dev !== current.dev || expected.ino !== current.ino || expected.birthtimeMs !== current.birthtimeMs ||
+        expected.ctimeMs !== current.ctimeMs || expected.size !== current.size) {
+      throw new UnrecoverableProjectOutput('sidecar-unavailable');
+    }
+    renameSync(file, saved);
+  }
+  syncDirectory(path.dirname(saved)); syncDirectory(directory);
 }
 function writeRecoverySidecar(store: ProjectStore, receipt: Receipt, file: string, raw: string): void {
   const {privateCopy, failure} = receipt;
   if (!privateCopy && !failure) return;
   const destination = recoverySidecar(store, receipt.proof.publicationId), directory = path.dirname(destination);
-  ensurePrivateDirectory(directory, {create: true});
   const previous = readPrivateFile(file, {root: store.tempDir, maxBytes: 32768, allowMissing: true});
   const saved = readRecoverySidecar(store, destination);
-  if (saved && !saved.success) invalid();
   const digest = receiptDigest(raw);
   const previousDigest = previous === null ? null : receiptDigest(previous);
   // Keep proof for both sides of the write until the primary is durable. An
   // old writer that advances the primary cannot pick up another phase's proof.
-  const records = (saved?.data.records ?? []).filter(item => item.digest !== digest && item.digest === previousDigest);
+  const records = saved.kind === 'valid' ? saved.data.records.filter(item => item.digest !== digest && item.digest === previousDigest) : [];
   records.push({digest, privateCopy, failure});
-  writePrivateFileAtomic(destination, JSON.stringify({version: 1, records}), {root: store.tempDir, maxBytes: 4096});
-  syncDirectory(directory); syncDirectory(store.tempDir);
+  try {
+    if (saved.kind === 'unavailable') throw saved.error;
+    ensurePrivateDirectory(directory, {create: true});
+    if (saved.kind === 'invalid') quarantineRecoverySidecar(store, destination);
+    writePrivateFileAtomic(destination, JSON.stringify({version: 1, records}),
+      {root: store.tempDir, maxBytes: 4096, replace: saved.kind === 'valid'});
+    syncDirectory(directory); syncDirectory(store.tempDir);
+  } catch (error) {
+    if (error instanceof PrivateStorageError && !['IO_ERROR', 'FILE_CHANGED', 'ALREADY_EXISTS', 'MISSING'].includes(error.reason)) {
+      throw new UnrecoverableProjectOutput('sidecar-unavailable');
+    }
+    throw error;
+  }
 }
 function writeReceipt(store: ProjectStore, receipt: Receipt, options: ProjectOutputOptions): void {
   fence(store, options); const {directory} = roots(store, options, true);
@@ -208,7 +256,7 @@ function readReceipt(store: ProjectStore, owner: ProjectOutputOwner, assetId: st
   if (receipt.proof.publicationId !== index.publicationId || receipt.proof.projectId !== store.projectId || receipt.proof.assetId !== assetId || !sameOwner(receipt.proof.owner, owner)) conflict();
   if (!receipt.privateCopy && !receipt.failure) {
     const sidecar = readRecoverySidecar(store, recoverySidecar(store, index.publicationId));
-    if (sidecar?.success) {
+    if (sidecar.kind === 'valid') {
       const extra = sidecar.data.records.find(item => item.digest === receiptDigest(saved));
       if (extra?.privateCopy) receipt.privateCopy = true;
       if (extra?.failure) receipt.failure = extra.failure;
@@ -311,25 +359,31 @@ async function verifyStableFile<T>(file: string, expected: ExpectedOutputFile, c
     }
   }
 }
-async function readVerifiedBytes(file: string, expected: ExpectedOutputBytes, check: CheckOutput,
-  verification: FileVerification, point: VerificationPoint, {bytes, chunkBytes = defaultChunkBytes}: {bytes?: Buffer; chunkBytes?: number} = {}): Promise<void> {
+async function hashVerifiedPrefix(file: string, sizeBytes: number, check: CheckOutput,
+  verification: FileVerification, point: VerificationPoint, {bytes, chunkBytes = defaultChunkBytes}: {bytes?: Buffer; chunkBytes?: number} = {}): Promise<string> {
   check(); const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     check(); verification.observe(await handle.stat({bigint: true}), point);
     const hash = createHash('sha256'), buffer = bytes ?? Buffer.alloc(chunkBytes);
     let offset = 0;
-    while (offset < expected.sizeBytes) {
+    while (offset < sizeBytes) {
       verification.current(point, 'chunk');
       const start = bytes ? offset : 0;
-      const {bytesRead} = await handle.read(buffer, start, Math.min(chunkBytes, expected.sizeBytes - offset), offset);
+      const {bytesRead} = await handle.read(buffer, start, Math.min(chunkBytes, sizeBytes - offset), offset);
       check('chunk');
       if (!bytesRead) throw new BytesMismatch(point, 'size');
       hash.update(buffer.subarray(start, start + bytesRead)); offset += bytesRead;
     }
     verification.observe(await handle.stat({bigint: true}), point);
     verification.current(point);
-    if (hash.digest('hex') !== expected.sha256) throw new BytesMismatch(point, 'hash');
+    return hash.digest('hex');
   } finally {await handle.close();}
+}
+async function readVerifiedBytes(file: string, expected: ExpectedOutputBytes, check: CheckOutput,
+  verification: FileVerification, point: VerificationPoint, options?: {bytes?: Buffer; chunkBytes?: number}): Promise<void> {
+  if (await hashVerifiedPrefix(file, expected.sizeBytes, check, verification, point, options) !== expected.sha256) {
+    throw new BytesMismatch(point, 'hash');
+  }
 }
 async function syncVerifiedFile(file: string, check: () => void, verification: FileVerification, point: VerificationPoint): Promise<void> {
   check(); const handle = await open(file, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -543,8 +597,11 @@ export async function readPublishedProjectOutput(store: ProjectStore, input: {ow
     throw error;
   }
 }
+function assertAttemptsRemain(receipt: Receipt): void {
+  if (receipt.attempt >= 16 || receipt.abandoned.length >= 16) throw new UnrecoverableProjectOutput('attempt-limit');
+}
 function nextAttempt(store: ProjectStore, receipt: Receipt, input: ProjectOutputInput, options: ProjectOutputOptions, abandon = true): Receipt {
-  if (receipt.attempt >= 16 || receipt.abandoned.length >= 16) throw new AppError('INVALID_MEDIA', '本地产物发布重试已达上限，请检查项目目录', 409);
+  assertAttemptsRemain(receipt);
   const abandoned = abandon ? [...receipt.abandoned, receipt.proof.relativePath] : receipt.abandoned;
   const relativePath = nextOutputPath(store, input, receipt.proof.publicationId, receipt.attempt + 1, abandoned);
   const result: Receipt = {...receipt, proof: {...receipt.proof, relativePath},
@@ -553,17 +610,43 @@ function nextAttempt(store: ProjectStore, receipt: Receipt, input: ProjectOutput
   writeReceipt(store, result, options); return result;
 }
 /** Rollback uses filesystem proof even when the job's authority was revoked. */
-function removeOwnedOutput(file: string, directoryIdentity: OutputFileIdentity, identity: OutputFileIdentity, maxLinks: bigint): void {
+function removeOwnedOutput(file: string, directoryIdentity: OutputFileIdentity, identity: OutputFileIdentity, maxLinks: bigint, verified?: BigIntStats): void {
   const directory = path.dirname(file);
   const parent = lstatSync(directory, {bigint: true, throwIfNoEntry: false});
   if (!parent?.isDirectory() || !sameOutputIdentity(directoryIdentity, outputFileIdentity(parent)) || realpathSync(directory) !== directory) invalid();
   const current = lstatSync(file, {bigint: true, throwIfNoEntry: false});
   if (!current) return;
+  if (verified && (!sameOutputIdentity(identity, outputFileIdentity(current)) || current.nlink !== verified.nlink ||
+      current.size !== verified.size || current.mtimeNs !== verified.mtimeNs || current.ctimeNs !== verified.ctimeNs)) {
+    throw new BytesMismatch('copy-target', 'ctime');
+  }
   if (!current.isFile() || current.nlink < 1n || current.nlink > maxLinks ||
       !sameOutputIdentity(identity, outputFileIdentity(current)) ||
       isProjectFileHeld(identity) || isAppLibraryHeld(identity)) invalid();
   unlinkSync(file);
   syncDirectory(directory);
+}
+async function reclaimLegacyOutputPrefix(stage: string, stageInfo: BigIntStats, file: string, target: BigIntStats, receipt: Receipt,
+  check: CheckOutput, options: ProjectOutputOptions): Promise<boolean> {
+  if (!target.isFile() || target.nlink !== 1n || target.size > stageInfo.size) return false;
+  const length = Number(target.size), chunkBytes = bytePassChunkSize(options, receipt.proof.sizeBytes);
+  try {
+    const source = await verifyStableFile(stage, pinnedFile(receipt.proof, stageInfo), check, 'stage-hash', async verification => {
+      if (verification.current('stage-hash').ctimeNs !== stageInfo.ctimeNs) throw new BytesMismatch('stage-hash', 'ctime');
+      return hashVerifiedPrefix(stage, length, check, verification, 'stage-hash', {chunkBytes});
+    });
+    const candidate = await verifyStableFile(file, pinnedFile({...receipt.proof, sizeBytes: length}, target), check, 'copy-target',
+      verification => hashVerifiedPrefix(file, length, check, verification, 'copy-target', {chunkBytes}));
+    if (source.value !== candidate.value) return false;
+    const currentStage = fileMetadata(stage, check);
+    assertFileFacts(currentStage, pinnedFile(receipt.proof, stageInfo), 'stage-hash');
+    if (currentStage.ctimeNs !== stageInfo.ctimeNs) return false;
+    removeOwnedOutput(file, receipt.directoryIdentity, outputFileIdentity(target), 1n, candidate.stats);
+    return true;
+  } catch (error) {
+    if (error instanceof BytesMismatch) return false;
+    throw error;
+  }
 }
 function committedOutput(store: ProjectStore, proof: ProjectOutputPublicationProof): boolean {
   const asset: unknown = store.get('assets', proof.assetId);
@@ -584,6 +667,7 @@ async function needsNewOutputName(store: ProjectStore, receipt: Receipt, visible
     if (!visible || !receipt.targetIdentity || sameOutputIdentity(receipt.targetIdentity, outputFileIdentity(visible)) ||
         !unregisteredOutput(store, receipt)) return false;
   }
+  assertAttemptsRemain(receipt);
   await verifiedRecoveryStage(store, receipt, options);
   return true;
 }
@@ -882,6 +966,7 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
     checkReceiptDirectories(store, receipt, options);
     if (receipt.failure) {
       if (!unregisteredOutput(store, receipt)) assertRecoverableReceipt(receipt);
+      assertAttemptsRemain(receipt);
       stageInfo = await verifiedRecoveryStage(store, receipt, options);
       receipt = nextAttempt(store, receipt, input, options);
     }
@@ -940,16 +1025,15 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
         catch (error) {
           if (!(error instanceof BytesMismatch) || error.field === 'ctime' || current.phase === 'prepared' || current.phase === 'registered') throw error;
           if (privateMedia && current.phase === 'copying' && !committedOutput(store, current.proof)) {
-            // A legacy copy can be incomplete even when its recorded identity
-            // still matches. Recover only the exact owned file, then replay.
+            // A matching inode proves the old name, not the file's current
+            // contents. Only reclaim bytes still consistent with our copy.
             stageInfo = await verifiedRecoveryStage(store, current, options);
-            check();
-            removeOwnedOutput(file, current.directoryIdentity, identity, 1n);
-            continue;
+            if (await reclaimLegacyOutputPrefix(stagePath(store, current), stageInfo, file, existing, current, check, options)) continue;
           }
         }
       } else if (current.targetIdentity || current.phase === 'prepared' || current.phase === 'registered') {
         if (unregisteredOutput(store, current)) {
+          assertAttemptsRemain(current);
           stageInfo = await verifiedRecoveryStage(store, current, options);
           receipt = nextAttempt(store, current, input, options);
           continue;

@@ -348,10 +348,44 @@ test('cancellation while another task owns the worker removes only the undispatc
   assert.equal((await f.get(second.id)).state, 'cancelled_before_dispatch'); assert.equal(f.calls, 1); assert.equal(count(f.store.db, 'assets'), 1);
 });
 
-for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 'receipt-identity', 'receipt-path', 'oversized-receipt'])
+test('an unregistered image with an intact stage completes once under a new name after its target is replaced', async t => {
+  const f = await fixture(t), input = f.input();
+  f.setFault(label => {if (label === 'after_media_publication') throw Error('synthetic result pause');});
+  const ack = await f.call('image.generate', input), paused = await state(f, ack.id, 'local_result_error');
+  f.setFault(() => {});
+  const stage = imageReceiptSchema.parse(JSON.parse(String(f.row(ack.id)?.stagedReceipt)));
+  const directory = path.join(f.root, '生成'), [name] = readdirSync(directory);
+  assert.ok(name);
+  const target = path.join(directory, name), original = target + '.original';
+  renameSync(target, original);
+  const foreignBytes = Buffer.from('Synthetic unrelated file');
+  writeFileSync(target, foreignBytes, {flag: 'wx', mode: 0o600});
+  const foreign = lstatSync(target, {bigint: true});
+  const request = f.recovery(paused), accepted = await f.call('image.task.recoverResult', request);
+  assert.equal(accepted.state, 'persisting');
+  await state(f, ack.id, 'succeeded');
+  const asset = f.store.db.prepare('SELECT data FROM assets WHERE id=?').get(stage.assetId);
+  assert.ok(asset);
+  const reference = mediaReferenceSchema.parse(JSON.parse(String(asset.data)).reference);
+  assert.equal(reference.pathForm, 'relative');
+  const file = path.join(f.root, reference.path);
+  assert.notEqual(file, target);
+  assert.deepEqual(readFileSync(file), await png());
+  const retained = lstatSync(target, {bigint: true});
+  assert.deepEqual([retained.dev, retained.ino, retained.birthtimeNs], [foreign.dev, foreign.ino, foreign.birthtimeNs]);
+  assert.deepEqual(readFileSync(target), foreignBytes);
+  assert.deepEqual(readFileSync(original), await png());
+  assert.deepEqual(await f.call('image.task.recoverResult', request), accepted);
+  assert.deepEqual(await f.call('image.generate', input), ack);
+  assert.equal(count(f.store.db, 'assets'), 1);
+  assert.equal(count(f.store.db, 'image_versions'), 1);
+  assert.equal(f.calls, 1);
+});
+
+for (const variant of ['staged-symlink', 'directory-symlink', 'receipt-identity', 'receipt-path', 'oversized-receipt'])
   test(`local recovery rejects ${variant}, retains evidence and does not delete foreign bytes`, async t => {
     const f = await fixture(t);
-    f.setFault(label => {if (label === (variant === 'final-conflict' ? 'after_media_publication' : 'after_result_receipt')) throw Error('synthetic result pause');});
+    f.setFault(label => {if (label === 'after_result_receipt') throw Error('synthetic result pause');});
     const ack = await f.call('image.generate', f.input()), local = await state(f, ack.id, 'local_result_error'); f.setFault(() => {});
     const row = f.row(ack.id), receipt = JSON.parse((row)!.stagedReceipt as string), directory = path.join(f.root,'.mioon-store','tmp','image-staging');
     const external = mkdtempSync(path.join(tmpdir(), 'mioon-image-foreign-')); t.after(() => rmSync(external, {recursive: true, force: true}));
@@ -359,8 +393,6 @@ for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 
     writeFileSync(foreign, foreignBytes, {mode: 0o600});
     if (variant === 'staged-symlink') {unlinkSync(path.join(directory, `${ack.id}.png`)); symlinkSync(foreign, path.join(directory, `${ack.id}.png`));}
     if (variant === 'directory-symlink') {renameSync(directory, path.join(f.root, 'original-image-staging')); symlinkSync(external, directory);}
-    let finalFile: string | undefined;
-    if (variant === 'final-conflict') {const names=readdirSync(path.join(f.root,'生成'));assert.equal(names.length,1);finalFile=path.join(f.root,'生成',names[0]!);renameSync(finalFile,finalFile+'.original');writeFileSync(finalFile,foreignBytes,{mode:0o600});}
     if (variant.startsWith('receipt-') || variant === 'oversized-receipt') {
       f.store.db.exec('PRAGMA ignore_check_constraints=ON; DROP TRIGGER immutable_image_task_identity; DROP TRIGGER image_task_state_transitions;');
       const bad = variant === 'receipt-identity' ? {...receipt, projectId: f.other.id} : variant === 'receipt-path' ? {...receipt, assetId: '../foreign'} : {...receipt, private: 'PRIVATE_SENTINEL'.repeat(400)};
@@ -376,7 +408,6 @@ for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 
     assert.equal(count(f.store.db, 'assets'), 0); assert.equal(count(f.store.db, 'image_versions'), 0);
     if (variant === 'staged-symlink') assert.equal(lstatSync(path.join(directory, `${ack.id}.png`)).isSymbolicLink(), true);
     if (variant === 'directory-symlink') assert.equal(lstatSync(directory).isSymbolicLink(), true);
-    if (variant === 'final-conflict') assert.deepEqual(readFileSync(finalFile!), foreignBytes);
   });
 
 function childEnvironment() {
