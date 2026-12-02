@@ -234,7 +234,7 @@ test('unregistered prepared receipts are not treated as complete even when their
   await assert.rejects(readProjectUnpublishedMediaSnapshot(f.store, options), invalid);
 });
 
-test('a v0.5.0 exFAT import residue refuses repeated publication without registering or replacing the file', {timeout: 120_000}, async t => {
+for (const hasStage of [true, false]) test(`a v0.5.0 exFAT import residue stays untouched ${hasStage ? 'while the original upload is registered' : 'when its sealed stage is missing'}`, {timeout: 120_000}, async t => {
   const volume = await mountProjectVolumeFixture(t, 'exFAT');
   if (!volume) return;
   const f = fixture(t, volume.mount), {importer} = runtime(f), bytes = png();
@@ -261,15 +261,25 @@ test('a v0.5.0 exFAT import residue refuses repeated publication without registe
       mimeType: 'image/png', sha256: digest(bytes), sizeBytes: bytes.length, displayName: upload.name}), stop);
   } finally {clear();}
   assert.ok(legacy);
-  legacy.assertRetained(false);
-  for (let replay = 0; replay < 2; replay++) {
-    await assert.rejects(importer(upload), {code: 'INVALID_MEDIA', status: 409,
-      message: /原任务留下的文件身份不符.*已保留文件/u, details: {publicationFailure: 'target-identity'}});
-    assert.deepEqual(readFileSync(importReceipt), originalImportReceipt);
-    assert.deepEqual(readFileSync(stageFile), bytes);
-    assert.equal(f.store.list('assets', f.store.projectId).length, 0);
-    legacy.assertRetained();
+  legacy.assertRetained();
+  if (hasStage) {
+    const result = await importer(upload) as {id: string};
+    assert.equal(result.id, intent.assetId);
+    assert.deepEqual(await importer(upload), result);
+    assert.equal(f.store.list('assets', f.store.projectId).length, 1);
+    const saved = JSON.parse(readFileSync(legacy.receiptFile, 'utf8'));
+    assert.equal(saved.attempt, 2);
+    assert.deepEqual(readFileSync(path.join(f.projectDir, saved.proof.relativePath)), bytes);
+  } else {
+    unlinkSync(stageFile);
+    for (let replay = 0; replay < 2; replay++) {
+      await assert.rejects(importer(upload), {code: 'INVALID_MEDIA', status: 409, details: {publicationFailure: 'stage-identity'}});
+      assert.deepEqual(readFileSync(importReceipt), originalImportReceipt);
+      assert.equal(f.store.list('assets', f.store.projectId).length, 0);
+      legacy.assertRetained();
+    }
   }
+  legacy.assertOriginalFile();
 });
 
 for (const format of ['host volume', 'exFAT'] as const) test(`a substituted proof on ${format} cannot roll back another upload`, async t => {
@@ -295,7 +305,7 @@ for (const format of ['host volume', 'exFAT'] as const) test(`a substituted proo
     const saved = readFileSync(publicationReceipt);
     const content = JSON.parse(saved.toString('utf8')) as {phase: string;privateCopy?: boolean};
     assert.equal(content.phase, 'prepared');
-    assert.equal(content.privateCopy, volume ? true : undefined);
+    assert.equal(content.privateCopy, undefined);
 
     // The mismatching record has a real proof but no valid asset metadata.
     // A rollback must never follow that proof into the other request.

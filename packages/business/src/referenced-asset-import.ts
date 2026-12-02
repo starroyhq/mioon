@@ -5,7 +5,7 @@ import path from 'node:path';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {assetImportSchema, assetMediaRecordSchema, toAssetMediaDto} from '../../contracts/src/asset-media.ts';
 import {projectOutputPublicationProofSchema} from '../../contracts/src/project-output-publication.ts';
-import {publishProjectOutput,inspectProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,registerVerifiedProjectOutputs,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {publishProjectOutput,inspectProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,registerVerifiedProjectOutputs,discardUnregisteredFatOutput,needsProjectOutputPreparationReplay} from './project-output-publication.ts';
 import type {PublishedProjectOutput,ProjectOutputOwner,ProjectOutputPublicationProof} from './project-output-publication.ts';
 import {projectMediaPath} from '../../contracts/src/project-file.ts';
 import {ensurePrivateDirectory, readPrivateFile, writePrivateFileAtomic} from '../../contracts/src/private-storage.ts';
@@ -93,9 +93,9 @@ export function createReferencedAssetImportHandler(store: ProjectStore, options:
     const key = replayKey ? createHash('sha256').update(replayKey).digest('hex') : randomUUID();
     let activeAssetId: string | undefined;
     let effectFailure: unknown;
-    let discardUpload: (() => void) | undefined;
-    const normalize = (error: unknown): never => {
-      try {discardUpload?.();} catch {/* Keep a result whose ownership cannot be proved. */}
+    let discardUpload: (() => Promise<void>) | undefined;
+    const normalize = async (error: unknown): Promise<never> => {
+      try {await discardUpload?.();} catch {/* Keep a result whose ownership cannot be proved. */}
       if (error === effectFailure && effectFailure !== undefined) throw error;
       if (error instanceof AppError) {
         if (activeAssetId && ['MEDIA_MISSING', 'MEDIA_CHANGED', 'MEDIA_NOT_MEDIA', 'MEDIA_OUTSIDE_NOT_CONFIRMED', 'MEDIA_CHANGED_DURING_READ'].includes(error.code)) {
@@ -168,12 +168,20 @@ export function createReferencedAssetImportHandler(store: ProjectStore, options:
       refuseRetiredPath();
       let asset: Row;
       let publication:PublishedProjectOutput|undefined;
+      if (object(receipt.asset) && !('sourcePath' in input)) {
+        const proof = projectOutputPublicationProofSchema.safeParse(receipt.asset.publication);
+        if (proof.success) {
+          rememberUpload(proof.data);
+          if (receipt.phase === 'prepared' && await needsProjectOutputPreparationReplay(store, proof.data, {signal,beforeEffect:fence})) {
+            fence();
+            delete receipt.asset;
+            receipt.phase = 'intent';
+            writePrivateFileAtomic(receiptFile, JSON.stringify(receipt), {root: receipts, maxBytes: 32 * 1024});
+          }
+        }
+      }
       if (object(receipt.asset)) {
         asset = receipt.asset;
-        if (!('sourcePath' in input)) {
-          const proof = projectOutputPublicationProofSchema.safeParse(asset.publication);
-          if (proof.success) rememberUpload(proof.data);
-        }
         projectImport?.preparedAsset(asset);
         const reference = assetMediaRecordSchema.parse(Object.fromEntries(Object.entries(asset).filter(([key]) => key !== 'url'))).reference;
         const local = resolveReferencePath(store.projectDir, reference);
