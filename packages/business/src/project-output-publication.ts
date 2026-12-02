@@ -350,6 +350,7 @@ async function copyVerifiedStage(stage: string, stageInfo: BigIntStats, targetFi
         written += bytesWritten;
       }
       offset += bytesRead;
+      beforeCopyBytes?.(expected.sizeBytes - offset, offset);
       afterChunk();
     }
     observeSource(await source.stat({bigint: true}));

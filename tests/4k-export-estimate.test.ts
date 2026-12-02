@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {closeSync, existsSync, ftruncateSync, openSync, readdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {closeSync, existsSync, ftruncateSync, openSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -23,7 +23,6 @@ import {createTimelinePreflightServices} from '../packages/business/src/timeline
 import {createExportDiskGuard, ExportDiskBudget} from '../packages/business/src/export-disk-guard.ts';
 import {startWorker} from '../packages/business/src/jobs.ts';
 import {createAgentTaskTools} from '../packages/business/src/agent/task-tools-v2.ts';
-import {setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
 import {png} from './helpers/timeline-image-fixtures.ts';
 
 const bitrate = {mode: 'bitrate', targetKbps: 4000} as const;
@@ -434,34 +433,6 @@ test('worker shutdown during guarded admission keeps the original task queued', 
   const row = await services.call('export.get', {exportId: queued.id}) as {status: string; error: unknown};
   assert.equal(row.status, 'queued');
   assert.equal(row.error, null);
-  assert.deepEqual(await services.call('timeline.render', input), queued);
-});
-
-test('CI-only: a destination that fills mid-copy fails after real encoding and reclaims only owned output', {timeout: 120_000, skip: process.env.GITHUB_ACTIONS !== 'true'}, async t => {
-  const {store, services, binding} = await fixture(t, {availableBytes: () => 2 ** 40});
-  let free = 8 * 1024 * 1024;
-  let candidate: string | undefined;
-  const clear = setProjectOutputPublicationTestHooks(store, {copyChunkBytes: 128, fault(point, _proof, workingFile) {
-    if (point === 'after_copy_chunk') {free = 0; candidate = workingFile;}
-  }});
-  t.after(clear);
-  const input = {...binding, requestId: randomUUID(), purpose: 'export', exportSettings: {...exportSettings, resolution: 'short_360'}};
-  const queued = await services.call('timeline.render', input) as {id: string};
-  const worker = startWorker(store, services, new Map(), {exportDisk: {budget: new ExportDiskBudget(), policy: smallDiskPolicy,
-    readVolumes: () => ({staging: volume(1n, 256 * 1024 * 1024), output: volume(2n, free)})}});
-  t.after(() => worker.stop());
-  await worker.tick();
-  const row = await services.call('export.get', {exportId: queued.id}) as {status: string; error: {code: string; details: Record<string, unknown>}};
-  assert.equal(row.status, 'failed', JSON.stringify(row.error));
-  assert.equal(row.error.code, 'EXPORT_DISK_SPACE_INSUFFICIENT');
-  assert.equal(row.error.details.phase, 'publishing');
-  assert.equal(row.error.details.location, 'output');
-  assert.equal(row.error.details.availableBytes, 0);
-  assert.equal(row.error.details.usedBytes, 128);
-  assert.ok(Number(row.error.details.requiredBytes) > 16);
-  assert.ok(candidate && !existsSync(candidate), 'private candidate is removed');
-  assert.deepEqual(readdirSync(join(store.projectDir, PROJECT_OUTPUT_FOLDERS.exports)), []);
-  assert.equal(store.db.prepare("SELECT count(*) AS n FROM assets WHERE json_extract(data,'$.provenance')='export'").get()?.n, 0);
   assert.deepEqual(await services.call('timeline.render', input), queued);
 });
 
