@@ -16,7 +16,8 @@ import type {ProjectOutputInput,PublishedProjectOutput} from '../packages/busine
 import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {canonicalJson} from '../packages/business/src/project-versions/document.ts';
-import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {detectFatProjectVolume,requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
+import {mockProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const bytes=png({rgba:false,extra:[pngChunk('tEXt',Buffer.from('comment\0'+'x'.repeat(150000)))]});
@@ -460,6 +461,74 @@ test('publication collisions are bounded and do not destroy the complete artifac
  const f=fixture(t),remove=setProjectOutputPublicationTestHooks(f.store,{forceCopy:true,fault:(point,proof)=>{if(point==='after_target_create')throw Error('unknown new target');}});
  for(let i=0;i<16;i++)await assert.rejects(publishProjectOutput(f.store,f.input));remove();await assert.rejects(publishProjectOutput(f.store,f.input),{code:'INVALID_MEDIA'});
  assert.equal(readdirSync(path.join(f.projectDir,'生成')).length,16);assert.deepEqual(readFileSync(f.input.stageFile),bytes);assert.equal(f.store.get('assets',f.input.assetId),null);
+});
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`${format} safely publishes when the mount type is wrong or unrecognized`, async t => {
+ const volume = await mountProjectVolumeFixture(t, format);
+ if (!volume) return;
+ let type = 'apfs';
+ const probe = mockProjectMountRead(t, () => `/dev/fixture on ${volume.mount} (${type}, local)\n`);
+ for (const label of ['apfs', 'third-party-exfat']) await t.test(label, async sub => {
+  type = label;
+  const f = fixture(sub, 'assets', volume.mount);
+  const calls = probe.calls;
+  assert.equal(await detectFatProjectVolume(f.projectFile), null);
+  assert.equal(probe.calls, calls + 1);
+  assert.equal(await requiresAllocatedProjectVolumeIdentity(f.projectFile), true);
+  let stagedPrivately = false;
+  setProjectOutputPublicationTestHooks(f.store, {forceCopy: true, fault(point, _proof, workingFile) {
+   if (point === 'after_target_create') stagedPrivately = workingFile !== undefined;
+  }});
+  const output = await publishProjectOutput(f.store, f.input);
+  assert.equal(stagedPrivately, true);
+  f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+  await markProjectOutputRegistered(f.store, output.publication);
+  assert.ok(f.store.get('assets', f.input.assetId));
+  assert.deepEqual(await readPublishedProjectOutput(f.store, f.key(), {maxBytes: bytes.length}), bytes);
+  assert.deepEqual(readdirSync(path.join(f.projectDir, '.mioon-export-staging')), []);
+ });
+});
+
+test('known macOS network volumes keep ordinary publication', {skip: process.platform !== 'darwin'}, async t => {
+ const f = fixture(t, 'assets');
+ mockProjectMountRead(t, () => `//fixture/share on ${f.projectDir} (smbfs, nodev)\n`, {hideStartupType: true});
+ assert.equal(await detectFatProjectVolume(f.projectFile), false);
+ assert.equal(await requiresAllocatedProjectVolumeIdentity(f.projectFile), false);
+ const output = await publishProjectOutput(f.store, f.input);
+ assert.equal(statSync(path.join(f.projectDir, output.relativePath)).nlink, 2, 'ordinary import links the source stage');
+});
+
+test('APFS imports share one timeout from an unknown mount table until the cache expires', {skip: process.platform !== 'darwin', timeout: 15_000}, async t => {
+ const f = fixture(t, 'assets');
+ const firstProbe = Promise.withResolvers<void>(), timeOut = Promise.withResolvers<never>();
+ const timeout = Object.assign(new Error('Synthetic mount command timeout'), {killed: true});
+ let now = 1_000, queries = 0;
+ t.mock.method(performance, 'now', () => now);
+ const probe = mockProjectMountRead(t, async timeoutMs => {
+  assert.equal(timeoutMs, 5_000);
+  if (++queries === 1) {firstProbe.resolve(); await timeOut.promise;}
+  throw timeout;
+ }, {hideStartupType: true});
+ const importFile = async () => {
+  const id = randomUUID(), stageFile = path.join(path.dirname(f.input.stageFile), id + '.png');
+  writeFileSync(stageFile, bytes, {mode: 0o600});
+  const output = await publishProjectOutput(f.store, {...f.input, stageFile, assetId: id,
+   owner: {...f.input.owner, id, requestId: randomUUID()}});
+  f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+  await markProjectOutputRegistered(f.store, output.publication);
+ };
+ const simultaneous = Promise.all([importFile(), importFile()]);
+ await firstProbe.promise;
+ now += 5_000;
+ timeOut.reject(timeout);
+ await simultaneous;
+ now += 29_999;
+ await importFile();
+ assert.equal(probe.calls, 1);
+ now += 1;
+ await importFile();
+ assert.equal(probe.calls, 2);
+ assert.equal(f.store.list('assets', f.projectId).length, 4);
 });
 
 for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media publication replays disk-full and legacy receipts without clobbering`,{timeout:120000},async t=>{

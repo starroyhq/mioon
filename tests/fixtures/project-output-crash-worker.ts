@@ -1,10 +1,13 @@
 import path from 'node:path';
+import {mock} from 'node:test';
 import {openProjectStore} from '../../packages/business/src/project-file/index.ts';
 import {registerProjectMediaStore} from '../../packages/business/src/project-media-storage.ts';
 import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks} from '../../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput,PublishedProjectOutput} from '../../packages/business/src/project-output-publication.ts';
+import {failProjectMountRead} from '../helpers/project-volume-fixture.ts';
 
-const input=JSON.parse(process.argv[2]??'null') as {root:string;projectFile:string;publication:ProjectOutputInput;point:string;forceCopy:boolean};
+const input=JSON.parse(process.argv[2]??'null') as {root:string;projectFile:string;publication:ProjectOutputInput;point:string;forceCopy:boolean;unknownMount?:boolean};
+if(input.unknownMount)failProjectMountRead({mock,after(){}});
 const store=openProjectStore({projectFile:input.projectFile,locate:()=>({localDir:path.join(input.root,'local'),cacheDir:path.join(input.root,'cache'),tempDir:path.join(input.root,'tmp')})});
 registerProjectMediaStore(store);
 const crash=()=>{process.kill(process.pid,'SIGKILL');throw Error('SIGKILL did not terminate the worker');};
