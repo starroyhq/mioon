@@ -689,7 +689,7 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   const f=fixture(t,'generated',volume.mount),published=await publishProjectOutput(f.store,f.input);
   const final=path.join(f.projectDir,published.relativePath);
   let receiptReset=false;
-  discardUnregisteredFatOutput(f.store,published.publication,()=>{
+  await discardUnregisteredFatOutput(f.store,published.publication,()=>{
    assert.ok(existsSync(final));receiptReset=true;
   });
   assert.equal(receiptReset,true);
@@ -699,7 +699,7 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   assert.deepEqual(replay.publication,published.publication);
   assert.deepEqual(readFileSync(final),bytes);
   f.register(replay);
-  discardUnregisteredFatOutput(f.store,replay.publication,()=>assert.fail('a committed asset cannot be rolled back'));
+  await discardUnregisteredFatOutput(f.store,replay.publication,()=>assert.fail('a committed asset cannot be rolled back'));
   assert.deepEqual(readFileSync(final),bytes);
  });
 });
@@ -745,12 +745,13 @@ test('a disk-full error after the first export copy block leaves no final file o
  assert.deepEqual(readFileSync(input.stageFile), payload);
 });
 
-for (const replace of [false, true]) test(`export rollback after installation ${replace ? 'preserves a same-byte replacement' : 'removes its own final file'}`, async t => {
+for (const change of ['none', 'replace', 'rewrite'] as const) test(`export rollback after installation with ${change}`, async t => {
  const f = fixture(t, 'exports');
  const payload = mp4HeaderFixture('Verified export before database commit');
  const input = videoExport(f, 'Mioon混剪', payload);
  const sentinel = Error('Fail after installation and before database commit');
- let final = '', candidate = '', replacement: bigint | undefined;
+ let final = '', candidate = '', retainedIdentity: ReturnType<typeof outputFileIdentity> | undefined;
+ const retained = Buffer.from(payload);
  setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
   if (point === 'after_final') {
    assert.ok(workingFile);
@@ -763,10 +764,16 @@ for (const replace of [false, true]) test(`export rollback after installation ${
    assert.equal(f.store.db.isTransaction, true);
    assert.ok(f.store.get('assets', input.assetId));
    assert.deepEqual(readFileSync(final), payload);
-   if (replace) {
+   if (change === 'replace') {
     renameSync(final, path.join(f.root, 'displaced-output.mp4'));
     writeFileSync(final, payload, {flag: 'wx'});
-    replacement = statSync(final, {bigint: true}).ino;
+    retainedIdentity = outputFileIdentity(statSync(final, {bigint: true}));
+   } else if (change === 'rewrite') {
+    retainedIdentity = outputFileIdentity(statSync(final, {bigint: true}));
+    retained[0] = retained[0]! ^ 0xff;
+    const fd = openSync(final, 'r+');
+    try {assert.equal(writeSync(fd, retained, 0, retained.length, 0), retained.length); fsyncSync(fd);}
+    finally {closeSync(fd);}
    }
    throw sentinel;
   }
@@ -774,9 +781,9 @@ for (const replace of [false, true]) test(`export rollback after installation ${
  await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), error => error === sentinel);
  assert.equal(f.store.get('assets', input.assetId), null);
  assert.equal(existsSync(candidate), false);
- if (replace) {
-  assert.equal(statSync(final, {bigint: true}).ino, replacement);
-  assert.deepEqual(readFileSync(final), payload);
+ if (change !== 'none') {
+  assert.deepEqual(outputFileIdentity(statSync(final, {bigint: true})), retainedIdentity);
+  assert.deepEqual(readFileSync(final), retained);
  } else assert.deepEqual(readdirSync(path.dirname(final)), []);
  assert.deepEqual(readFileSync(input.stageFile), payload);
 });

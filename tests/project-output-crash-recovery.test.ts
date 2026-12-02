@@ -1,9 +1,9 @@
 import {testEnv} from './helpers/test-env.ts';
-import test from 'node:test';
+import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,unlinkSync,writeFileSync} from 'node:fs';
+import {closeSync,existsSync,fsyncSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,unlinkSync,writeFileSync,writeSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -11,9 +11,10 @@ import {createProjectFile,openProjectStore} from '../packages/business/src/proje
 import {registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
 import {ensurePrivateDirectory} from '../packages/contracts/src/private-storage.ts';
 import {PROJECT_OUTPUT_FOLDERS} from '../packages/contracts/src/project-output-publication.ts';
-import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication} from '../packages/business/src/project-output-publication.ts';
+import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication,readPublishedProjectOutput,needsProjectOutputPreparationReplay} from '../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput,PublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
 import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
+import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
 
@@ -53,7 +54,7 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  const committed=['after_database_commit','after_registered'].includes(scenario.point);assert.equal(store.list('assets',projectId).length,committed?1:0);
  const register=(output:PublishedProjectOutput):void=>{const {relativePath:_relative,...stored}=output;store.put('assets',{id:publication.assetId,projectId,name:'Crash output.png',mimeType:'image/png',width:64,height:64,...stored,provenance:scenario.atomicExport?'export':'generated',createdAt:'2026-11-03T00:00:00.000Z'});};
  if(scenario.atomicExport&&scenario.point==='after_install'){
-  reconcileInterruptedExportPublication(store,publication.owner,publication.assetId);
+  await reconcileInterruptedExportPublication(store,publication.owner,publication.assetId);
   const sourceChanged=Error('Frozen source changed while the project was closed');
   await assert.rejects(publishProjectOutput(store,publication,{beforeEffect(){throw sourceChanged;}},register),sourceChanged);
   assert.deepEqual(readdirSync(targetDir),[]);
@@ -143,4 +144,97 @@ for(const format of ['exFAT','FAT32'] as const)test(`SIGKILL during real ${forma
   assert.deepEqual(outputFileIdentity(statSync(foreign,{bigint:true})),foreignIdentity);
   assert.deepEqual(readFileSync(foreign),payload);
  });
+});
+
+const rewrites = [
+ {name:'export', kind:'export', targetKind:'exports', displayName:'Delivery', mimeType:'video/mp4'},
+ {name:'render preview', kind:'export', targetKind:'exports', mimeType:'video/mp4'},
+ {name:'generated video', kind:'generation', targetKind:'generated', mimeType:'video/mp4'},
+ {name:'generated image', kind:'image', targetKind:'generated', mimeType:'image/png'},
+ {name:'copied import', kind:'import', targetKind:'assets', mimeType:'image/png'},
+] as const;
+
+async function verifyInterruptedRewrite(t: TestContext, scenario: typeof rewrites[number], root: string, projectDir: string, sharedStage = false) {
+ mkdirSync(root,{mode:0o700});mkdirSync(projectDir,{mode:0o755});
+ const projectFile=path.join(projectDir,'project.mioon'),projectId=createProjectFile(projectFile);
+ const locate=()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')});
+ const initial=openProjectStore({projectFile,locate});
+ try{initial.put('projects',{id:projectId,name:'Crash recovery'});}finally{initial.close();}
+ const stages=path.join(root,'tmp','artifacts');ensurePrivateDirectory(stages,{create:true});
+ const atomicExport=scenario.targetKind==='exports';
+ const bytes=scenario.mimeType==='video/mp4' ? Buffer.concat([mp4HeaderFixture('Crash recovery'),Buffer.alloc(150_000,0x31)])
+  : png({extra:[pngChunk('tEXt',Buffer.from('comment\0'+'x'.repeat(150000)))]});
+ const stageFile=path.join(stages,'complete.stage');writeFileSync(stageFile,bytes,{mode:0o600});
+ const sha256=createHash('sha256').update(bytes).digest('hex');
+ const publication:ProjectOutputInput={owner:{kind:scenario.kind,id:randomUUID(),requestId:randomUUID(),inputHash:sha256},
+  assetId:randomUUID(),publicationId:randomUUID(),stageFile,targetKind:scenario.targetKind,mimeType:scenario.mimeType,sha256,sizeBytes:bytes.length,
+  ...('displayName' in scenario ? {displayName:scenario.displayName} : {})};
+ const child=spawnSync(process.execPath,[fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts',import.meta.url)),
+  JSON.stringify({root,projectFile,publication,point:atomicExport?'after_install':'before_database_commit',forceCopy:!sharedStage})],
+ {env:testEnv(),stdio:'pipe',encoding:'utf8',timeout:30000});
+ assert.equal(child.error,undefined);assert.equal(child.status,null,child.stderr);assert.equal(child.signal,'SIGKILL');
+ const ledger=path.join(locate().tempDir,'publications'),primary=path.join(ledger,publication.publicationId+'.json');
+ const saved=JSON.parse(readFileSync(primary,'utf8'));
+ assert.equal(saved.phase,atomicExport?'copying':'prepared');
+ const file=path.join(projectDir,saved.proof.relativePath);
+ assert.deepEqual(readFileSync(file),bytes);
+ assert.deepEqual(readFileSync(stageFile),bytes);
+ const before=statSync(file,{bigint:true}),rewritten=Buffer.from(bytes);rewritten[0]=rewritten[0]!^0xff;
+ const fd=openSync(file,'r+');
+ try{assert.equal(writeSync(fd,rewritten,0,17,0),17);fsyncSync(fd);}finally{closeSync(fd);}
+ const assertPreserved=()=>{
+  const info=statSync(file,{bigint:true});
+  assert.deepEqual(outputFileIdentity(info),outputFileIdentity(before));
+  assert.equal(info.size,before.size);
+  assert.deepEqual(readFileSync(file),rewritten);
+ };
+ assertPreserved();assert.notEqual(createHash('sha256').update(rewritten).digest('hex'),sha256);
+ const store=openProjectStore({projectFile,locate}),release=registerProjectMediaStore(store);
+ t.after(()=>{release();store.close();});
+ assert.equal(store.get('assets',publication.assetId),null);
+ if(sharedStage){
+  assert.deepEqual(readFileSync(stageFile),rewritten);
+  await assert.rejects(publishProjectOutput(store,publication),{code:'INVALID_MEDIA',details:{publicationFailure:'stage-identity'}});
+  assertPreserved();assert.equal(store.get('assets',publication.assetId),null);
+  return;
+ }
+ if(atomicExport){
+  await reconcileInterruptedExportPublication(store,publication.owner,publication.assetId);
+  assertPreserved();
+ }else if(scenario.kind==='image'){
+  assert.equal(await readPublishedProjectOutput(store,publication,{maxBytes:bytes.length,allowPreparationReplay:true}),null);
+ }else if(scenario.kind==='import'){
+  assert.equal(await needsProjectOutputPreparationReplay(store,saved.proof,{}),true);
+ }
+ const [key]=readdirSync(ledger).filter(name=>name.startsWith('key-'));assert.ok(key);
+ const keyBytes=readFileSync(path.join(ledger,key));
+ const register=(output:PublishedProjectOutput)=>{
+  const {relativePath:_path,...media}=output;
+  assert.equal(store.get('assets',publication.assetId),null);
+  store.put('assets',{...media,id:publication.assetId,projectId,name:'Recovered media',mimeType:scenario.mimeType,width:64,height:64,
+   provenance:atomicExport?'export':scenario.kind==='import'?'user-import':'generated',createdAt:'2026-11-03T00:00:00.000Z'});
+ };
+ const output=await publishProjectOutput(store,publication,{},atomicExport?register:undefined);
+ assert.notEqual(output.relativePath,saved.proof.relativePath);
+ assert.deepEqual(output.publication,{...saved.proof,relativePath:output.relativePath});
+ assert.deepEqual(readFileSync(path.join(projectDir,output.relativePath)),bytes);
+ if(!atomicExport)store.tx(()=>{assertPublishedProjectOutput(store,output.publication);register(output);});
+ await markProjectOutputRegistered(store,output.publication);
+ assert.deepEqual(await publishProjectOutput(store,publication),output);
+ assert.equal(store.list('assets',projectId).length,1);
+ assert.deepEqual(readFileSync(path.join(ledger,key)),keyBytes);
+ assertPreserved();
+}
+
+for(const format of ['APFS','exFAT','FAT32'] as const)test(`same-inode rewrite after interrupted installation on ${format}`,{
+ timeout:180000,skip:format==='APFS'&&process.platform!=='darwin'?'Requires an APFS volume':false,
+},async t=>{
+ const volume=format==='APFS'?undefined:await mountProjectVolumeFixture(t,format);
+ if(format!=='APFS'&&!volume)return;
+ const base=volume?.root??mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-rewrite-'));
+ if(!volume)t.after(()=>rmSync(base,{recursive:true,force:true}));
+ for(const [index,scenario] of rewrites.entries())await t.test(scenario.name,sub=>
+  verifyInterruptedRewrite(sub,scenario,path.join(base,`data-${index}`),path.join(volume?.mount??base,`project-${index}`)));
+ if(format==='APFS')await t.test('modified private hard link cannot supply the original upload',sub=>
+  verifyInterruptedRewrite(sub,rewrites[4],path.join(base,'link-data'),path.join(base,'link-project'),true));
 });

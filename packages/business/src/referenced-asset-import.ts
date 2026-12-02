@@ -93,9 +93,9 @@ export function createReferencedAssetImportHandler(store: ProjectStore, options:
     const key = replayKey ? createHash('sha256').update(replayKey).digest('hex') : randomUUID();
     let activeAssetId: string | undefined;
     let effectFailure: unknown;
-    let discardUpload: (() => void) | undefined;
-    const normalize = (error: unknown): never => {
-      try {discardUpload?.();} catch {/* Keep a result whose ownership cannot be proved. */}
+    let discardUpload: (() => Promise<void>) | undefined;
+    const normalize = async (error: unknown): Promise<never> => {
+      try {await discardUpload?.();} catch {/* Keep a result whose ownership cannot be proved. */}
       if (error === effectFailure && effectFailure !== undefined) throw error;
       if (error instanceof AppError) {
         if (activeAssetId && ['MEDIA_MISSING', 'MEDIA_CHANGED', 'MEDIA_NOT_MEDIA', 'MEDIA_OUTSIDE_NOT_CONFIRMED', 'MEDIA_CHANGED_DURING_READ'].includes(error.code)) {

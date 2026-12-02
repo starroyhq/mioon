@@ -480,7 +480,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
           return markProjectOutputRegistered(projectOwner, published.publication, {signal});
         });
       } catch (error) {
-        try {discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
+        try {await discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
         throw error;
       }
     } else commit();
@@ -642,7 +642,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
-   if(writerOwner&&artifact)reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId);
+   if(writerOwner&&artifact)await reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId,{signal});
    if(!artifact){
    outputHandle=await open(part,'wx',writerOwner?0o600:0o666);outputIdentity=await outputHandle.stat();beforeEffect?.();
    if(e.mode==='timeline') {
