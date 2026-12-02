@@ -2,11 +2,12 @@ import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
+import {hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
@@ -159,7 +160,7 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
         {projectId: string; contentToken: string; phase: string; targetDirectory?: string | null; stageDirectory: string | null;
           stageIdentity: DiskIdentity | null; stageDirectoryIdentity: DiskIdentity | null};
       const schema = family === 'duplicate' ? oldSchemas.duplicate : oldSchemas.action;
-      assert.deepEqual(saved, Buffer.from(JSON.stringify(schema.parse(raw))), family + ' ' + boundary);
+      assert.deepEqual(saved, Buffer.from(JSON.stringify(archivedRecord(schema, raw, family + ' copy intent ' + boundary))), family + ' ' + boundary);
       const item: CopyCase = {...request, boundary, requestId, projectId: raw.projectId, contentToken: raw.contentToken, projectFile};
       if (volume === 'exFAT' && releaseTag === 'v0.5.0') {
         const candidate = existsSync(projectFile) ? projectFile : raw.stageDirectory && path.join(raw.stageDirectory, 'project.mioon');
@@ -644,9 +645,97 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
   } finally {releaseNew(); reopened.close();}
 }
 
+async function publicationFailureRoundTrip(release: Release, base: string): Promise<void> {
+  const prior = await release.load('packages/business/src/project-output-publication.ts') as PublicationApi;
+  const {openProjectStore: openOldProject} = await release.load('packages/business/src/project-file/index.ts') as
+    {openProjectStore: typeof openProjectStore};
+  const {registerProjectMediaStore: registerOldStore} = await release.load('packages/business/src/project-media-storage.ts') as
+    {registerProjectMediaStore: typeof registerProjectMediaStore};
+  const {projectOutputPublicationReceiptSchema: receiptSchema} =
+    await release.load('packages/contracts/src/project-output-publication.ts') as {projectOutputPublicationReceiptSchema: Schema};
+  const directory = path.join(base, 'publication-failures');
+  mkdirSync(directory);
+  const projectFile = path.join(directory, 'Failures.mioon');
+  createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const locate = () => ({localDir: path.join(directory, 'local'), cacheDir: path.join(directory, 'cache'),
+    tempDir: path.join(directory, 'temp')});
+  const open = {projectFile, locate};
+  const ledger = path.join(locate().tempDir, 'publications');
+  const inputs = new Map<'stage-identity' | 'attempt-limit', ProjectOutputInput>();
+  const occupied: string[] = [];
+  const payload = Buffer.concat([mp4HeaderFixture('Synthetic video'), Buffer.alloc(81_920, 0x23)]);
+
+  const current = openProjectStore(open), unregister = registerProjectMediaStore(current);
+  try {
+    ensureProjectRow(current, {name: 'Publication failures', description: ''});
+    for (const failure of ['stage-identity', 'attempt-limit'] as const) {
+      const owner = {kind: 'export' as const, id: randomUUID(), requestId: randomUUID(), inputHash: digest(payload)};
+      const stageFile = createOutputArtifactStage(current, owner, 'export');
+      writeFileSync(stageFile, payload, {mode: 0o600, flag: 'wx'});
+      const input: ProjectOutputInput = {owner, stageFile, targetKind: 'exports', mimeType: 'video/mp4',
+        sha256: owner.inputHash, sizeBytes: payload.length, publicationId: randomUUID(), assetId: randomUUID()};
+      inputs.set(failure, input);
+      const stop = currentPublications.setProjectOutputPublicationTestHooks(current, {fault(point, proof) {
+        if (point !== 'after_intent') return;
+        if (failure === 'stage-identity') throw Error('Synthetic stage interruption');
+        assert.match(proof.relativePath, /-1\.mp4$/u);
+        for (let attempt = 1; attempt <= 16; attempt++) {
+          const target = path.join(directory, proof.relativePath.replace(/-1\.mp4$/u, '-' + attempt + '.mp4'));
+          writeFileSync(target, foreignContents, {flag: 'wx'});
+          occupied.push(target);
+        }
+      }});
+      try {
+        if (failure === 'stage-identity') {
+          await assert.rejects(currentPublications.publishProjectOutput(current, input), /Synthetic stage interruption/u);
+          unlinkSync(stageFile);
+        } else {
+          await assert.rejects(currentPublications.publishProjectOutput(current, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        }
+      } finally {stop();}
+      if (failure === 'stage-identity') {
+        await assert.rejects(currentPublications.publishProjectOutput(current, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        const raw = readFileSync(path.join(ledger, input.publicationId! + '.json'));
+        const extra = readFileSync(path.join(current.tempDir, 'publication-recovery-v1', input.publicationId! + '.json'), 'utf8');
+        assert.ok((JSON.parse(extra) as {records: {digest: string; failure?: string}[]}).records.some(
+          record => record.digest === digest(raw) && record.failure === failure), 'failure sidecar is bound to the released receipt');
+      }
+      readReleaseReceipt(ledger, input.publicationId!, receiptSchema);
+      assert.equal(current.get('assets', input.assetId), null);
+    }
+  } finally {unregister(); current.close();}
+
+  for (const [openStore, register, publisher] of [[openOldProject, registerOldStore, prior],
+    [openProjectStore, registerProjectMediaStore, currentPublications]] as const) {
+    const store = openStore(open), unregisterStore = register(store);
+    try {
+      for (const [failure, input] of inputs) {
+        const before = readFileSync(path.join(ledger, input.publicationId! + '.json'));
+        await assert.rejects(publisher.publishProjectOutput(store, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        assert.equal(store.get('assets', input.assetId), null);
+        assert.deepEqual(readFileSync(path.join(ledger, input.publicationId! + '.json')), before, failure + ' replay receipt');
+      }
+      for (const target of occupied) assert.equal(readFileSync(target, 'utf8'), foreignContents);
+    } finally {unregisterStore(); store.close();}
+  }
+}
+
+function archivedRecord(schema: Schema, value: unknown, label: string): unknown {
+  try {return schema.parse(value);}
+  catch (error) {
+    const {issues} = error as {issues?: {path: (string | number)[]; keys?: string[]; code: string}[]};
+    const fields = issues?.flatMap(({path: keys, keys: unexpected, code}) => unexpected?.length
+      ? unexpected.map(key => [...keys, key].join('.'))
+      : [(keys.join('.') || '(whole record)') + ' (' + code + ')']);
+    throw Error('previous release rejected ' + label + (fields?.length ? ': ' + fields.join(', ') : ''), {cause: error});
+  }
+}
+
 function readReleaseReceipt(ledger: string, id: string, schema: Schema): {proof: {relativePath: string}} {
   const raw = readFileSync(path.join(ledger, id + '.json'), 'utf8');
-  const content = schema.parse(JSON.parse(raw)) as {proof: {relativePath: string}; finalStats?: unknown};
+  const parsed = JSON.parse(raw) as {proof?: {owner?: {kind?: string}}; phase?: string};
+  const content = archivedRecord(schema, parsed, 'publication receipt ' + parsed.proof?.owner?.kind + '/' + parsed.phase) as
+    {proof: {relativePath: string}; finalStats?: unknown};
   const {finalStats, ...base} = content;
   // The released writer appends finalStats the first time it verifies an
   // output. Once it reads back a receipt, the schema supplies the key order.
@@ -682,4 +771,31 @@ test('persisted projects and publications survive a round trip through the last 
     await copyRoundTrip(sub, release, base, projects, volume);
     await publicationRoundTrip(sub, release, base, path.join(projects, 'media-project'), volume);
   });
+});
+
+test('the last stable release reads failed publication records', {
+  timeout: 90_000, skip: process.platform === 'win32' ? 'Uses native publication fixtures' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-publication-failure-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  await publicationFailureRoundTrip(prepareDowngradeRelease(root), root);
+});
+
+test('the last stable release reads current hosted task records', {
+  timeout: 4 * 60_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-task-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const release = prepareDowngradeRelease(root);
+  t.diagnostic('Previous stable release ' + release.tag + ' ' + release.revision);
+  await hostRecordRoundTrip(t, release, root);
+});
+
+test('the last stable release reads a ranged export with a black tail', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-range-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const release = prepareDowngradeRelease(root);
+  await rangeRecordRoundTrip(t, release, root);
 });
