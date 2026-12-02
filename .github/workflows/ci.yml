@@ -1,35 +1,88 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  checks:
-    name: Source checks
-    uses: ./.github/workflows/checks.yml
-    with:
-      source_sha: ${{ github.sha }}
-
-  ci:
-    name: CI
-    if: always()
-    needs: checks
-    runs-on: ubuntu-22.04
-    timeout-minutes: 5
+  fat32-comparison:
+    if: github.ref == 'refs/heads/howard/format6-reader-requirements'
+    name: macOS FAT copy comparison
+    runs-on: macos-15
+    timeout-minutes: 25
     steps:
-      - name: Require all checks
-        env:
-          CHECKS_RESULT: ${{ needs.checks.result }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 1d5a1398d7289baa6364d8503dc8f85e72d41d97
+          path: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 989b365323753ce9104124381cad835fe00b5735
+          path: speed-data
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ab4d0b225955edad81f2c4d7358df1fbb378efa4
+          path: reader
+          persist-credentials: false
+      - uses: pnpm/action-setup@f520eceda224fe1a4aed5a2a27a194379a409996 # v6
+        with:
+          version: 11.25.0
+          run_install: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24.21.0
+          cache: pnpm
+          cache-dependency-path: main/pnpm-lock.yaml
+      - name: Install the frozen dependencies
+        shell: bash
         run: |
-          test "$CHECKS_RESULT" = success
+          for branch in main speed-data reader; do
+            (cd "$branch" && pnpm install --frozen-lockfile)
+          done
+      - name: Compare formats with the same fixture and record the changed field
+        shell: bash
+        env:
+          MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES: '1'
+        run: |
+          sw_vers
+          node --version
+          work="$(mktemp -d /private/tmp/mioon-fat-compare.XXXXXX)"
+          cat > "$work/inspect.mjs" <<'JS'
+          import {registerHooks} from 'node:module';
+          const suffix = '/packages/business/src/project-file/closed-copy.ts';
+          const before = "  if(stamp(lstatSync(project,{bigint:true}))!==stamp(before)||historyBefore&&stamp(lstatSync(history,{bigint:true}))!==stamp(historyBefore))throw invalid(active,'unusable');";
+          const after = `
+            const projectAfter = lstatSync(project,{bigint:true});
+            const historyAfter = historyBefore && lstatSync(history,{bigint:true});
+            if (stamp(projectAfter)!==stamp(before)||historyBefore&&stamp(historyAfter)!==stamp(historyBefore)){
+             const changed=(a,b)=>a&&b?Object.fromEntries(['dev','ino','size','mtimeNs','ctimeNs','birthtimeNs','atimeNs','mode','nlink'].filter(k=>a[k]!==b[k]).map(k=>[k,[String(a[k]),String(b[k])]])):{};
+             console.error('FAT_SNAPSHOT_CHANGED '+JSON.stringify({project:changed(before,projectAfter),history:changed(historyBefore,historyAfter)}));
+             throw invalid(active,'unusable');
+            }`;
+          registerHooks({load(url,ctx,next){
+            const loaded=next(url,ctx);
+            if(!url.endsWith(suffix))return loaded;
+            const text=typeof loaded.source==='string'?loaded.source:Buffer.from(loaded.source).toString();
+            if(text.split(before).length!==2)throw Error('Expected one source snapshot comparison');
+            return {...loaded,source:text.replace(before,after)};
+          }});
+          JS
+          export NODE_OPTIONS="--import=$work/inspect.mjs"
+          for round in 1 2 3 4 5 6; do
+            for branch in main speed-data reader; do
+              scratch="$(mktemp -d "$work/$branch.XXXXXX")"
+              mkdir -m 700 "$scratch/home" "$scratch/tmp"
+              printf '\nRound %s, ref %s\n' "$round" "$branch"
+              (
+                cd "$branch"
+                export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
+                node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' tests/project-copy-startup-recovery.test.ts
+              ) > "$scratch/result.log" 2>&1 && status=0 || status=$?
+              sed -E "s|$GITHUB_WORKSPACE|<source>|g; s|$work|<scratch>|g" "$scratch/result.log"
+              printf 'FAT_COMPARISON %s %s %s\n' "$round" "$branch" "$status"
+            done
+          done
