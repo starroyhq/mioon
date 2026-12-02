@@ -489,15 +489,18 @@ test('worker publication keeps failed or interrupted multi-chunk copies private'
    }else{
     assert.equal(rejected.status,'failed');
     const diskFailure=mutation==='disk full'||mutation==='destination space drops';
-    const error=rejected.error as {code:string;details?:Record<string,unknown>};
-    assert.equal(error.code,diskFailure?'EXPORT_DISK_SPACE_INSUFFICIENT':'TIMELINE_SOURCE_UNAVAILABLE');
+    const storedError=rejected.error as {code:string;details?:unknown};
+    assert.equal(storedError.code,diskFailure?'EXPORT_DISK_SPACE_INSUFFICIENT':'TIMELINE_SOURCE_UNAVAILABLE');
+    assert.equal(Object.hasOwn(storedError,'details'),false);
+    const result=diskFailure?await services.call<{error:{details:Record<string,unknown>}}>('export.get',{exportId:accepted.id}):undefined;
+    const details=result?.error.details;
     if(diskFailure){
-     assert.equal(error.details?.phase,'publishing');
-     assert.ok(Number(error.details?.usedBytes)>=firstChunkBytes);
+     assert.equal(details?.phase,'publishing');
+     assert.ok(Number(details?.usedBytes)>=firstChunkBytes);
     }
     if(mutation==='destination space drops'){
      assert.equal(chunks,1);
-     assert.deepEqual(error.details,{phase:'publishing',location:'output',usedBytes:128,availableBytes:0,
+     assert.deepEqual(details,{phase:'publishing',location:'output',usedBytes:128,availableBytes:0,
       reserveBytes:16,requiredBytes:proof.sizeBytes-128+16});
      assert.deepEqual(await services.call('timeline.render',input),accepted);
     }
