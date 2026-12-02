@@ -101,7 +101,8 @@ export function createImageStorage(store: {readonly root: string; readonly db: i
  async function verifiedBytes(task: ImageStorageTask,receipt: ImageReceipt,check: ()=>void): Promise<ImageStoredBytes> {
   validateReceipt(task,receipt);check();
   const final=path.join(root,'media',`${receipt.assetId}.png`);
-  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:publicationOwner(task),assetId:receipt.assetId},{maxBytes:IMAGE_LIMITS.resultBytes,beforeEffect:check}):null;
+  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:publicationOwner(task),assetId:receipt.assetId},
+   {maxBytes:IMAGE_LIMITS.resultBytes,beforeEffect:check,allowPreparationReplay:true}):null;
   const staged=published??readPrivateFile(paths(task).png,{root:stagingRoot,allowMissing:true,maxBytes:IMAGE_LIMITS.resultBytes});
   const bytes=staged??readMedia(final,{allowMissing:true,maxBytes:IMAGE_LIMITS.resultBytes});
   if(!bytes||typeof bytes==='string'||bytes.length!==receipt.byteLength||digest(bytes)!==receipt.sha256)throw failure();

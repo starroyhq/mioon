@@ -103,7 +103,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
       const known = ['source', 'recheck', 'local', 'cache', 'tmp'];
       if (intent.operation === 'project.copy-to') known.push('fat-builder');
       if (intent.operation === 'project.template.instantiate') known.push('promote-input.mioon', 'promoted-source');
-      if (readdirSync(directory).some(name => !known.includes(name))) return;
+      if (!records.authorizeWorkCleanup(intent, known)) return;
       rmSync(directory, {recursive: true});
     }
   };
