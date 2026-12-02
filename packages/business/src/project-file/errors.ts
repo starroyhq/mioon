@@ -14,6 +14,9 @@ export type ProjectFileKernelErrorCode = ProjectOpenErrorCode | typeof PROJECT_F
  * PROJECT_INVALID and is one of the contract's PROJECT_INVALID_REASONS. */
 export type ProjectFileErrorReason = 'missing' | 'locked' | 'format-newer' | 'exists' | 'access-denied' | ProjectInvalidReason;
 
+export const PROJECT_COPY_SOURCE_STATE_FIELDS = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'] as const;
+type ProjectCopySourceStateField = typeof PROJECT_COPY_SOURCE_STATE_FIELDS[number];
+
 /** `details` of every projectFileError(). It never holds an absolute path:
  * `database` says which of the three files failed. `projectId` is set once the
  * project file has been read; `formatVersion` and `supportedFormatVersion` come
@@ -24,6 +27,9 @@ export interface ProjectFileErrorDetails {
   readonly projectId?: string;
   /** Structure differences such as `missing index:x`, at most 20. */
   readonly differences?: readonly string[];
+  /** Changed source stat fields during closed copy, encoded as decimal strings. */
+  readonly sourceStateChanges?: Readonly<Partial<Record<ProjectCopySourceStateField,
+    {readonly before: string; readonly after: string}>>>;
   readonly formatVersion?: number;
   readonly supportedFormatVersion?: number;
 }
