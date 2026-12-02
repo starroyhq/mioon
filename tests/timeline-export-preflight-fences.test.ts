@@ -9,6 +9,7 @@ import {ensureProjectRow} from '../apps/server/src/project-host/project-initiali
 import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {createAssetMediaServices} from '../packages/business/src/asset-media-services.ts';
 import {run} from '../packages/business/src/media-runtime.ts';
+import {admitProjectAssetSource, validatedProjectAssetSource} from '../packages/business/src/project-media-storage.ts';
 import {readProjectContentStamp} from '../packages/business/src/project-file/content-stamp.ts';
 import {applyFormat5ConversionInside} from '../packages/business/src/project-file/format5-conversion-store.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
@@ -283,4 +284,98 @@ test('reference preparation refuses oversized native asset JSON before the first
   assert.deepEqual(result.issues.map(item => item.code), ['TIMELINE_SOURCE_UNAVAILABLE']);
   assert.equal(result.checks.bytesHashed, 0);
   assert.deepEqual(f.hashes(), [null]);
+});
+
+
+const assetRowLimits = [16_383, 16_384, 16_385] as const;
+
+function sizedAssetJson(asset: unknown, size: number): string {
+  assert.ok(asset && typeof asset === 'object');
+  const base = {...asset, testPadding: ''};
+  const padding = size - Buffer.byteLength(JSON.stringify(base));
+  assert.ok(padding > 3);
+  base.testPadding = '字'.repeat(Math.floor(padding / 3)) + 'x'.repeat(padding % 3);
+  const raw = JSON.stringify(base);
+  assert.equal(Buffer.byteLength(raw), size);
+  return raw;
+}
+
+async function countAssetParses<T>(t: test.TestContext, raw: string, read: () => T | Promise<T>) {
+  let count = 0;
+  const parse = JSON.parse;
+  const monitor = t.mock.method(JSON, 'parse', (...args: Parameters<typeof parse>) => {
+    if (args[0] === raw) count++;
+    return parse(...args);
+  });
+  try {
+    const result = await read();
+    return {result, count};
+  } finally {monitor.mock.restore();}
+}
+
+test('first preflight only parses source rows inside the SQLite byte bound', async t => {
+  const f = await fixture(t);
+  const id = f.assetIds[0]!;
+  await f.prepareAsset(id);
+  const asset = f.store.get('assets', id);
+  const update = f.store.db.prepare('UPDATE project.assets SET data=? WHERE id=?');
+  for (const size of assetRowLimits) await t.test(`${size} bytes`, async subtest => {
+    const raw = sizedAssetJson(asset, size);
+    update.run(raw, id);
+    const {result, count} = await countAssetParses(subtest, raw, f.preflight());
+    subtest.diagnostic(`${size} bytes, JSON.parse calls: ${count}`);
+    if (size <= 16_384) {
+      assert.equal(result.status, 'ready');
+      assert.ok(result.snapshotHash);
+      assert.ok(count > 0, 'the observer must see in-bound source rows');
+    } else {
+      assert.equal(count, 0);
+      assert.equal(result.status, 'blocked');
+      assert.deepEqual(result.issues.map(issue => issue.code), ['TIMELINE_SOURCE_UNAVAILABLE']);
+      assert.equal(result.snapshotHash, null);
+      assert.equal(result.checks.bytesHashed, 0);
+    }
+  });
+});
+
+test('async admission and the decoder fence never parse oversized source rows', async t => {
+  const f = await fixture(t);
+  const id = f.assetIds[0]!;
+  await f.prepareAsset(id);
+  const asset = f.store.get('assets', id) as Parameters<typeof validatedProjectAssetSource>[1];
+  const original = JSON.stringify(asset);
+  const update = f.store.db.prepare('UPDATE project.assets SET data=? WHERE id=?');
+  for (const size of assetRowLimits) await t.test(`${size} bytes`, async subtest => {
+    const raw = sizedAssetJson(asset, size);
+    update.run(original, id);
+    let reached = false;
+    const admission = await countAssetParses(subtest, raw, async () => {
+      return admitProjectAssetSource(f.store.root, id, {beforeEffect: () => {
+        // This is the callback in admitProjectAssetSource immediately after
+        // resolve returns, as opposed to the callbacks inside resolve.
+        const caller = new Error().stack?.split('\n')[2];
+        if (!reached && caller?.includes('at admitProjectAssetSource ')) {
+          reached = true;
+          update.run(raw, id);
+        }
+      }}).then(() => null, (error: unknown) => error);
+    });
+    assert.ok(reached, 'the post-resolve stop must actually run');
+    const fence = await countAssetParses(subtest, raw, () => {
+      try {validatedProjectAssetSource(f.store.root, asset);return null;}
+      catch (error) {return error;}
+    });
+    subtest.diagnostic(`${size} bytes, JSON.parse calls after resolve: ${admission.count}, decoder fence: ${fence.count}`);
+    if (size <= 16_384) {
+      assert.ifError(admission.result);
+      assert.ifError(fence.result);
+      assert.equal(admission.count, 2);
+      assert.equal(fence.count, 1);
+    } else {
+      assert.equal(admission.count, 0);
+      assert.equal(fence.count, 0);
+      assert.equal((admission.result as {code?: string})?.code, 'MEDIA_CHANGED_DURING_READ');
+      assert.equal((fence.result as {code?: string})?.code, 'MEDIA_CHANGED');
+    }
+  });
 });

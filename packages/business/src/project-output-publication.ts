@@ -1,3 +1,4 @@
+import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {createHash, randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {constants, lstatSync, openSync, fstatSync, closeSync, fsyncSync, realpathSync, mkdirSync, unlinkSync, linkSync, renameSync, statfsSync} from 'node:fs';
@@ -507,8 +508,12 @@ function removeOwnedOutput(file: string, directoryIdentity: OutputFileIdentity, 
   syncDirectory(directory);
 }
 function committedOutput(store: ProjectStore, proof: ProjectOutputPublicationProof): boolean {
-  const asset: unknown = store.get('assets', proof.assetId);
-  if (asset === null) return false;
+  const asset: unknown = proof.targetKind === 'exports'
+    ? readBoundedProjectAsset(store.db, store.projectId, proof.assetId)
+    : store.get('assets', proof.assetId);
+  if (proof.targetKind !== 'exports' && asset === null) return false;
+  // An invalid or oversized existing row cannot authorize rollback.
+  if (asset === undefined && !store.db.prepare('SELECT 1 FROM project.assets WHERE id=?').get(proof.assetId)) return false;
   if (!record(asset) || !isDeepStrictEqual(asset.publication, proof) || !isPublishedProjectOutput(asset, {
       projectId: proof.projectId, assetId: proof.assetId, owner: proof.owner, targetKind: proof.targetKind,
       sha256: proof.sha256, sizeBytes: proof.sizeBytes, mimeType: proof.mimeType,
@@ -935,7 +940,9 @@ export async function publishProjectOutput(store: ProjectStore, input: ProjectOu
 }
 export async function markProjectOutputRegistered(store: ProjectStore, proof: ProjectOutputPublicationProof, options: ProjectOutputOptions = {}): Promise<void> {
   fence(store, options); projectOutputPublicationProofSchema.parse(proof);
-  const asset: unknown = store.get('assets', proof.assetId);
+  const asset: unknown = proof.targetKind === 'exports'
+    ? readBoundedProjectAsset(store.db, store.projectId, proof.assetId)
+    : store.get('assets', proof.assetId);
   if (!isPublishedProjectOutput(asset, {projectId: store.projectId, assetId: proof.assetId, owner: proof.owner, targetKind: proof.targetKind, sha256: proof.sha256, sizeBytes: proof.sizeBytes, mimeType: proof.mimeType}) || !record(asset) || !isDeepStrictEqual(asset.publication,proof)) invalid();
   const receipt = registrationReceipt(store, proof, options);
   // Publication already hashed and synced the complete target before the DB

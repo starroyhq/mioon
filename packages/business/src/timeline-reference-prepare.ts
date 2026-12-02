@@ -41,8 +41,8 @@ export async function prepareTimelineReferenceHashes(store: {db: DatabaseSync; r
  }
  const stale: () => never = () => {throw new AppError(preflight ? 'PREFLIGHT_STALE' : 'TIMELINE_SOURCE_UNAVAILABLE', '检查期间时间线已有变化', 409);};
  const unavailable: () => never = () => {throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','时间线素材不可用',409);};
- const readAsset = (id: string): Record<string, unknown> | undefined =>
-  before.format5 ? readBoundedProjectAsset(store.db, projectId, id) : owner.get('assets', id) as Record<string, unknown> | undefined;
+ const readAsset = (id: string) =>
+  readBoundedProjectAsset(store.db, projectId, id);
  const expectedSources = new Map<string, ReturnType<typeof sourceRecord>>();
  const admittedFiles = new Map<string, Pick<VerifiedManagedSource, 'file' | 'info'>>();
  if (before.format5) {
@@ -52,7 +52,7 @@ export async function prepareTimelineReferenceHashes(store: {db: DatabaseSync; r
    expectedSources.set(id, sourceRecord(asset));
   }
  }
- const checkAsset = (id: string, asset: Record<string, unknown> | undefined): void => {
+ const checkAsset = (id: string, asset: ReturnType<typeof readAsset>): void => {
   if (before.format5 && (!asset || !isDeepStrictEqual(sourceRecord(asset), expectedSources.get(id)))) stale();
  };
  let expectedStamp = before.stamp;
@@ -118,9 +118,8 @@ export function hasSampledTimelineReferences(store:{db:DatabaseSync;root:string}
  if(!timeline||typeof timeline!=='object'||!('clips' in timeline)||!Array.isArray(timeline.clips)||timeline.clips.length>100)return false;
  for(const clip of timeline.clips){
   if(!clip||typeof clip!=='object'||typeof clip.id!=='string'||typeof clip.assetId!=='string'||clipId!==undefined&&clip.id!==clipId)continue;
-  const source=store.db.prepare("SELECT CASE WHEN typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND 16384 THEN data END AS data FROM assets WHERE id=? AND projectId=?").get(clip.assetId,projectId);
-  let asset:unknown;try{asset=typeof source?.data==='string'?JSON.parse(source.data):null;}catch{continue;}
-  if(asset&&typeof asset==='object'&&'projectId' in asset&&asset.projectId===projectId&&'id' in asset&&asset.id===clip.assetId&&validAssetLocator(store.db,asset)&&'sha256' in asset&&asset.sha256===null&&'mimeType' in asset&&(asset.mimeType==='video/mp4'||asset.mimeType==='video/webm'))return true;
+  const asset=readBoundedProjectAsset(store.db,projectId,clip.assetId);
+  if(asset&&validAssetLocator(store.db,asset)&&asset.sha256===null&&(asset.mimeType==='video/mp4'||asset.mimeType==='video/webm'))return true;
  }
  return false;
 }
