@@ -9,7 +9,7 @@ permissions:
 jobs:
   fat32-comparison:
     if: github.ref == 'refs/heads/howard/format6-reader-requirements'
-    name: macOS FAT copy comparison
+    name: macOS FAT source rename probe
     runs-on: macos-15
     timeout-minutes: 35
     steps:
@@ -17,11 +17,6 @@ jobs:
         with:
           ref: 1d5a1398d7289baa6364d8503dc8f85e72d41d97
           path: main
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: 989b365323753ce9104124381cad835fe00b5735
-          path: speed-data
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -40,7 +35,7 @@ jobs:
       - name: Install the frozen dependencies
         shell: bash
         run: |
-          for branch in main speed-data reader; do
+          for branch in main reader; do
             (cd "$branch" && pnpm install --frozen-lockfile)
           done
       - name: Compare formats with the same fixture and record the changed field
@@ -65,26 +60,50 @@ jobs:
             }`;
           registerHooks({load(url,ctx,next){
             const loaded=next(url,ctx);
-            if(!url.endsWith(suffix))return loaded;
+            if (!url.endsWith(suffix) && !url.endsWith('/tests/project-copy-startup-recovery.test.ts')) return loaded;
             const text=typeof loaded.source==='string'?loaded.source:Buffer.from(loaded.source).toString();
+            if (url.endsWith('/tests/project-copy-startup-recovery.test.ts')) {
+              if (process.env.MIOON_FAT_REPEAT_SOURCE_RENAME !== '1') return loaded;
+              const stop = 'finally {fs.renameSync(displaced, source.projectFile);}';
+              const probe = `finally {
+                fs.renameSync(displaced, source.projectFile);
+                for (let i = 0; i < 8; i++) {
+                  fs.renameSync(source.projectFile, displaced);
+                  fs.renameSync(displaced, source.projectFile);
+                }
+              }`;
+              if (text.split(stop).length !== 2) throw Error('Expected one rename resume point');
+              return {...loaded, source: text.replace(stop, probe)};
+            }
             if(text.split(before).length!==2)throw Error('Expected one source snapshot comparison');
             return {...loaded,source:text.replace(before,after)};
           }});
           JS
-          export NODE_OPTIONS="--import=$work/inspect.mjs"
-          for round in 1 2 3 4; do
-            for branch in main reader; do
-              scratch="$(mktemp -d "$work/$branch.XXXXXX")"
-              mkdir -m 700 "$scratch/home" "$scratch/tmp"
-              printf '\nRound %s, ref %s\n' "$round" "$branch"
-              (
-                cd "$branch"
-                export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
-                node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' \
-                  tests/project-output-publication.test.ts tests/project-output-crash-recovery.test.ts \
-                  tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
-              ) > "$scratch/result.log" 2>&1 && status=0 || status=$?
-              sed -E "s|$GITHUB_WORKSPACE|<source>|g; s|$work|<scratch>|g" "$scratch/result.log"
-              printf 'FAT_COMPARISON %s %s %s\n' "$round" "$branch" "$status"
+          for branch in main reader; do
+            printf '\nWarm up with the standard macOS portable steps, ref %s\n' "$branch"
+            (
+              cd "$branch"
+              node scripts/tooling.ts typecheck &&
+              node scripts/tooling.ts test --suite=portable --concurrency=1 --reporter=tap &&
+              node --test --test-reporter=tap tests/actions-release.test.ts tests/actions-desktop-helpers.test.ts tests/actions-ffmpeg-install.test.ts tests/actions-ffmpeg-toolchain.test.ts tests/actions-test-shards.test.ts
+            ) > "$work/$branch-warmup.log" 2>&1 || { tail -80 "$work/$branch-warmup.log"; exit 1; }
+            tail -8 "$work/$branch-warmup.log"
+            for mode in baseline repeat-rename; do
+              for round in 1 2; do
+                scratch="$(mktemp -d "$work/$branch.XXXXXX")"
+                mkdir -m 700 "$scratch/home" "$scratch/tmp"
+                printf '\nRound %s, ref %s, mode %s\n' "$round" "$branch" "$mode"
+                (
+                  cd "$branch"
+                  export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
+                  export NODE_OPTIONS="--import=$work/inspect.mjs"
+                  if test "$mode" = repeat-rename; then export MIOON_FAT_REPEAT_SOURCE_RENAME=1; fi
+                  node --test --test-concurrency=1 --test-reporter=tap \
+                    --test-name-pattern='^(exFAT|FAT32) project copies publish the complete allocated file' \
+                    tests/project-copy-startup-recovery.test.ts
+                ) > "$scratch/result.log" 2>&1 && status=0 || status=$?
+                sed -E "s|$GITHUB_WORKSPACE|<source>|g; s|$work|<scratch>|g" "$scratch/result.log"
+                printf 'FAT_RENAME_PROBE %s %s %s %s\n' "$round" "$branch" "$mode" "$status"
+              done
             done
           done
