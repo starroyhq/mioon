@@ -66,6 +66,40 @@ test('no history means no source records or shadow cache are created',async t=>{
  unchanged(f.projectFile,before);assert.deepEqual(readdirSync(f.directory),['project.source.sqlite']);
 });
 
+for (const database of ['project', 'history'] as const) {
+ test(`closed copy reports exactly which ${database} source stat fields changed`, async t => {
+  const f = fixture(t), file = database === 'project' ? f.projectFile : f.history;
+  const project = evidence(f.projectFile), history = evidence(f.history);
+  const before = database === 'project' ? project.stat : history.stat;
+  const fields = database === 'project' ? ['dev', 'ino', 'size'] as const : ['mtimeNs', 'ctimeNs'] as const;
+  const changes = Object.fromEntries(fields.map(field => [field, before[field] + 1n]));
+  const sourceStateChanges = Object.fromEntries(fields.map(field => [field, {
+   before: String(before[field]), after: String(before[field] + 1n),
+  }]));
+  const lstat = fs.lstatSync;
+  try {
+   await assert.rejects(captureClosedProjectSnapshot({...f.options, onBoundary(phase) {
+    if (phase !== 'history-copied') return;
+    t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof lstat>) => {
+     const info = lstat(...args);
+     if (args[0] === file && info) Object.assign(info, changes, {atimeNs: before.atimeNs + 1n});
+     return info;
+    });
+    syncBuiltinESMExports();
+   }}), {
+    code: 'PROJECT_INVALID', status: 422, message: '项目文件的结构无效',
+    details: {database, reason: 'unusable', sourceStateChanges},
+   });
+  } finally {
+   t.mock.restoreAll();
+   syncBuiltinESMExports();
+  }
+  unchanged(f.projectFile, project);
+  unchanged(f.history, history);
+  assert.deepEqual(readdirSync(f.directory), []);
+ });
+}
+
 for(const version of [2,3,4,5,6,7,8,9] as const)test(`exact old history ${version} is copied without migration or requiring matching seen`,async t=>{
  const f=fixture(t),store=f.open();
  const document=store.tx(()=>captureProjectDocumentInside(store)),blob=encodeProjectDocument(document);store.close();

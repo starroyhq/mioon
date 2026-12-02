@@ -1,3 +1,4 @@
+import {isTimelineExportDuration} from './timeline-export-range.ts';
 import {isVolumeEnvelope} from './timeline-volume-envelope-processing.ts';
 import {isClipAudioRole} from './timeline-audio-role.ts';
 import {isTimelineClipColour} from './timeline-colour.ts';
@@ -38,7 +39,7 @@ export const FORMAT5_TIMELINE_FORMAT = 5;
 export const FORMAT6_TIMELINE_FORMAT = 6;
 export const isSequenceTimelineFormat = (format: unknown): format is typeof FORMAT5_TIMELINE_FORMAT | typeof FORMAT6_TIMELINE_FORMAT =>
   format === FORMAT5_TIMELINE_FORMAT || format === FORMAT6_TIMELINE_FORMAT;
-export interface TimelineRecordOptions {projectId?: unknown; format?: unknown}
+export interface TimelineRecordOptions {projectId?: unknown; format?: unknown; exportRange?: unknown}
 const acceptsFormat5ClipFlags = (options: TimelineRecordOptions): boolean => isSequenceTimelineFormat(options.format);
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
@@ -114,7 +115,8 @@ export function isTimelineRecord(value: unknown, {projectId, ...options}: Timeli
     clips.sort((a, b) => a.startFrame - b.startFrame);
     for (let i = 1; i < clips.length; i++) if (clips[i].startFrame < clips[i - 1].startFrame + clips[i - 1].durationFrames) return false;
   }
-  if (duration !== value.durationFrames || Object.hasOwn(value, 'subtitles') && !isTimelineSubtitles(value.subtitles, duration)) return false;
+  if (!isTimelineExportDuration(duration, value.durationFrames, options.exportRange) ||
+      Object.hasOwn(value, 'subtitles') && !isTimelineSubtitles(value.subtitles, value.durationFrames)) return false;
   // Structural caps bound serialization before checking the retained row cap.
   return encoder.encode(JSON.stringify(value)).byteLength <= TIMELINE_RESPONSE_BYTES;
 }

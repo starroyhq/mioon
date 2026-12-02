@@ -13,6 +13,7 @@ import {inspectCopiedProjectFile} from '../packages/business/src/project-file/ba
 import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {fileIdentityOfStats} from '../packages/business/src/app-db/identity.ts';
 import {isProjectFileHeld} from '../packages/business/src/project-file/index.ts';
+import {AppError} from '../packages/contracts/src/app-error.ts';
 import {failProjectMountRead, mountProjectVolumeFixture, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 
@@ -394,6 +395,15 @@ for (const format of ['exFAT', 'FAT32'] as const) {
           assert.equal(fs.existsSync(stage.target), false);
         }
       }
+    } catch (error) {
+      // assert.rejects retains the original error in actual but TAP omits its details.
+      // For crash workers, the SIGKILL assertions already include their stderr.
+      const cause = error instanceof assert.AssertionError ? error.actual : error;
+      if (cause instanceof AppError && cause.code === 'PROJECT_INVALID' &&
+          cause.details && typeof cause.details === 'object' && 'sourceStateChanges' in cause.details) {
+        t.diagnostic(`FAT copy source state ${format} ${JSON.stringify(cause.details)}`);
+      }
+      throw error;
     } finally {await close();}
   });
 }

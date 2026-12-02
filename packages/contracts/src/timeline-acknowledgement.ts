@@ -202,7 +202,7 @@ export function isTimelineRenderRecord(value: unknown, input: unknown, options: 
   if (!fields(snapshot, snapshotFields, snapshotOptionalFields) || !isTimelineExportSnapshot(snapshot,{purpose:request.purpose,exportSettings:request.exportSettings,input}) || !isTimelineSubtitleSnapshotProfile(snapshot) || !isVolumeEnvelopeProcessingSnapshot(snapshot)) return false;
   const snapshotRecord = snapshot as Rec;
   const timeline = snapshotRecord.timeline as TimelineRecord;
-  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId}) ||
+  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId, exportRange: snapshotRecord.exportRange}) ||
       timeline.revision !== request.expectedRevision || !timeline.clips.length ||
       (request.timelineId !== undefined && timeline.id !== request.timelineId) ||
       !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > 100 ||

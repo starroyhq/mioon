@@ -62,6 +62,13 @@ const issue=(code: string,severity='error'): PreflightIssue=>({code,severity,mes
 const canonical=(v: unknown): string|undefined=>JSON.stringify(v,(_key: string,x: unknown)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.entries(x).sort(([a],[b])=>a.localeCompare(b))):x);
 const object=(value: unknown): value is Record<string, unknown>=>(value!==null&&typeof value==='object'&&!Array.isArray(value));
 export const timelineSnapshotHash=(snapshot: unknown): string=>createHash('sha256').update(canonical(snapshot) as string).digest('hex');
+
+/** A delivery name can be chosen after checking the content and settings. */
+export function sequenceExportBindingHash(snapshot: unknown): string {
+ if (!object(snapshot) || !Object.hasOwn(snapshot, 'deliveryName')) return timelineSnapshotHash(snapshot);
+ const {deliveryName: _name, ...binding} = snapshot;
+ return timelineSnapshotHash(binding);
+}
 function summary(snapshot: TimelinePreflightSnapshot,verified?: Map<string, {hasAudio?: boolean}>|null): Record<string, unknown>|null{
  const t=snapshot.timeline,assets=verified??new Map(snapshot.assets.map(a=>[a.id,a])),tracks=new Map(t.tracks.map(lane=>[lane.id,lane]));
  if(!isTimelineExportRangeWithinDuration(snapshot,t.durationFrames)||!timelineOutputPreset(t)||!Number.isInteger(t.durationFrames)||t.durationFrames<0||t.durationFrames>18000)return null;
@@ -99,7 +106,8 @@ function classify(error: unknown): [string,string]{
 export function createTimelinePreflightServices(store: PreflightStore,{signal:ownerSignal,probe=probeTimelineSource,limits=EXPORT_PREFLIGHT_LIMITS,beforeEffect:hostBeforeEffect}: PreflightServiceOptions={}){
  const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null}=>{
   if(isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))){
-   const projection=readFormat5RenderProjection(store as never);
+   const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
+   const projection=readFormat5RenderProjection(store as never,range);
    if(!projection)return {timeline:null,snapshot:null};
    return {timeline:projection.legacy,snapshot:freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot};
   }
@@ -108,6 +116,9 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(read.snapshot)assertTransitionImageBudget(read.snapshot as never);
   return read;
  };
+ const bindingHash = (snapshot: unknown): string =>
+  isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))
+   ? sequenceExportBindingHash(snapshot) : timelineSnapshotHash(snapshot);
  const active=new Set<PreflightAttempt>();let stopped=false,shutdownFailure: unknown;
  async function preflight(input: PreflightInput,{signal:callSignal}: PreflightCallOptions={}): Promise<TimelinePreflightReport>{
   assertProjectStore(store);
@@ -123,7 +134,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  if(isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))){
+  const nativeTimeline=isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)));
+  if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
     report.timelineId=format5Timeline.id;report.timelineRevision=format5Timeline.revision;
@@ -140,6 +152,9 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
      report.issues=blockers.slice(0,EXPORT_PREFLIGHT_LIMITS.issues).map(blocker=>({code:blocker.code,severity:'error',
        message:messages[blocker.code],clipId:blocker.clipId,...(blocker.shotTitle?{shotTitle:blocker.shotTitle}:{})}));
      return report;
+    }
+    if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
+     report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
     }
    }
   }
@@ -161,7 +176,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    const failure=error as {code?: string};if(failure.code==='NOT_FOUND')throw error;
    const [status,code]=referenceTimedOut?['incomplete','PREFLIGHT_TIMEOUT']:classify(error);
    report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];
-   if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=timelineSnapshotHash(initial.snapshot);report.summary=summary(initial.snapshot);report.checks.totalAssets=initial.snapshot.assets.length;}
+   if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot);report.checks.totalAssets=initial.snapshot.assets.length;}
    const unavailable=error as {details?:{assetId?:unknown}};
    const assetId=unavailable.details?.assetId;
    if(typeof assetId==='string'&&initial?.snapshot?.assets.some(asset=>asset.id===assetId))report.issues[0].assetId=assetId;
@@ -169,8 +184,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   }finally{referenceController.abort();}
   if(!initial.timeline){report.issues=[issue('TIMELINE_MISSING')];return report;}
   report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;
-  report.snapshotHash=timelineSnapshotHash(initial.snapshot);report.summary=summary(initial.snapshot!);report.checks.totalAssets=initial.snapshot!.assets.length;
-  const rangeIssue=timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
+  report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot!);report.checks.totalAssets=initial.snapshot!.assets.length;
+  const rangeIssue=nativeTimeline?null:timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
   if(rangeIssue){report.snapshotHash=null;report.summary=null;}
   if(initial.timeline.revision!==input.expectedRevision){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];return report;}
   if(rangeIssue){report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;}
@@ -183,8 +198,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    if(validateSubtitleSnapshotProfile(validation))report.checks.subtitles={profileId:(validation as TimelinePreflightSnapshot).subtitleProfile!.profileId,fontVerified:false,inkMeasured:false};
    const savedAssets=new Map<string, TimelinePreflightSnapshotAsset>(validation.assets.map((a: TimelinePreflightSnapshotAsset)=>[a.id,a]));
    const trackFn=(timeline: TimelineRecord,id: string)=>timeline.tracks.find(t=>t.id===id)!;
-   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true});
-   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never});
+   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true,exportRange:validation.exportRange});
+   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,exportRange:validation.exportRange});
   }
   catch{report.issues=[issue('INVALID_TIMELINE_SNAPSHOT')];return report;}
   const remaining=limits.timeoutMs-(performance.now()-started);
@@ -232,7 +247,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    let current;
    try{beforeEffect?.();current=readSnapshot(input);}
    catch{if(hostEffectFailure)throw hostEffectFailure;current=null;}
-   if(!current?.snapshot||timelineSnapshotHash(current.snapshot)!==report.snapshotHash){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];}
+   if(!current?.snapshot||bindingHash(current.snapshot)!==report.snapshotHash){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];}
    return report;
   })();
   return work;

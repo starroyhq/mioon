@@ -70,6 +70,12 @@ test('a failed receipt maps its bounded code to plain language without exposing 
   const reason=find(tree,'export-failure-reason').props.children as string;
   assert.match(reason,/素材或范围/);assert.doesNotMatch(reason,/EXPORT_BLOCKED|PRIVATE|\/Users\//);
 });
+test('changed export source directs the desktop user to relink or import again', () => {
+  const h = harness({projectId: PROJECT, record: {id: 'changed-source', projectId: PROJECT, status: 'failed',
+    error: {code: 'MANAGED_SOURCE_CHANGED'}}, attempted: true, phase: 'ready'});
+  const reason = find(h.render(), 'export-failure-reason').props.children;
+  assert.equal(reason, '导出素材文件已更改。请重新链接或重新导入素材，再导出。');
+});
 test('failed and cancelled exports return to step one for an explicit new check and confirmation',()=>{
  for (const code of ['INVALID_MEDIA','EXPORT_CANCELLED']) {
   let record:ExportWorkflowRecord|null={id:'first-export',projectId:PROJECT,status:'failed',error:{code,retryable:code==='INVALID_MEDIA'}};

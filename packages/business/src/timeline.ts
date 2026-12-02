@@ -14,6 +14,7 @@ import {assertTimelineAudioRoleWorkspace as legacyAssertAudioRoleWorkspace,usesT
 import {createTimelineLoudnessTransactions} from './timeline-loudness-transactions.ts';
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {freezeFormat5RenderSnapshot} from './format5-timeline-render.ts';
+import {sequenceExportBindingHash} from './timeline-preflight.ts';
 import {createAgentTimelineMoveBoundary, createAgentTimelineGainBoundary} from './agent/timeline-edit-domain.ts';
 import {createSubtitleMutations} from './timeline-subtitles.ts';
 import {randomUUID} from 'node:crypto';
@@ -409,7 +410,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const frozen=freezeFormat5RenderSnapshot(store,input);
    if(expectedTimelineId!==undefined&&(frozen as {timeline:{id:string}}).timeline.id!==expectedTimelineId)
     throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','项目中的时间线或关联素材不可用',404);
-   if(input.preflightSnapshotHash!==undefined&&hash(frozen)!==input.preflightSnapshotHash)
+   if(input.preflightSnapshotHash!==undefined&&sequenceExportBindingHash(frozen)!==input.preflightSnapshotHash)
     throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409);
    return frozen;
   }
@@ -445,9 +446,33 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
      .get(input.requestId as string) as {requestHash?:string;response?:string}|undefined;
    if(previous){
     if(previous.requestHash!==requestHash)throw new AppError('IDEMPOTENCY_CONFLICT','同一时间线请求 ID 已用于不同内容',409,{requestId:input.requestId});
-    return JSON.parse(String(previous.response));
+    const accepted=JSON.parse(String(previous.response));
+    // The admission receipt stays immutable for desktop intent recovery.
+    // Exact replay can also surface this job's terminal source refusal.
+    if(input.purpose==='export'&&input.preflightSnapshotHash!==undefined){
+     const failure=db.prepare(`SELECT json_extract(data,'$.error') AS error, json_extract(data,'$.updatedAt') AS updatedAt,
+      json_extract(data,'$.renderAttemptId') AS renderAttemptId, json_extract(data,'$.audioCheck') AS audioCheck
+      FROM main.exports WHERE id=? AND projectId=? AND json_extract(data,'$.requestId')=?
+      AND json_extract(data,'$.status')='failed' AND json_extract(data,'$.error.code')='MANAGED_SOURCE_CHANGED'
+      AND length(CAST(json_extract(data,'$.error') AS BLOB))<=4096
+      AND coalesce(length(CAST(json_extract(data,'$.audioCheck') AS BLOB)),0)<=16384`)
+      .get(accepted.id,input.projectId as string,input.requestId as string);
+     if(typeof failure?.error==='string')return {...accepted,status:'failed',error:JSON.parse(failure.error),updatedAt:failure.updatedAt,
+      ...(typeof failure.renderAttemptId==='string'?{renderAttemptId:failure.renderAttemptId}:{}),
+      ...(typeof failure.audioCheck==='string'?{audioCheck:JSON.parse(failure.audioCheck)}:{})};
+    }
+    return accepted;
    }
-   const frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);
+   const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
+    {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};
+   let frozen: unknown;
+   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);}
+   catch(error) {
+    if(input.preflightSnapshotHash!==undefined&&error instanceof AppError&&
+     ['TIMELINE_SOURCE_UNAVAILABLE','EXPORT_BLOCKED','EMPTY_TIMELINE'].includes(error.code)) stale();
+    throw error;
+   }
+   if(input.preflightSnapshotHash!==undefined&&sequenceExportBindingHash(frozen)!==input.preflightSnapshotHash) stale();
    const createdAt=now();
    const result={id:randomUUID(),projectId:input.projectId,requestId:input.requestId,mode:'timeline',purpose:input.purpose,
      timelineRevision:(frozen as {timeline:{revision:number}}).timeline.revision,snapshot:frozen,status:'queued',
