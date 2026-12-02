@@ -2,11 +2,12 @@ import {createHash} from 'node:crypto';
 import {closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, rmdirSync, unlinkSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import {open} from 'node:fs/promises';
+import type {FileHandle} from 'node:fs/promises';
 import path from 'node:path';
 import {fcpCleanupJournalSchema, fcpCleanupTaskIdSchema} from '../../contracts/src/fcp-export-recovery.ts';
-import type {Allocation, FcpCleanupJournal, FcpContentProof, FcpFileProof, FileIdentity} from '../../contracts/src/fcp-export-recovery.ts';
+import type {Allocation, FcpCleanupJournal, FcpContentProof, FcpCopySourceProof, FcpFileProof, FileIdentity} from '../../contracts/src/fcp-export-recovery.ts';
 import {ensurePrivateDirectory, readPrivateFile, removePrivateFile, validateManagedDirectory, writePrivateFileAtomic} from '../../contracts/src/private-storage.ts';
-import {fcpFileIdentity} from './fcp-export-plan.ts';
+import {fcpFileIdentity, fcpSourceIdentity} from './fcp-export-plan.ts';
 import {syncCopiedDirectory} from './project-file/backup.ts';
 
 const maxBytes = 2 * 1024 * 1024;
@@ -94,24 +95,67 @@ function canRemoveFcpCompanion(file: string, expected: FcpContentProof | null | 
   return current?.stamp === expected.stamp && current.size === expected.size && current.sha256 === expected.sha256;
 }
 
-async function removeProvenFile(file: string, proof: FcpFileProof, guard: () => boolean): Promise<void> {
-  const qualifies = (info: BigIntStats | undefined) => info?.isFile() && info.nlink === 1n &&
-    info.size === BigInt(proof.size) && fcpFileIdentity(info) === proof.stamp;
+type PermitSource = (source: FcpCopySourceProof, beforeEffect: () => void) => Promise<{file: string; check: () => void}>;
+
+async function hashWithPrefix(fd: FileHandle, length: number, prefixLength: number, check: () => void) {
+  const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(1024 * 1024);
+  let prefixSha256 = prefixLength === 0 ? hash.copy().digest('hex') : '';
+  for (let offset = 0; offset < length;) {
+    check();
+    const end = offset < prefixLength ? prefixLength : length;
+    const {bytesRead} = await fd.read(buffer, 0, Math.min(buffer.length, end - offset), offset);
+    if (!bytesRead) throw new Error('FCP recovery file ended during verification');
+    hash.update(buffer.subarray(0, bytesRead));
+    offset += bytesRead;
+    if (offset === prefixLength) prefixSha256 = hash.copy().digest('hex');
+  }
+  return {sha256: hash.digest('hex'), prefixSha256};
+}
+
+async function proveCopiedPrefix(source: FcpCopySourceProof, length: number, sha256: string,
+  permitSource: PermitSource, checkBundle: () => void): Promise<(() => void) | null> {
+  const media = await permitSource(source, checkBundle);
+  const matches = (info: BigIntStats | undefined) =>
+    info?.isFile() && fcpSourceIdentity(info) === source.stamp && info.size === BigInt(source.size);
+  const check = () => {
+    media.check();
+    if (!matches(stat(media.file))) throw new Error('FCP recovery source changed');
+  };
+  check();
+  const fd = await open(media.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!matches(await fd.stat({bigint: true}))) return null;
+    // Confirm the entire original, even where timestamps cannot distinguish
+    // an in-place edit on FAT. Compute the comparison prefix in the same pass.
+    const hashes = await hashWithPrefix(fd, source.size, length, check);
+    if (hashes.sha256 !== source.sha256 || hashes.prefixSha256 !== sha256 || !matches(await fd.stat({bigint: true}))) return null;
+    check();
+    return check;
+  } finally {await fd.close();}
+}
+
+async function removeProvenFile(file: string, proof: FcpFileProof, guard: () => boolean, permitSource: PermitSource): Promise<void> {
   if (!guard()) return;
   const initial = stat(file);
-  if (!initial || !qualifies(initial) || realpathSync(file) !== file) return;
+  if (!initial?.isFile() || initial.nlink !== 1n || fcpFileIdentity(initial) !== proof.stamp || realpathSync(file) !== file) return;
+  if (initial.size < BigInt(proof.size)) return;
+  const longer = initial.size > BigInt(proof.size);
+  if (longer && (!proof.source || initial.size > BigInt(proof.source.size))) return;
+  const check = () => {if (!guard()) throw new Error('FCP recovery directory changed');};
   const fd = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     if (!sameEpoch(initial, await fd.stat({bigint: true}))) return;
-    const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(1024 * 1024);
-    for (let offset = 0; offset < proof.size;) {
-      if (!guard()) return;
-      const {bytesRead} = await fd.read(buffer, 0, Math.min(buffer.length, proof.size - offset), offset);
-      if (!bytesRead) return;
-      hash.update(buffer.subarray(0, bytesRead));
-      offset += bytesRead;
+    const length = Number(initial.size);
+    const {sha256, prefixSha256} = await hashWithPrefix(fd, length, proof.size, check);
+    if (prefixSha256 !== proof.sha256) return;
+    let checkSource: (() => void) | null = null;
+    if (longer) {
+      checkSource = await proveCopiedPrefix(proof.source!, length, sha256, permitSource, check);
+      if (!checkSource) return;
     }
-    if (hash.digest('hex') !== proof.sha256 || !sameEpoch(initial, await fd.stat({bigint: true})) || !guard() ||
+    if (!sameEpoch(initial, await fd.stat({bigint: true}))) return;
+    checkSource?.();
+    if (!guard() ||
         !canRemoveFcpCompanion(file, proof.companion) || !sameEpoch(initial, stat(file))) return;
     unlinkSync(file);
   } finally {await fd.close();}
@@ -119,7 +163,7 @@ async function removeProvenFile(file: string, proof: FcpFileProof, guard: () => 
 
 /** Without a matching per-entry journal an old package can only be removed if it is already empty. */
 export async function clearFcpPackage(allocation: Allocation, journal: FcpCleanupJournal | null,
-  signal?: AbortSignal): Promise<'cleared' | 'retained' | 'pending'> {
+  permitSource: PermitSource, signal?: AbortSignal): Promise<'cleared' | 'retained' | 'pending'> {
   const {parent, bundle} = allocation;
   const available = () => !signal?.aborted && sameDirectory(parent);
   try {
@@ -130,7 +174,7 @@ export async function clearFcpPackage(allocation: Allocation, journal: FcpCleanu
     const media = journal?.media;
     const withinMedia = () => withinBundle() && !!media && sameDirectory(media);
     for (const item of journal?.files ?? []) {
-      try {await removeProvenFile(path.join(bundle.path, item.file), item, item.file.startsWith('Media/') ? withinMedia : withinBundle);}
+      try {await removeProvenFile(path.join(bundle.path, item.file), item, item.file.startsWith('Media/') ? withinMedia : withinBundle, permitSource);}
       catch { /* Leave a file that cannot be proved through its open descriptor. */ }
     }
     if (media && withinMedia() && readdirSync(media.path).length === 0 &&

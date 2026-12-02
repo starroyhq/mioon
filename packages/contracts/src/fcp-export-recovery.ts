@@ -6,9 +6,13 @@ const allocation = z.object({parent: identity, bundle: identity}).strict().refin
   path.dirname(bundle.path) === parent.path && path.extname(bundle.path) === '.fcpxmld');
 const contentProof = z.object({stamp: z.string(), size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   sha256: z.string().regex(/^[a-f0-9]{64}$/u)}).strict();
-const fileProof = contentProof.extend({file: z.string().regex(/^(?:Info\.fcpxml|missing\.md|manifest\.json|Media\/[^/\\:\x00]+)$/u),
-  companion: contentProof.nullable()});
 export const fcpCleanupTaskIdSchema = z.string().uuid();
+const copySourceProof = contentProof.extend({
+  assetId: fcpCleanupTaskIdSchema, referenceRevision: z.number().int().nonnegative(),
+});
+const fileProof = contentProof.extend({file: z.string().regex(/^(?:Info\.fcpxml|missing\.md|manifest\.json|Media\/[^/\\:\x00]+)$/u),
+  companion: contentProof.nullable(), source: copySourceProof.optional(),
+}).refine(({file, source, size}) => !source || file.startsWith('Media/') && size <= source.size);
 
 /** Application-private proof. The legacy allocation, publication and task shapes stay separate. */
 export const fcpCleanupJournalSchema = z.object({version: z.literal(1), projectId: fcpCleanupTaskIdSchema, exportId: fcpCleanupTaskIdSchema,
@@ -20,5 +24,6 @@ export const fcpCleanupJournalSchema = z.object({version: z.literal(1), projectI
 export type Allocation = z.infer<typeof allocation>;
 export type FileIdentity = z.infer<typeof identity>;
 export type FcpContentProof = z.infer<typeof contentProof>;
+export type FcpCopySourceProof = z.infer<typeof copySourceProof>;
 export type FcpFileProof = z.infer<typeof fileProof>;
 export type FcpCleanupJournal = z.infer<typeof fcpCleanupJournalSchema>;
