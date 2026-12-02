@@ -1,9 +1,20 @@
-import {validAssetLocator} from './asset-reference-record.ts';
+import {isDeepStrictEqual} from 'node:util';
+import {readBoundedProjectAsset, validAssetLocator} from './asset-reference-record.ts';
 import {readTimelineStorage, timelineStorageChanged} from './project-file/timeline-storage.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import {AppError} from '../../contracts/src/app-error.ts';
-import {admitProjectAssetSource, isProjectAssetHashPreparing, prepareProjectAssetHash, registeredProjectStore} from './project-media-storage.ts';
+import {admitProjectAssetSource, isProjectAssetHashPreparing, prepareProjectAssetHash, registeredProjectStore, validatedProjectAssetSource} from './project-media-storage.ts';
+import {sameManagedFile} from './managed-media.ts';
 import type {VerifiedManagedSource} from './managed-media.ts';
+
+/** The consumers use decoder metadata and the persisted locator, not asset
+ * names or unrelated rows. Keep the reference revision even for equal bytes. */
+function sourceRecord(asset: Record<string, unknown>) {
+ const {id, projectId, sizeBytes, sha256, mimeType, duration, width, height, hasAudio, hasVideo,
+  reference, referenceRevision, relativePath} = asset;
+ return {id, projectId, sizeBytes, sha256, mimeType, duration, width, height, hasAudio, hasVideo,
+  reference, referenceRevision, relativePath};
+}
 
 /** Only this timeline's bounded dependency set is prepared. Pure history and
  * coherent-snapshot readers continue to perform SQLite reads only. */
@@ -28,37 +39,72 @@ export async function prepareTimelineReferenceHashes(store: {db: DatabaseSync; r
   if (typeof clip.assetId !== 'string') throw new AppError('TIMELINE_SOURCE_UNAVAILABLE', '时间线素材不可用', 409);
   if (clipId === undefined || clip.id === clipId) ids.add(clip.assetId);
  }
- const stale = (): never => {throw new AppError(preflight ? 'PREFLIGHT_STALE' : 'TIMELINE_SOURCE_UNAVAILABLE', '检查期间时间线已有变化', 409);};
+ const stale: () => never = () => {throw new AppError(preflight ? 'PREFLIGHT_STALE' : 'TIMELINE_SOURCE_UNAVAILABLE', '检查期间时间线已有变化', 409);};
+ const unavailable: () => never = () => {throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','时间线素材不可用',409);};
+ const readAsset = (id: string) =>
+  readBoundedProjectAsset(store.db, projectId, id);
+ const expectedSources = new Map<string, ReturnType<typeof sourceRecord>>();
+ const admittedFiles = new Map<string, Pick<VerifiedManagedSource, 'file' | 'info'>>();
+ if (before.format5) {
+  for (const id of ids) {
+   const asset = readAsset(id);
+   if (!asset) unavailable();
+   expectedSources.set(id, sourceRecord(asset));
+  }
+ }
+ const checkAsset = (id: string, asset: ReturnType<typeof readAsset>): void => {
+  if (before.format5 && (!asset || !isDeepStrictEqual(sourceRecord(asset), expectedSources.get(id)))) stale();
+ };
  let expectedStamp = before.stamp;
+ const checkTimeline = () => {
+  const current = readTimelineStorage(store.db, projectId);
+  if (!current || before.raw !== current.raw || before.format5 !== current.format5 ||
+   !before.format5 && timelineStorageChanged({...before, stamp: expectedStamp}, current)) return stale();
+  return current.stamp ?? undefined;
+ };
  let total = 0, preparedBytes = 0;
  for (const id of ids) {
   signal?.throwIfAborted(); beforeEffect?.();
-  const asset = owner.get('assets', id) as {projectId?: unknown; sizeBytes?: unknown; sha256?:unknown; mimeType?:unknown} | undefined;
-  if (!asset || asset.projectId !== projectId) throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','时间线素材不可用',409);
+  const asset = readAsset(id);
+  checkAsset(id, asset);
+  if (!asset || asset.projectId !== projectId) unavailable();
   if (preflight && isProjectAssetHashPreparing(owner, id)) throw new AppError('PREFLIGHT_BUSY', '素材还在准备。', 409);
   if(asset.sha256===null){
-   if(typeof asset.sizeBytes!=='number'||!Number.isSafeInteger(asset.sizeBytes)||asset.sizeBytes<1||asset.sizeBytes>maxBytes||total+asset.sizeBytes>totalBytes)throw new AppError('PREFLIGHT_BUDGET','素材完整哈希超出本次检查预算',409);
-   total+=asset.sizeBytes;
-   if(asset.mimeType!=='video/mp4'&&asset.mimeType!=='video/webm')throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','时间线素材不可用',409);
+   const {sizeBytes, mimeType} = asset;
+   if(typeof sizeBytes!=='number'||!Number.isSafeInteger(sizeBytes)||sizeBytes<1||sizeBytes>maxBytes||total+sizeBytes>totalBytes)throw new AppError('PREFLIGHT_BUDGET','素材完整哈希超出本次检查预算',409);
+   total+=sizeBytes;
+   if(mimeType!=='video/mp4'&&mimeType!=='video/webm')unavailable();
    try {
     const prepared = await prepareProjectAssetHash(store.root, id, {signal, beforeEffect, maxBytes,
-     expectedContentStamp: expectedStamp ?? undefined, retainSource: preflight,
+     retainSource: preflight || before.format5, ...(before.format5 ? {beforeCommit: checkTimeline}
+      : {expectedContentStamp: expectedStamp ?? undefined}),
      onBytes: bytes => {preparedBytes+=bytes;if(preparedBytes>totalBytes)throw new AppError('PREFLIGHT_BUDGET','素材完整哈希超出本次检查预算',409);onBytes?.(bytes);}});
+    if (preflight && prepared.source) preparedSources.set(id, prepared.source);
     expectedStamp = prepared.contentStamp;
-    if (prepared.source) preparedSources.set(id, prepared.source);
+    if (before.format5) {
+     expectedSources.set(id, sourceRecord(prepared.asset));
+     admittedFiles.set(id, prepared.source ?? validatedProjectAssetSource(store.root, prepared.asset));
+    }
    } catch (error) {
     if ((error as {code?: string})?.code === 'PREFLIGHT_STALE') stale();
     throw error;
    }
   }else{
-   await admitProjectAssetSource(store.root,id,{signal,beforeEffect});
+   const admitted = await admitProjectAssetSource(store.root,id,{signal,beforeEffect});
+   if (before.format5) admittedFiles.set(id, admitted);
   }
  }
  signal?.throwIfAborted(); beforeEffect?.();
- const after = readTimelineStorage(store.db, projectId);
- // The timeline bytes stay frozen. Only stamps witnessed inside our exact
- // asset CAS transaction can advance the boundary of this preparation.
- if (!after || before.raw !== after.raw || timelineStorageChanged({...before, stamp: expectedStamp}, after)) stale();
+ checkTimeline();
+ // Nothing after this fence awaits media. Compare the same records and files
+ // that were admitted, allowing only our own exact asset hash CAS above.
+ for (const [id, admitted] of admittedFiles) {
+  const current = readAsset(id);
+  if (!current) stale();
+  checkAsset(id, current);
+  const source = validatedProjectAssetSource(store.root, current);
+  if (source.file !== admitted.file || !sameManagedFile(source.info, admitted.info)) stale();
+ }
  return {preparedBytes, preparedSources};
 }
 
@@ -72,9 +118,8 @@ export function hasSampledTimelineReferences(store:{db:DatabaseSync;root:string}
  if(!timeline||typeof timeline!=='object'||!('clips' in timeline)||!Array.isArray(timeline.clips)||timeline.clips.length>100)return false;
  for(const clip of timeline.clips){
   if(!clip||typeof clip!=='object'||typeof clip.id!=='string'||typeof clip.assetId!=='string'||clipId!==undefined&&clip.id!==clipId)continue;
-  const source=store.db.prepare("SELECT CASE WHEN typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND 16384 THEN data END AS data FROM assets WHERE id=? AND projectId=?").get(clip.assetId,projectId);
-  let asset:unknown;try{asset=typeof source?.data==='string'?JSON.parse(source.data):null;}catch{continue;}
-  if(asset&&typeof asset==='object'&&'projectId' in asset&&asset.projectId===projectId&&'id' in asset&&asset.id===clip.assetId&&validAssetLocator(store.db,asset)&&'sha256' in asset&&asset.sha256===null&&'mimeType' in asset&&(asset.mimeType==='video/mp4'||asset.mimeType==='video/webm'))return true;
+  const asset=readBoundedProjectAsset(store.db,projectId,clip.assetId);
+  if(asset&&validAssetLocator(store.db,asset)&&asset.sha256===null&&(asset.mimeType==='video/mp4'||asset.mimeType==='video/webm'))return true;
  }
  return false;
 }
