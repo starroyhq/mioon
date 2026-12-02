@@ -13,7 +13,7 @@ import {run} from '../packages/business/src/media-runtime.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createClient} from '../packages/client/src/index.ts';
 import {exportPreflightResponseSchema} from '../packages/contracts/src/export-preflight.ts';
-import {projectRpcPath} from '../packages/contracts/src/project-file.ts';
+import {projectApiPath, projectRpcPath} from '../packages/contracts/src/project-file.ts';
 import type {SequenceEditEnvelope} from '../packages/contracts/src/sequence-edit.ts';
 import {TIMELINE_EXPORT_DEFAULT_SETTINGS} from '../packages/contracts/src/timeline-export-profile.ts';
 import {startServer, type InspectProject} from './helpers/test-server.ts';
@@ -68,10 +68,14 @@ for (const {route, prepared, endFrame, issue} of cases) {
     }
     await apply('sequence.board.edit', {kind: 'board-root-create', name: 'Synthetic sequence', position: {x: 0, y: 0}});
     await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId, trackId: null, startFrame: 0});
+    const hasPlaceholderOutsideRange = !prepared && !issue;
+    if (hasPlaceholderOutsideRange) {
+      await apply('sequence.board.edit', {kind: 'board-shot-append', name: 'Unfinished shot'});
+    }
     const {projectFormatVersion, timeline} = await rpc<{projectFormatVersion: number;
       timeline: {id: string; revision: number; clips: {assetId: string}[]}}>('project.get', {projectId});
     assert.equal(projectFormatVersion, FORMAT5_PROJECT_SCHEMA_VERSION);
-    assert.deepEqual(timeline.clips.map(clip => clip.assetId), [assetId]);
+    assert.deepEqual(timeline.clips.map(clip => clip.assetId), hasPlaceholderOutsideRange ? [assetId, null] : [assetId]);
     const before = reference();
     assert.ok(before);
     if (prepared) assert.match(String(before.sha256), /^[a-f0-9]{64}$/u);
@@ -106,13 +110,56 @@ for (const {route, prepared, endFrame, issue} of cases) {
     }
     assert.deepEqual(reference(), afterFirst);
 
+    if (hasPlaceholderOutsideRange) await t.test('desktop delivery accepts the freshly checked range and a new name', async () => {
+      assert.ok(server);
+      const origin = server.url, token = server.token;
+      const root = origin + projectApiPath(projectId, 'local-delivery');
+      type Intent = {intentId: string; outcome: {status: string; code?: string}};
+      type Envelope = {projectId: string; workspaceScope: string; instanceId: string; intentRevision: number;
+        draftRevision: number; draft: {draftId: string; raw: {deliveryName: string}} | null; intent: Intent | null};
+      const delivery = async <T>(route: string, method = 'GET', data?: unknown) => {
+        const response = await fetch(root + route, {method, headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
+          ...(data === undefined ? {} : {body: JSON.stringify(data)}), signal: AbortSignal.timeout(15_000)});
+        const reply = await response.json() as {ok: boolean; data: T};
+        assert.equal(response.status, 200, JSON.stringify(reply));
+        assert.equal(reply.ok, true);
+        return reply.data;
+      };
+      const chosen = {startFrame: 2, endFrame: 30};
+      const exportSettings = {...TIMELINE_EXPORT_DEFAULT_SETTINGS, rateControl: {mode: 'bitrate', targetKbps: 2000}};
+      const checked = exportPreflightResponseSchema.parse(await rpc('timeline.export.preflight',
+        {...input, exportSettings, exportRange: chosen, deliveryName: 'Name at check'}));
+      assert.equal(checked.status, 'ready', JSON.stringify(checked));
+      assert.ok(checked.snapshotHash);
+      const original = await delivery<Envelope>(`?projectId=${projectId}`);
+      const binding = {projectId, workspaceScope: original.workspaceScope, instanceId: original.instanceId};
+      const draftName = {deliveryName: 'Name after check'};
+      const draft = await delivery<Envelope>('/draft', 'PUT', {...binding, expectedDraftRevision: original.draftRevision,
+        draftId: randomUUID(), timelineId: timeline.id, baseRevision: timeline.revision, raw: draftName});
+      assert.ok(draft.draft);
+      const intentId = randomUUID();
+      const prepared = await delivery<Envelope>('/prepare', 'POST', {...binding, expectedIntentRevision: draft.intentRevision,
+        expectedIntentId: draft.intent?.intentId ?? null, intentId, timelineId: timeline.id, baseRevision: timeline.revision,
+        draft: {draftId: draft.draft.draftId, raw: draft.draft.raw, revision: draft.draftRevision},
+        input: {...input, ...draftName, exportSettings, exportRange: chosen, purpose: 'export',
+          requestId: randomUUID(), preflightSnapshotHash: checked.snapshotHash}});
+      const accepted = await delivery<{envelope: Envelope; response: {snapshot: {
+        deliveryName: string; exportRange: unknown; timeline: {clips: {assetId: string}[]}}}}>('/execute', 'POST',
+        {...binding, intentId, expectedIntentRevision: prepared.intentRevision});
+      assert.equal(accepted.envelope.intent?.outcome.status, 'accepted', JSON.stringify(accepted.envelope.intent?.outcome));
+      assert.equal(accepted.response.snapshot.deliveryName, draftName.deliveryName);
+      assert.deepEqual(accepted.response.snapshot.exportRange, chosen);
+      assert.deepEqual(accepted.response.snapshot.timeline.clips.map(clip => clip.assetId), [assetId]);
+    });
+
     if (prepared) await t.test('format 5 render replay and revision rejection agree across HTTP, CLI, and MCP', {timeout: 45_000}, async () => {
       assert.ok(server);
       assert.ok(first.snapshotHash);
       const {url, token} = server;
       const env = {...mediaEnvironment(), MIOON_BASE_URL: url, MIOON_TOKEN: token};
-      const request = {...input, purpose: 'export', requestId: randomUUID(), preflightSnapshotHash: first.snapshotHash};
-      const callHttp = async (body: typeof request) => {
+      const request = {...input, purpose: 'export', requestId: randomUUID(), preflightSnapshotHash: first.snapshotHash,
+        deliveryName: 'Renamed after check'};
+      const callHttp = async (body: Omit<typeof request, 'exportSettings'> & {exportSettings: unknown}) => {
         const response = await fetch(url + projectRpcPath(projectId), {
           method: 'POST', redirect: 'error', headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
           body: JSON.stringify({operation: 'timeline.render', input: body}), signal: AbortSignal.timeout(15_000),
@@ -153,6 +200,23 @@ for (const {route, prepared, endFrame, issue} of cases) {
         assert.deepEqual(receipt(request.requestId), originalReceipt);
         const exportsBeforeRejection = exportRows();
         assert.equal(exportsBeforeRejection.length, 1);
+        const wrong = {...request, requestId: randomUUID(), preflightSnapshotHash: '0'.repeat(64)};
+        const rejected = await callHttp(wrong);
+        assert.equal(rejected.status, 409);
+        assert.deepEqual(rejected.envelope.ok ? null : rejected.envelope.error.code, 'PREFLIGHT_STALE');
+        assert.deepEqual(rejected.envelope.ok ? null : rejected.envelope.error.details, {
+          operation: 'timeline.render', mutationOutcome: 'not_applied', projectId, requestId: wrong.requestId,
+        });
+        assert.deepEqual(await callCli(wrong), {code: 3, envelope: rejected.envelope});
+        assert.deepEqual(await callMcp(wrong), {isError: true, envelope: rejected.envelope});
+        assert.equal(receipt(wrong.requestId), undefined);
+        assert.deepEqual(exportRows(), exportsBeforeRejection);
+        const changedSettings = await callHttp({...wrong, preflightSnapshotHash: request.preflightSnapshotHash,
+          exportSettings: {...request.exportSettings, rateControl: {mode: 'bitrate', targetKbps: 2000}}});
+        assert.equal(changedSettings.status, 409);
+        assert.deepEqual(changedSettings.envelope, rejected.envelope);
+        assert.equal(receipt(wrong.requestId), undefined);
+        assert.deepEqual(exportRows(), exportsBeforeRejection);
         const stale = {...request, requestId: randomUUID(), expectedRevision: request.expectedRevision + 1};
         const http = await callHttp(stale);
         const cli = await callCli(stale);
@@ -167,6 +231,17 @@ for (const {route, prepared, endFrame, issue} of cases) {
           cli: {code: 3, envelope: http.envelope},
           mcp: {isError: true, envelope: http.envelope},
         });
+        const reissued = await callHttp({...request, requestId: wrong.requestId});
+        assert.equal(reissued.status, 200);
+        assert.ok(receipt(wrong.requestId), 'a refused snapshot did not consume the request ID');
+        inspect(projectId, db => db.prepare(`UPDATE project.assets
+          SET data=json_set(data, '$.referenceRevision', json_extract(data, '$.referenceRevision') + 1)
+          WHERE id=?`).run(assetId));
+        assert.equal((await preflight()).status, 'ready');
+        const staleSource = await callHttp({...request, requestId: randomUUID()});
+        assert.equal(staleSource.status, 409);
+        assert.equal(staleSource.envelope.ok ? null : staleSource.envelope.error.code, 'PREFLIGHT_STALE');
+        assert.deepEqual(await callHttp(request), accepted, 'an exact replay keeps its receipt after the source record changes');
       } finally {
         await client.close();
       }

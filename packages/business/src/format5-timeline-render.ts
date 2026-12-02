@@ -14,7 +14,7 @@ import {freezeTimelineSnapshot} from './timeline-inputs.ts';
 import type {ManagedAssetRecord} from './timeline-inputs.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
-import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
+import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
@@ -58,13 +58,20 @@ function exportRange(input: {exportRange?: unknown}): {startFrame: number; endFr
 }
 
 /** Pure projection read; no file/probe work and no write. */
-export function readFormat5RenderProjection(store: ProjectStore): Format5RenderProjection | null {
+export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null): Format5RenderProjection | null {
   const timeline = readFormat5TimelineRecord(store.db, 'project');
   if (!timeline) return null;
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
-  const legacyClips = clips.map(stripClip);
-  const cues = subtitles?.cues.map(stripCue) ?? [];
-  const legacy: TimelineRecord = {...header, clips: legacyClips,
+  const selected = range ? clips.filter(clip => clip.sourceState !== 'placeholder'
+    || clip.startFrame < range.endFrame && clip.startFrame + clip.durationFrames > range.startFrame) : clips;
+  // Selected exports may omit a placeholder completely outside the range.
+  // The frozen renderer record still has to end at its last retained clip.
+  const durationFrames = selected.length === clips.length ? timeline.durationFrames
+    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), 0);
+  const legacyClips = selected.map(stripClip);
+  const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < durationFrames).map(cue =>
+    stripCue({...cue, durationFrames: Math.min(cue.durationFrames, durationFrames - cue.startFrame)}));
+  const legacy: TimelineRecord = {...header, durationFrames, clips: legacyClips,
     ...(subtitles && cues.length ? {subtitles: {profileId: subtitles.profileId,
       ...(subtitles.basisPresetId !== undefined ? {basisPresetId: subtitles.basisPresetId} : {}), cues}} : {})} as TimelineRecord;
   const assets = new Map<string, ManagedAssetRecord>();
@@ -124,16 +131,16 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   readonly deliveryName?: string;
   readonly preflightSnapshotHash?: string;
 } = {}): unknown {
-  const projection = readFormat5RenderProjection(store);
+  const range = exportRange(input);
+  const projection = readFormat5RenderProjection(store, range);
   if (!projection) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
   const timeline = projection.format5;
   if (input.expectedRevision !== undefined && input.expectedRevision !== timeline.revision) {
     throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
       {expectedRevision: input.expectedRevision, currentRevision: timeline.revision});
   }
-  const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
+  const rangeIssue = timelineExportRangeBoundsIssue(input, projection.legacy.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
-  const range = exportRange(input);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
   if (blockers.length) {
     const placeholder = blockers.find(blocker => blocker.code === 'PLACEHOLDER_CLIP');

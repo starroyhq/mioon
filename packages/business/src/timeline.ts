@@ -14,6 +14,7 @@ import {assertTimelineAudioRoleWorkspace as legacyAssertAudioRoleWorkspace,usesT
 import {createTimelineLoudnessTransactions} from './timeline-loudness-transactions.ts';
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {freezeFormat5RenderSnapshot} from './format5-timeline-render.ts';
+import {sequenceExportBindingHash} from './timeline-preflight.ts';
 import {createAgentTimelineMoveBoundary, createAgentTimelineGainBoundary} from './agent/timeline-edit-domain.ts';
 import {createSubtitleMutations} from './timeline-subtitles.ts';
 import {randomUUID} from 'node:crypto';
@@ -400,7 +401,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const frozen=freezeFormat5RenderSnapshot(store,input);
    if(expectedTimelineId!==undefined&&(frozen as {timeline:{id:string}}).timeline.id!==expectedTimelineId)
     throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','项目中的时间线或关联素材不可用',404);
-   if(input.preflightSnapshotHash!==undefined&&hash(frozen)!==input.preflightSnapshotHash)
+   if(input.preflightSnapshotHash!==undefined&&sequenceExportBindingHash(frozen)!==input.preflightSnapshotHash)
     throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409);
    return frozen;
   }
@@ -438,7 +439,16 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
     if(previous.requestHash!==requestHash)throw new AppError('IDEMPOTENCY_CONFLICT','同一时间线请求 ID 已用于不同内容',409,{requestId:input.requestId});
     return JSON.parse(String(previous.response));
    }
-   const frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);
+   const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
+    {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};
+   let frozen: unknown;
+   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);}
+   catch(error) {
+    if(input.preflightSnapshotHash!==undefined&&error instanceof AppError&&
+     ['TIMELINE_SOURCE_UNAVAILABLE','EXPORT_BLOCKED','EMPTY_TIMELINE'].includes(error.code)) stale();
+    throw error;
+   }
+   if(input.preflightSnapshotHash!==undefined&&sequenceExportBindingHash(frozen)!==input.preflightSnapshotHash) stale();
    const createdAt=now();
    const result={id:randomUUID(),projectId:input.projectId,requestId:input.requestId,mode:'timeline',purpose:input.purpose,
      timelineRevision:(frozen as {timeline:{revision:number}}).timeline.revision,snapshot:frozen,status:'queued',

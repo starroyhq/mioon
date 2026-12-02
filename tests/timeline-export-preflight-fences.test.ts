@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import {randomUUID} from 'node:crypto';
-import {mkdtemp, readFile, realpath, rm} from 'node:fs/promises';
+import {createHash, randomUUID} from 'node:crypto';
+import fs, {mkdtemp, readFile, realpath, rename, rm, writeFile} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -19,9 +20,12 @@ import {createServices} from '../packages/business/src/services.ts';
 import {createTimelinePreflightServices} from '../packages/business/src/timeline-preflight.ts';
 import {EXPORT_PREFLIGHT_LIMITS, exportPreflightResponseSchema} from '../packages/contracts/src/export-preflight.ts';
 import type {SequenceEditEnvelope} from '../packages/contracts/src/sequence-edit.ts';
+import {EXPORT_LOUDNESS_PROFILE} from '../packages/contracts/src/export-loudness.ts';
+import {TIMELINE_MIX_LOUDNESS_PROFILE} from '../packages/contracts/src/timeline-mix-loudness.ts';
+import {png} from './helpers/timeline-image-fixtures.ts';
 import {DEFAULT_TIMELINE_OUTPUT_PRESET} from '../packages/contracts/src/timeline-output-geometry.ts';
 
-async function fixture(t: test.TestContext, assetCount = 1) {
+async function fixture(t: test.TestContext, assetCount = 1, audible = false) {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-preflight-fences-'));
   let close: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -48,8 +52,9 @@ async function fixture(t: test.TestContext, assetCount = 1) {
     } finally {store.close(); library.close();}
   };
   const file = path.join(root, 'synthetic.mp4');
-  await run('ffmpeg', ['-v', 'error', '-nostdin', '-n', '-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=30:d=1',
-    '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads:v', '1', '-pix_fmt', 'yuv420p', file],
+  await run('ffmpeg', ['-v', 'error', '-nostdin', '-n', '-f', 'lavfi', '-i', `testsrc2=s=64x64:r=30:d=${audible ? 2 : 1}`,
+    ...(audible ? ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-c:a', 'aac', '-shortest'] : ['-an']),
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads:v', '1', '-pix_fmt', 'yuv420p', file],
   {timeout: 30_000, maxStdoutBytes: 0, maxStderrBytes: 65_536});
   const bytes = await readFile(file), dataBase64 = bytes.toString('base64');
   async function apply(operation: string, intent: Record<string, unknown>) {
@@ -62,7 +67,8 @@ async function fixture(t: test.TestContext, assetCount = 1) {
   for (let index = 0; index < assetCount; index++) {
     const asset = await services.call('asset.import', {projectId, name: `Take ${index + 1}.mp4`, mimeType: 'video/mp4', dataBase64}) as {id: string};
     assetIds.push(asset.id);
-    await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId: asset.id, trackId: null, startFrame: index * 30});
+    await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId: asset.id, trackId: null, startFrame: index * 30,
+      ...(audible ? {assetRange: {inFrame: 5, outFrame: 35}} : {})});
   }
   const timeline = readFormat5TimelineRecord(store.db, 'project');
   assert.ok(timeline);
@@ -79,7 +85,7 @@ async function fixture(t: test.TestContext, assetCount = 1) {
     }));
   }
   const media = createAssetMediaServices(store, {outsidePaths: application.outsidePaths});
-  return {store, project, assetIds, hashes, preflight, prepareAsset: (assetId: string) => media.call('asset.media.prepare', {
+  return {store, project, services, timeline, assetIds, hashes, preflight, sourceHash: createHash('sha256').update(bytes).digest('hex'), prepareAsset: (assetId: string) => media.call('asset.media.prepare', {
     projectId, purpose: 'export', assets: [{assetId, referenceRevision: 1}],
   }), sizeBytes: bytes.length};
 }
@@ -109,7 +115,7 @@ test('preflight reports preparation while a referenced asset is undergoing full 
   assert.equal(settled.status, 'ready', JSON.stringify(settled));
 });
 
-test('an independent content write between two hash commits makes preflight stale', async t => {
+test('an independent content write between two hash commits keeps preflight ready', async t => {
   const f = await fixture(t, 2);
   let wrote = false;
   const check = f.preflight({beforeEffect: () => {
@@ -121,12 +127,12 @@ test('an independent content write between two hash commits makes preflight stal
   }});
   const result = await check();
   assert.ok(wrote);
-  assert.equal(result.status, 'stale', JSON.stringify(result));
-  assert.equal(result.issues[0]?.code, 'PREFLIGHT_STALE');
-  assert.equal(result.snapshotHash, null);
+  assert.equal(result.status, 'ready', JSON.stringify(result));
+  assert.deepEqual(result.issues, []);
+  assert.match(result.snapshotHash!, /^[a-f0-9]{64}$/u);
   assert.equal((f.store.get('projects', f.store.projectId) as {name: string}).name, 'A concurrent rename');
-  assert.equal(f.hashes()[1], null, 'only the first source may have committed its hash');
-  assert.equal((await check()).status, 'ready');
+  assert.deepEqual(f.hashes(), [f.sourceHash, f.sourceHash]);
+  assert.equal((await check()).snapshotHash, result.snapshotHash);
 });
 
 test('a transaction fence change rolls back the current hash instead of hiding it behind a new stamp', async t => {
@@ -145,3 +151,119 @@ test('a transaction fence change rolls back the current hash instead of hiding i
   } finally {unregister();}
   assert.equal((await check()).status, 'ready');
 });
+
+
+/** Stop the selected source's first asynchronous lookup after the timeline
+ * has been read. Keep unrelated file operations and other calls live. */
+async function duringSourceRead<T>(t: test.TestContext, file: string, read: () => Promise<T>, write: () => unknown): Promise<T> {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const resolve = fs.realpath;
+  let armed = true;
+  const guard = t.mock.method(fs, 'realpath', async (...args: Parameters<typeof resolve>) => {
+    if (armed && args[0] === file) {
+      armed = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return Reflect.apply(resolve, fs, args);
+  });
+  syncBuiltinESMExports();
+  let pending: Promise<T> | undefined;
+  try {
+    pending = read();
+    await Promise.race([entered.promise, pending.then(() => assert.fail('Read finished before the controlled source lookup'))]);
+    await write();
+    release.resolve();
+    return await pending;
+  } finally {
+    release.resolve();
+    guard.mock.restore();
+    syncBuiltinESMExports();
+    await pending?.catch(() => {});
+  }
+}
+
+for (const operation of ['timeline.export.preflight', 'timeline.audioPreview.plan', 'timeline.audioPreview.continuousPlan',
+  'timeline.clip.loudness', 'timeline.loudness.prepare'] as const) {
+  test(`${operation} tolerates a background asset registration during sampled source preparation`, {timeout: 30_000}, async t => {
+    const f = await fixture(t, 1, true), {store, timeline} = f;
+    const projectId = store.projectId, assetId = f.assetIds[0]!;
+    const asset = store.get('assets', assetId) as {reference: {path: string}};
+    const file = path.resolve(store.projectDir, asset.reference.path);
+    const timelineIdentity = {projectId, timelineId: timeline.id, expectedRevision: timeline.revision};
+    const observationInputs = {
+      'timeline.export.preflight': {projectId, expectedRevision: timeline.revision, exportRange: {startFrame: 0, endFrame: 4}},
+      'timeline.audioPreview.plan': {...timelineIdentity, startFrame: 0},
+      'timeline.audioPreview.continuousPlan': {...timelineIdentity, startFrame: 0},
+      'timeline.clip.loudness': {...timelineIdentity, clipId: timeline.clips[0]!.id,
+        expectedAssetSha256: f.sourceHash, measurementProfile: EXPORT_LOUDNESS_PROFILE},
+      'timeline.loudness.prepare': {projectId, expectedRevision: timeline.revision,
+        mixProfile: TIMELINE_MIX_LOUDNESS_PROFILE, measurementProfile: EXPORT_LOUDNESS_PROFILE,
+        target: {integratedLufs: -16, truePeakCeilingDbtp: -1}},
+    };
+    const before = readProjectContentStamp(store.db);
+    const report = await duringSourceRead(t, file,
+      async () => await f.services.call(operation, observationInputs[operation]) as {status?: string; snapshotHash?: string; checks?: {bytesHashed: number}},
+      () => f.services.call('asset.import', {projectId, name: 'Background output.png', mimeType: 'image/png', dataBase64: png().toString('base64')}));
+    assert.notEqual(readProjectContentStamp(store.db).contentToken, before.contentToken);
+    assert.deepEqual(readFormat5TimelineRecord(store.db, 'project'), timeline);
+    assert.deepEqual(f.hashes(), [f.sourceHash]);
+    if (operation === 'timeline.export.preflight') {
+      assert.equal(report.status, 'ready', JSON.stringify(report));
+      assert.match(report.snapshotHash!, /^[a-f0-9]{64}$/u);
+      const render = await f.services.call('timeline.render', {...observationInputs[operation], purpose: 'export',
+        requestId: randomUUID(), preflightSnapshotHash: report.snapshotHash}) as {status: string};
+      assert.equal(render.status, 'queued');
+    } else if (operation.startsWith('timeline.audioPreview')) {
+      assert.equal(report.status, 'planned');
+    } else {
+      assert.equal(report.status, 'ready');
+      assert.equal(report.checks?.bytesHashed, 2 * f.sizeBytes, 'observation counts the two verification passes');
+    }
+  });
+}
+
+test('a timeline changed and restored during hash preparation is still stale', {timeout: 30_000}, async t => {
+  const f = await fixture(t), {store, timeline} = f;
+  const asset = store.get('assets', f.assetIds[0]!) as {reference: {path: string}};
+  const check = f.preflight();
+  const reply = await duringSourceRead(t, path.resolve(store.projectDir, asset.reference.path), check, () => {
+    store.put('timelines', {...timeline, revision: timeline.revision + 1, clips: timeline.clips.map(clip => ({...clip, gain: 0.5}))});
+    store.put('timelines', {...timeline, revision: timeline.revision + 2});
+  });
+  assert.equal(reply.status, 'stale', JSON.stringify(reply));
+  assert.deepEqual(reply.issues.map(issue => issue.code), ['PREFLIGHT_STALE']);
+  assert.equal(reply.snapshotHash, null);
+  assert.deepEqual(f.hashes(), [null]);
+});
+
+
+for (const change of ['locator', 'file', 'missing row', 'owner'] as const) {
+  test(`preflight rejects a source change (${change}) after initial admission`, {timeout: 30_000}, async t => {
+    const f = await fixture(t, 2);
+    const [first, second] = f.assetIds.map(id => f.store.get('assets', id) as {
+      id: string; reference: {path: string}; referenceRevision: number;
+    });
+    const firstFile = path.resolve(f.store.projectDir, first!.reference.path);
+    const secondFile = path.resolve(f.store.projectDir, second!.reference.path);
+    assert.notEqual(firstFile, secondFile);
+    const result = await duringSourceRead(t, secondFile, f.preflight(), async () => {
+      assert.equal(f.hashes()[0], f.sourceHash);
+      if (change === 'locator') {
+        const latest = f.store.get('assets', first!.id) as typeof first;
+        f.store.put('assets', {...latest!, referenceRevision: latest!.referenceRevision + 1});
+      } else if (change === 'missing row') {
+        f.store.db.prepare('DELETE FROM project.assets WHERE id=?').run(first!.id);
+      } else if (change === 'owner') {
+        f.store.db.prepare("UPDATE project.assets SET data=json_set(data,'$.projectId',?) WHERE id=?")
+          .run(randomUUID(), first!.id);
+      } else {
+        const replacement = firstFile + '.replacement';
+        await writeFile(replacement, await readFile(firstFile), {mode: 0o600});
+        await rename(replacement, firstFile);
+      }
+    });
+    assert.notEqual(result.status, 'ready', JSON.stringify(result));
+    assert.ok(['PREFLIGHT_STALE', 'PREFLIGHT_SOURCE_CHANGED'].includes(result.issues[0]!.code), JSON.stringify(result));
+  });
+}

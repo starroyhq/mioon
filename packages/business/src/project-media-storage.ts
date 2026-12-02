@@ -138,7 +138,7 @@ export function isProjectAssetHashPreparing(store: ProjectStore, assetId: string
 /** Prepare outside SQLite, then CAS the exact stored locator. Completing a
  * lazy full hash does not change referenceRevision or a cache fingerprint. */
 export async function prepareProjectAssetHash(root: string, assetId: string,
-  options: ProjectAssetHashOptions & {expectedContentStamp?: ContentStamp; retainSource?: boolean}): Promise<{
+  options: ProjectAssetHashOptions & {expectedContentStamp?: ContentStamp; retainSource?: boolean; beforeCommit?: () => ContentStamp | undefined}): Promise<{
     asset: Record<string, unknown>; contentStamp: ContentStamp | null; source?: VerifiedManagedSource;
   }> {
   const store = registeredProjectStore(root), references = registeredProjectAssetReferences(root);
@@ -160,7 +160,7 @@ export async function prepareProjectAssetHash(root: string, assetId: string,
     };
     const expectedSource = initial ? {file: initial.file, stats: sourceStat(initial.file)} : undefined;
     const prepared = await references.prepareFullHash(assetId, {...options, expectedSource});
-    const beforeCommit = (): void => {
+    const verifySource = (): void => {
       options.signal?.throwIfAborted(); options.beforeEffect?.();
       if (registeredProjectStore(root) !== store) throw new TypeError('The project owner is no longer live');
       if (initial && expectedSource) {
@@ -179,9 +179,12 @@ export async function prepareProjectAssetHash(root: string, assetId: string,
       if (realFile !== prepared.file) throw mediaUnavailableError('MEDIA_CHANGED_DURING_READ', assetId);
       if (!isInsideRealDirectory(realProject, realFile) && !projects.get(root)?.outsidePaths.list(store.projectId).some(grant => isFileInDirectory(grant.directory, realFile))) throw mediaUnavailableError('MEDIA_OUTSIDE_NOT_CONFIRMED', assetId);
     };
-    beforeCommit();
+    verifySource();
+    // Bind the short metadata transaction to its current stamp only after
+    // the caller has rechecked its own inputs following the asynchronous read.
+    const expectedContentStamp = options.beforeCommit?.() ?? options.expectedContentStamp;
     const committed = commitProjectAssetHash(store, {assetId, expectedRaw: row.data, reference: prepared.reference, sha256: prepared.sha256,
-      expectedContentStamp: options.expectedContentStamp, beforeEffect: beforeCommit, signal: options.signal});
+      expectedContentStamp, beforeEffect: verifySource, signal: options.signal});
     return {...committed, ...(initial ? {source: {file: initial.file, info: initial.info,
       sizeBytes: prepared.reference.sizeBytes, sha256: prepared.sha256}} : {})};
   } finally {
