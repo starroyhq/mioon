@@ -464,9 +464,20 @@ for (const format of ['local volume', 'FAT32'] as const) test(`FCP package recov
     const {bundle} = crashFcpExport(f, destination, 'AppleDouble', 'before-published');
     const leaf = path.join(bundle, 'Info.fcpxml'), companion = path.join(bundle, '._Info.fcpxml');
     const retained = readFileSync(leaf);
+    const nativeCompanion = existsSync(companion);
+    // A driver that doesn't create AppleDouble automatically can still have
+    // an unrelated companion placed next to the leaf after the crash.
+    if (!nativeCompanion) {
+      const appleDoubleHeader = Buffer.alloc(26);
+      appleDoubleHeader.writeUInt32BE(0x00051607, 0);
+      appleDoubleHeader.writeUInt32BE(0x00020000, 4);
+      writeFileSync(companion, appleDoubleHeader, {flag: 'wx'});
+    }
     const original = readFileSync(companion);
     const fd = openSync(companion, 'r+');
-    try {assert.equal(writeSync(fd, Buffer.from([original[0]! ^ 0xff]), 0, 1, 0), 1);} finally {closeSync(fd);}
+    const offset = nativeCompanion ? original.length - 1 : 8;
+    try {assert.equal(writeSync(fd, Buffer.from([original[offset]! ^ 0xff]), 0, 1, offset), 1);} finally {closeSync(fd);}
+    t.diagnostic(nativeCompanion ? 'FAT driver supplied the companion' : 'Injected a separate companion on this FAT driver');
     const external = readFileSync(companion), identity = forensicIdentity(companion);
     await reopenFcpExport(f, async (_store, _library, service) => {await service.recover();});
     assert.deepEqual(readFileSync(leaf), retained);
