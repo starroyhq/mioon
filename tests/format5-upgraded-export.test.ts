@@ -152,7 +152,8 @@ test('an upgraded portable project exports and preview-renders to a real file', 
   const checked = await rpc<{status: string; snapshotHash?: string}>('timeline.export.preflight',
     {projectId: project.projectId, expectedRevision: revision, exportSettings});
   assert.ok(['ready', 'incomplete'].includes(checked.status), JSON.stringify(checked));
-  const exported = await render('export', {exportSettings});
+  const exported = await render('export', {exportSettings,
+    ...(checked.status === 'ready' ? {preflightSnapshotHash: checked.snapshotHash, deliveryName: 'Checked delivery'} : {})});
   assert.equal(exported.status, 'succeeded', JSON.stringify(exported.error));
   assert.ok(exported.assetId);
   const response = await fetch(`${server.url}/api/projects/${project.projectId}/media/${exported.assetId}`,
@@ -184,7 +185,7 @@ test('an upgraded portable project exports and preview-renders to a real file', 
   const envelope = await local<Envelope>('?projectId=' + project.projectId, 'GET');
   const intentId = randomUUID();
   const invalidInput = {projectId: project.projectId, expectedRevision: revision, requestId: randomUUID(),
-    purpose: 'export', exportRange: {startFrame: 0, endFrame: 18000}};
+    purpose: 'export', exportSettings, preflightSnapshotHash: '0'.repeat(64)};
   const prepared = await local<Envelope>('/prepare', 'POST', {workspaceScope: envelope.workspaceScope,
     instanceId: envelope.instanceId, projectId: project.projectId, expectedIntentRevision: 0,
     expectedIntentId: null, intentId, timelineId: state.timeline.id, baseRevision: revision, draft: null,
@@ -194,7 +195,7 @@ test('an upgraded portable project exports and preview-renders to a real file', 
     '/execute', 'POST', {workspaceScope: envelope.workspaceScope, instanceId: envelope.instanceId,
       projectId: project.projectId, intentId, expectedIntentRevision: 1});
   assert.equal(executed.envelope.intent.outcome.status, 'not_applied', JSON.stringify(executed));
-  assert.match(executed.envelope.intent.outcome.code ?? '', /^[A-Z][A-Z0-9_]{1,90}$/u);
+  assert.equal(executed.envelope.intent.outcome.code, 'PREFLIGHT_STALE');
 
   server.projectEntries.release({windowId});
 });

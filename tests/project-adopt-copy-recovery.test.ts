@@ -11,6 +11,7 @@ import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {serverAppDirectories,projectLocation} from '../apps/server/src/project-host/directories.ts';
 import {createProjectHostManager} from '../apps/server/src/project-host/manager.ts';
 import {createProjectCopies} from '../apps/server/src/project-host/copies.ts';
+import {createCopyActionRecords} from '../apps/server/src/project-host/copy-action-records.ts';
 import {createApplicationFileGuard} from '../apps/server/src/project-host/application-storage.ts';
 import {ensureProjectRow} from '../apps/server/src/project-host/project-initialization.ts';
 import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
@@ -58,9 +59,12 @@ async function fixture(t:TestContext){
  const info=lstatSync(selected,{bigint:true}),identity=inspectCopiedProjectFile(selected);
  const input:ProjectAdoptCopyInput={sourceProjectId:source.projectId,sourceFile:selected,sourceIdentity:{dev:String(info.dev),ino:String(info.ino)},sourceStamp:{contentSequence:identity.contentSequence,contentToken:identity.contentToken},requestId:randomUUID()};
  const original={project:readFileSync(source.projectFile),records:tree(local.localDir),registration:app.library.registry.get(source.projectId)},selectedBefore=readFileSync(selected);
- const intentFile=path.join(root,'project-copy-actions',`project.adopt-copy-${input.requestId}.json`);
- return {root,source,selected,input,local,selectedBefore,intentFile,get app(){return app;},
-  readIntent:()=>JSON.parse(readFileSync(intentFile,'utf8')),
+ return {root,source,selected,input,local,selectedBefore,get app(){return app;},
+  readIntent(){
+   const intent=createCopyActionRecords(root,()=>{}).read('project.adopt-copy',input.requestId);
+   assert.ok(intent?.operation==='project.adopt-copy');
+   return intent;
+  },
   async restart(boundary?:Boundary,targetFormat?:ProjectFileFormat){await app.close();app=owner(root,boundary,targetFormat);},
   unchanged(registration=original.registration){assert.deepEqual(readFileSync(source.projectFile),original.project);assert.deepEqual(tree(local.localDir),original.records);assert.deepEqual(app.library.registry.get(source.projectId),registration);},
  };
@@ -140,7 +144,8 @@ for(const point of ['prepared','captured','staging'] as const)test(`restart inva
 test('early recovery preserves a foreign directory substituted at the hidden-stage path',async t=>{
  const f=await fixture(t);await f.restart(phase=>{if(phase==='staging')throw Error('capture stopped');});
  await assert.rejects(f.app.copies.adoptCopy(f.input),/capture stopped/u);
- const saved=f.readIntent(),held=saved.stageDirectory+'-held';renameSync(saved.stageDirectory,held);mkdirSync(saved.stageDirectory);writeFileSync(path.join(saved.stageDirectory,'foreign.txt'),'keep foreign stage');
+ const saved=f.readIntent();assert.ok(saved.stageDirectory);
+ const held=saved.stageDirectory+'-held';renameSync(saved.stageDirectory,held);mkdirSync(saved.stageDirectory);writeFileSync(path.join(saved.stageDirectory,'foreign.txt'),'keep foreign stage');
  await f.restart();await f.app.copies.recover();
  assert.equal(f.readIntent().phase,'abandoned');assert.equal(readFileSync(path.join(saved.stageDirectory,'foreign.txt'),'utf8'),'keep foreign stage');
  assert.equal(existsSync(held),true);assert.deepEqual(readFileSync(f.selected),f.selectedBefore);f.unchanged();
@@ -149,7 +154,8 @@ test('early recovery preserves a foreign directory substituted at the hidden-sta
 test('ready recovery refuses a foreign hidden stage and leaves the original selected file untouched',async t=>{
  const f=await fixture(t);await f.restart(phase=>{if(phase==='ready')throw Error('ready stopped');});
  await assert.rejects(f.app.copies.adoptCopy(f.input),/ready stopped/u);
- const saved=f.readIntent(),held=saved.stageDirectory+'-held';renameSync(saved.stageDirectory,held);mkdirSync(saved.stageDirectory);writeFileSync(path.join(saved.stageDirectory,'foreign.txt'),'keep ready stage');
+ const saved=f.readIntent();assert.ok(saved.stageDirectory);
+ const held=saved.stageDirectory+'-held';renameSync(saved.stageDirectory,held);mkdirSync(saved.stageDirectory);writeFileSync(path.join(saved.stageDirectory,'foreign.txt'),'keep ready stage');
  await f.restart();await f.app.copies.recover();await assert.rejects(f.app.copies.adoptCopy(f.input),{code:'PROJECT_COPY_TARGET_CHANGED'});
  assert.equal(readFileSync(path.join(saved.stageDirectory,'foreign.txt'),'utf8'),'keep ready stage');assert.equal(existsSync(held),true);
  assert.equal(f.readIntent().phase,'ready');assert.deepEqual(readFileSync(f.selected),f.selectedBefore);f.unchanged();

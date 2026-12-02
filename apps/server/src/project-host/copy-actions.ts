@@ -24,7 +24,7 @@ import {openProjectStore} from '../../../../packages/business/src/project-file/s
 import type {ProjectStore} from '../../../../packages/business/src/project-file/store.ts';
 import {copyProjectVersionsToNewProjectInside} from '../../../../packages/business/src/project-versions/copy-to-project.ts';
 import {canonicalJson} from '../../../../packages/business/src/project-versions/document.ts';
-import {isFatProjectVolume} from '../../../../packages/business/src/media-reference/location.ts';
+import {requiresAllocatedProjectVolumeIdentity} from '../../../../packages/business/src/media-reference/location.ts';
 import type {TemplateStageEntry} from '../../../../packages/contracts/src/project-copy-action-records.ts';
 import {projectLocation} from './directories.ts';
 import type {AppDirectories} from './directories.ts';
@@ -103,7 +103,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
       const known = ['source', 'recheck', 'local', 'cache', 'tmp'];
       if (intent.operation === 'project.copy-to') known.push('fat-builder');
       if (intent.operation === 'project.template.instantiate') known.push('promote-input.mioon', 'promoted-source');
-      if (readdirSync(directory).some(name => !known.includes(name))) return;
+      if (!records.authorizeWorkCleanup(intent, known)) return;
       rmSync(directory, {recursive: true});
     }
   };
@@ -137,7 +137,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
     save(next); return next;
   };
   const canResumeTemplate = (intent: TemplateIntent): Promise<boolean> => intent.resumableTemplate ? Promise.resolve(true)
-    : isFatProjectVolume(path.join(intent.input.parentDir, path.basename(intent.targetFile)));
+    : requiresAllocatedProjectVolumeIdentity(path.join(intent.input.parentDir, path.basename(intent.targetFile)));
   const abandon = async (intent: ActionIntent): Promise<void> => {
     if (intent.phase !== 'abandoned') intent = save({...intent, phase: 'abandoned'});
     let cleanStage = true;
@@ -291,13 +291,13 @@ export function createProjectCopyActions({manager, library, directories, assertP
 
   async function build(raw: ActionIntent, sourceFile: string, sourceHistory: string | null, replace?: Replace): Promise<ProjectCopyResponse> {
     let intent = raw;
-    const useFatStage = raw.operation === 'project.copy-to' && (!!raw.resumableFatCopy || await isFatProjectVolume(raw.targetFile));
+    const useAllocatedStage = raw.operation === 'project.copy-to' && (!!raw.resumableFatCopy || await requiresAllocatedProjectVolumeIdentity(raw.targetFile));
     assertAllowed();
-    if (useFatStage && intent.operation === 'project.copy-to' && !intent.resumableFatCopy) {
+    if (useAllocatedStage && intent.operation === 'project.copy-to' && !intent.resumableFatCopy) {
       syncCopiedDirectory(path.dirname(sourceFile));
       intent = save({...intent, resumableFatCopy: true});
     }
-    if (useFatStage && intent.operation === 'project.copy-to' && intent.stageDirectory) {
+    if (useAllocatedStage && intent.operation === 'project.copy-to' && intent.stageDirectory) {
       const removed = intent.fatStage && clearFatProjectCopyStage(intent.stageDirectory, intent.fatStage);
       intent = save({...intent, stageDirectory: null, stageDirectoryIdentity: null, fatStage: undefined, resumableFatCopy: true,
         ...(removed ? {} : {retainedFatStage: true})});
@@ -306,11 +306,11 @@ export function createProjectCopyActions({manager, library, directories, assertP
     const stageDirectory = createProjectCopyStagingDirectory(parent, '.project-copy-');
     const stageInfo = validateProjectCopyStagingDirectory(stageDirectory);
     const stageDirectoryIdentity = fileIdentityOfStats(stageInfo);
-    if (useFatStage) syncCopiedDirectory(parent);
+    if (useAllocatedStage) syncCopiedDirectory(parent);
     intent = save({...intent, stageDirectory, stageDirectoryIdentity,
       ...(intent.operation === 'project.template.instantiate'
         ? {templateStage: {root: templateStageIdentity(stageInfo), entries: []}} : {}),
-      ...(useFatStage ? {resumableFatCopy: true, fatStage: {directory: fatProjectCopyStageIdentity(stageInfo), file: null}} : {})});
+      ...(useAllocatedStage ? {resumableFatCopy: true, fatStage: {directory: fatProjectCopyStageIdentity(stageInfo), file: null}} : {})});
     await boundary('staging', intent);
     const rememberEntries = (...entries: TemplateStageEntry[]): void => {
       if (intent.operation === 'project.template.instantiate' && intent.templateStage) {
@@ -327,8 +327,8 @@ export function createProjectCopyActions({manager, library, directories, assertP
         assertMutationAllowed: assertAllowed,
         ...(intent.resumableTemplate ? {rememberEntry: rememberEntries} : {})}) : null;
     const builderDirectory = path.join(work(intent), 'fat-builder');
-    const builderFile = useFatStage ? path.join(builderDirectory, 'project.mioon') : stageFile(intent);
-    if (useFatStage) {
+    const builderFile = useAllocatedStage ? path.join(builderDirectory, 'project.mioon') : stageFile(intent);
+    if (useAllocatedStage) {
       if (lstatSync(builderDirectory, {throwIfNoEntry: false})) {validatePrivateDirectory(builderDirectory); rmSync(builderDirectory, {recursive: true});}
       ensurePrivateDirectory(builderDirectory, {create: true});
     }
@@ -372,7 +372,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
       if (!capturedClosed) captured.close();
     }
     assertAllowed();
-    if (useFatStage && lstatSync(localStage(intent), {throwIfNoEntry: false})) {
+    if (useAllocatedStage && lstatSync(localStage(intent), {throwIfNoEntry: false})) {
       validatePrivateDirectory(localStage(intent)); rmSync(localStage(intent), {recursive: true});
     }
     ensurePrivateDirectory(localStage(intent), {create: true}); initializeProjectCopyHistory(historyStage(intent), intent.projectId, copied);
@@ -385,7 +385,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
         {sourceProjectId: intent.sourceProjectId, projectId: intent.projectId, sourceProjectDir: path.dirname(intent.sourceFile), targetProjectDir: path.dirname(intent.targetFile)})).versions);
     } finally {store.close();}
     syncCopiedFile(builderFile); syncCopiedFile(historyStage(intent)); syncCopiedDirectory(localStage(intent));
-    if (useFatStage && intent.operation === 'project.copy-to' && intent.fatStage) {
+    if (useAllocatedStage && intent.operation === 'project.copy-to' && intent.fatStage) {
       const stage = intent.fatStage.directory;
       await materializeFatProjectCopy(builderFile, stageDirectory, stage, {assertAllowed,
         onAllocated: file => {
@@ -403,7 +403,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
     // Full source history is conversion input only. The complete target and
     // its rebound versions suffice for every continuation after ready.
     rmSync(path.join(work(intent), 'source'), {recursive: true, force: true});
-    if (useFatStage) rmSync(builderDirectory, {recursive: true});
+    if (useAllocatedStage) rmSync(builderDirectory, {recursive: true});
     await boundary('ready', intent); return finish(intent, replace);
   }
 
@@ -438,7 +438,7 @@ export function createProjectCopyActions({manager, library, directories, assertP
       throw copyFailure('PROJECT_COPY_SOURCE_CHANGED', '所选文件不再是仍有登记原件的副本。');
     }
     library.registry.assertCanRegister?.(); assertAllowed();
-    const resumableTemplate = template && (resumed || await isFatProjectVolume(path.join((input as ProjectTemplateInput).parentDir, path.basename(targetFile))));
+    const resumableTemplate = template && (resumed || await requiresAllocatedProjectVolumeIdentity(path.join((input as ProjectTemplateInput).parentDir, path.basename(targetFile))));
     let intent: ActionIntent = resumed ?? save({version: 1, operation, input, digest: digestFor(operation, input), projectId: randomUUID(), contentToken: randomBytes(16).toString('hex'),
       sourceFile, sourceProjectId, sourceIdentity, sourceStamp: template?.sourceStamp ?? (input as ProjectAdoptCopyInput).sourceStamp,
       targetFile, targetDirectory: operation === 'project.template.instantiate' ? path.dirname(targetFile) : null,

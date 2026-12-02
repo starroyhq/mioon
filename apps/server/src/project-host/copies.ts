@@ -16,7 +16,7 @@ import {inspectCopiedProjectFile, openProjectBackup, syncCopiedFile, syncCopiedD
 import {initializeProjectCopyHistory, readProjectCopyHistory} from '../../../../packages/business/src/project-file/copy-history.ts';
 import {openProjectStore} from '../../../../packages/business/src/project-file/store.ts';
 import {readProjectContentStamp} from '../../../../packages/business/src/project-file/content-stamp.ts';
-import {isFatProjectVolume} from '../../../../packages/business/src/media-reference/location.ts';
+import {requiresAllocatedProjectVolumeIdentity} from '../../../../packages/business/src/media-reference/location.ts';
 import {copyProjectVersionsToNewProjectInside} from '../../../../packages/business/src/project-versions/copy-to-project.ts';
 import {canonicalJson} from '../../../../packages/business/src/project-versions/document.ts';
 import {projectLocation} from './directories.ts';
@@ -117,7 +117,7 @@ export function createProjectCopies({manager, library, directories, assertProjec
       const directory = work(intent);
       if (lstatSync(directory, {throwIfNoEntry: false})) {
         validatePrivateDirectory(directory);
-        if (readdirSync(directory).some(name => !['source', 'local', 'cache', 'tmp', 'fat-builder'].includes(name))) return;
+        if (!records.authorizeWorkCleanup(intent, ['source', 'local', 'cache', 'tmp', 'fat-builder'])) return;
         rmSync(directory, {recursive: true});
       }
       if (cleanStage && intent.stageDirectory && sameCopyIdentity(copyIdentity(intent.stageDirectory), intent.stageDirectoryIdentity)) {
@@ -245,13 +245,13 @@ export function createProjectCopies({manager, library, directories, assertProjec
     let intent = raw;
     const {input} = intent, directory = ensureWork(intent), snapshotDirectory = path.join(directory, 'source');
     assertProjectFile(input.projectFile);
-    const useFatStage = !!intent.resumableFatCopy || await isFatProjectVolume(input.projectFile);
+    const useAllocatedStage = !!intent.resumableFatCopy || await requiresAllocatedProjectVolumeIdentity(input.projectFile);
     assertAllowed();
-    if (useFatStage && !intent.resumableFatCopy) {
+    if (useAllocatedStage && !intent.resumableFatCopy) {
       syncCopiedDirectory(snapshotDirectory);
       intent = save({...intent, resumableFatCopy: true});
     }
-    if (useFatStage && intent.stageDirectory) {
+    if (useAllocatedStage && intent.stageDirectory) {
       const removed = intent.fatStage && clearFatProjectCopyStage(intent.stageDirectory, intent.fatStage);
       intent = save({...intent, stageDirectory: null, stageDirectoryIdentity: null, fatStage: undefined, resumableFatCopy: true,
         ...(removed ? {} : {retainedFatStage: true})});
@@ -259,22 +259,22 @@ export function createProjectCopies({manager, library, directories, assertProjec
     if (!intent.stageDirectory) {
       const stageDirectory = createProjectCopyStagingDirectory(path.dirname(input.projectFile), '.project-copy-');
       const info = fatProjectCopyStageIdentity(validateProjectCopyStagingDirectory(stageDirectory));
-      if (useFatStage) syncCopiedDirectory(path.dirname(stageDirectory));
+      if (useAllocatedStage) syncCopiedDirectory(path.dirname(stageDirectory));
       intent = save({...intent, stageDirectory, stageDirectoryIdentity: {dev: info.dev, ino: info.ino},
-        ...(useFatStage ? {resumableFatCopy: true, fatStage: {directory: info, file: null}} : {})});
+        ...(useAllocatedStage ? {resumableFatCopy: true, fatStage: {directory: info, file: null}} : {})});
     }
     verifyStageDirectory(intent);
     const stageDirectory = intent.stageDirectory!;
     const builderDirectory = path.join(directory, 'fat-builder');
-    const builderFile = useFatStage ? path.join(builderDirectory, 'project.mioon') : stageFile(intent);
-    if (useFatStage) {
+    const builderFile = useAllocatedStage ? path.join(builderDirectory, 'project.mioon') : stageFile(intent);
+    if (useAllocatedStage) {
       if (lstatSync(builderDirectory, {throwIfNoEntry: false})) {validatePrivateDirectory(builderDirectory); rmSync(builderDirectory, {recursive: true});}
       ensurePrivateDirectory(builderDirectory, {create: true});
     }
     // No target has been published in this phase. Only this request's
     // private staging files can be rebuilt after an interrupted conversion.
     for (const file of readdirSync(stageDirectory)) {
-      if (useFatStage || file !== 'project.mioon' && !file.startsWith('project-copy-')) throw copyFailure('PROJECT_COPY_TARGET_CHANGED', '暂存目录含未知文件，已保留。');
+      if (useAllocatedStage || file !== 'project.mioon' && !file.startsWith('project-copy-')) throw copyFailure('PROJECT_COPY_TARGET_CHANGED', '暂存目录含未知文件，已保留。');
       rmSync(path.join(stageDirectory, file), {recursive: true, force: true});
     }
     const source = openProjectBackup(path.join(snapshotDirectory, 'project.source.sqlite'));
@@ -304,7 +304,7 @@ export function createProjectCopies({manager, library, directories, assertProjec
     } finally {store.close();}
     syncCopiedFile(stageHistory(intent));
     syncCopiedDirectory(localDir);
-    if (useFatStage) {
+    if (useAllocatedStage) {
       const stage = intent.fatStage!.directory;
       await materializeFatProjectCopy(builderFile, stageDirectory, stage, {assertAllowed,
         onAllocated: file => {intent = save({...intent, fatStage: {directory: stage, file}});},
@@ -318,7 +318,7 @@ export function createProjectCopies({manager, library, directories, assertProjec
     intent = save({...intent, phase: 'ready', fatStage: undefined, resumableFatCopy: undefined,
       stageIdentity: fileIdentity, historyIdentity: copyIdentity(stageHistory(intent)), response});
     rmSync(snapshotDirectory, {recursive: true});
-    if (useFatStage) rmSync(builderDirectory, {recursive: true});
+    if (useAllocatedStage) rmSync(builderDirectory, {recursive: true});
     await boundary('ready', intent);
     return finish(intent);
   }
