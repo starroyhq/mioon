@@ -47,7 +47,7 @@ import {adoptFormat5GeneratedVersionInside} from './format5-sequence-sync.ts';
 import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {assertMediaTerminated,awaitProvider,boundedShutdown,checkpoint} from './operation-lifecycle.ts';
 import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,discardUnregisteredFatOutput} from './project-output-publication.ts';
-import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,discardCompletedExportArtifact,sealOutputArtifactStage} from './output-artifact-storage.ts';
+import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,discardCompletedExportArtifact,sealOutputArtifactStage,generationArtifactBinding,LOCAL_GENERATION_RECOVERY_PHASE} from './output-artifact-storage.ts';
 import type {OutputArtifact} from '../../contracts/src/output-artifact.ts';
 import {exportOutputArtifactIdentity} from '../../contracts/src/output-artifact.ts';
 import type {ProjectOutputOwner} from '../../contracts/src/project-output-publication.ts';
@@ -268,6 +268,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   let j=recordValue(get('jobs',original.id)) as JobRecord|null;
   if(!j)return;
   let provider:ReturnType<NonNullable<OrdinaryServices['resolveGenerationResultProvider']>>;
+  let hasSealedArtifact=false;
   const context: Record<string, unknown>={requestId:j.requestId,jobId:j.id,providerRegion:property(j.snapshot,'capabilities')&&property(property(j.snapshot,'capabilities'),'region'),providerAcceptedAt:j.providerAcceptedAt,signal};
   let acceptedProviderId: string|null=null,guardJob=j,postPermitted=false,blockedGate=false;
   const submissionCount=numberValue(j.submissionCount)??0;
@@ -275,6 +276,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const retry=credentialRetries.get(j.id);
   const attemptStorageEpoch=storageEpoch;
   const waitingOnStorage=j.phase==='connection_retrying'&&property(property(j.error,'diagnostic'),'cause')==='VIDEO_SETTINGS_STORAGE_UNAVAILABLE';
+  const localRecovery=j.status==='downloading'&&j.phase===LOCAL_GENERATION_RECOVERY_PHASE;
   if(nextPollAt&&Date.now()<nextPollAt){
    if(!waitingOnStorage||(retry?.storageEpoch??0)>=attemptStorageEpoch)return;
    const woken=saveGenerationGuarded(j,{nextPollAt:0});
@@ -282,7 +284,9 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    j=woken as JobRecord;guardJob=j;
   }
   try {
-   const localOwner=registeredProjectStore(root),localComplete=j.status==='downloading'&&localOwner?readOutputArtifact(localOwner,{kind:'generation',id:j.id,requestId:j.requestId,inputHash:j.requestHash},'generation',outputArtifactDigest(JSON.stringify([j.projectId,j.id,j.requestId,j.requestHash,j.providerId,j.providerJobId,j.model,j.snapshot]))):null;
+   const localOwner=registeredProjectStore(root),binding=generationArtifactBinding(j);
+   const localComplete=j.status==='downloading'&&localOwner?readOutputArtifact(localOwner,binding.owner,'generation',binding.sourceIdentity):null;
+   if(localRecovery&&!localComplete)throw new AppError('INVALID_OUTPUT_ARTIFACT','原任务的本地生成结果已缺失或改变',409);
    const originalProvider=(job:JobRecord)=>services.resolveGenerationProvider?services.resolveGenerationProvider(job):providers.get(job.providerId);
    if(j.status==='queued') {
     assertAgentTaskJobEffect(store.db,'job',j.id);
@@ -369,7 +373,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     else services.saveJob(j as JobRecord,{nextPollAt:Date.now()+5000});
     return;
    }
-   provider=localComplete?providers.get(j.providerId):j.providerJobId&&services.resolveGenerationResultProvider
+   provider=localRecovery?undefined:localComplete?providers.get(j.providerId):j.providerJobId&&services.resolveGenerationResultProvider
     ?services.resolveGenerationResultProvider(j,signal):originalProvider(j);
    if(!provider&&!localComplete)throw Object.assign(Error('Provider is unavailable'),{code:'PROVIDER_NOT_FOUND'});
    if(j.status==='running') {
@@ -384,11 +388,18 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    }
    if(j.status==='downloading') {
     checkpoint(signal);
-    const projectOwner=registeredProjectStore(root),owner:ProjectOutputOwner={kind:'generation',id:j.id,requestId:j.requestId,inputHash:j.requestHash},sourceIdentity=outputArtifactDigest(JSON.stringify([j.projectId,j.id,j.requestId,j.requestHash,j.providerId,j.providerJobId,j.model,j.snapshot]));
+    const projectOwner=registeredProjectStore(root),{owner,sourceIdentity}=generationArtifactBinding(j);
     // Local completion retains an already accepted result; dispatch authorization
     // remains at the queued/POST fences and selection has its own target gate.
-    const checkOutput=():void=>{checkpoint(signal);const latest=recordValue(get('jobs',j!.id));if(!latest||latest.status!=='downloading'||outputArtifactDigest(JSON.stringify([latest.projectId,latest.id,latest.requestId,latest.requestHash,latest.providerId,latest.providerJobId,latest.model,latest.snapshot]))!==sourceIdentity)throw Object.assign(Error('Generation output owner changed'),{code:'GENERATION_STATE_CHANGED'});if(projectOwner&&artifact&&lstatSync(outputArtifactStage(projectOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(projectOwner,artifact);};
-    let artifact=projectOwner?readOutputArtifact(projectOwner,owner,'generation',sourceIdentity):null;
+    const checkOutput=():void=>{
+     checkpoint(signal);
+     const latest=recordValue(get('jobs',j!.id)) as JobRecord|null;
+     if(!latest||latest.status!=='downloading'||localRecovery&&latest.phase!==LOCAL_GENERATION_RECOVERY_PHASE||
+      generationArtifactBinding(latest).sourceIdentity!==sourceIdentity)throw Object.assign(Error('Generation output owner changed'),{code:'GENERATION_STATE_CHANGED'});
+     if(projectOwner&&artifact&&lstatSync(outputArtifactStage(projectOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(projectOwner,artifact);
+    };
+    let artifact=localRecovery?localComplete:projectOwner?readOutputArtifact(projectOwner,owner,'generation',sourceIdentity):null;
+    hasSealedArtifact=artifact!==null;
     const relativePath=`media/result-${j.id}.mp4`,file=path.join(root,relativePath),part=projectOwner?(artifact?outputArtifactStage(projectOwner,artifact):createOutputArtifactStage(projectOwner,owner,'generation')):file+'.part.mp4';
     let info;
     if(artifact)info=artifact.info;
@@ -446,6 +457,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
      j=recorded as JobRecord;
     }
     if(projectOwner&&!artifact)artifact=writeOutputArtifact(projectOwner,{owner,kind:'generation',sourceIdentity,stageFile:part,info},checkOutput);
+    hasSealedArtifact=artifact!==null;
     const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput}):null;
     const publishedReference=published?(({relativePath:_path,...locator})=>locator)(published):null;
     const commit = () => tx(()=>{if(projectOwner){checkOutput();if(published)assertPublishedProjectOutput(projectOwner,published.publication);}const previous=list('versions',j!.projectId).map(value=>recordValue(value)).find(v=>v?.jobId===j!.id);if(previous){if(artifact&&(previous.id!==artifact.versionId||previous.assetId!==artifact.assetId||previous.sha256!==artifact.info.sha256))throw Object.assign(Error('Generation result conflicts with completed artifact'),{code:'INVALID_OUTPUT_ARTIFACT'});services.saveJob(j!,{status:'succeeded',phase:'complete',versionId:previous.id,progress:100,error:null});return;}
@@ -469,7 +481,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
           return markProjectOutputRegistered(projectOwner, published.publication, {signal});
         });
       } catch (error) {
-        try {discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
+        try {await discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
         throw error;
       }
     } else commit();
@@ -539,8 +551,10 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     // restart resumes that task; it never creates a replacement generation.
     if(property(error,'terminationUnconfirmed'))persistMediaPause('jobs',j.id,'');
     return;
-   } else if(latest?.status==='downloading'&&isUnrecoverableProjectOutput(error)) {
-    saveGenerationGuarded(latest,{status:'failed',phase:'output_publication_failed',error:{...safeError(error),retryable:false},nextPollAt:0});
+   } else if(latest?.status==='downloading'&&(isUnrecoverableProjectOutput(error)||
+      (hasSealedArtifact||localRecovery&&latest.phase===LOCAL_GENERATION_RECOVERY_PHASE)&&errorCode==='INVALID_OUTPUT_ARTIFACT')) {
+    const failure=isUnrecoverableProjectOutput(error)?error:new AppError('INVALID_MEDIA','无法核对原任务的完整暂存文件。已有文件已保留，此任务无法恢复。',409);
+    saveGenerationGuarded(latest,{status:'failed',phase:'output_publication_failed',error:{...safeError(failure),retryable:false},nextPollAt:0});
    } else if(j.providerId==='mock'&&j.status==='downloading'&&errorCode==='MOCK_RENDERER_UNSUPPORTED')services.saveJob(latest as JobRecord,{status:'failed',phase:'provider_failed',error:{...safeError(error),retryable:false},nextPollAt:0});
    else if(['running','downloading','submission_unknown'].includes(j.status))services.saveJob(latest as JobRecord,{...rejectionPatch,error:safeError(error,j.status==='downloading'?'DOWNLOAD_FAILED':'POLL_ERROR'),nextPollAt:Date.now()+1000});
    else saveGenerationGuarded(guardJob,{status:'failed',error:safeError(error)});
@@ -630,7 +644,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
-   if(writerOwner&&artifact)reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId);
+   if(writerOwner&&artifact)await reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId,{signal});
    if(!artifact){
    outputHandle=await open(part,'wx',writerOwner?0o600:0o666);outputIdentity=await outputHandle.stat();beforeEffect?.();
    if(e.mode==='timeline') {
