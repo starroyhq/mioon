@@ -8,6 +8,7 @@ import {tmpdir} from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {startServer, type InspectApplication, type InspectProject, type ServerOptions} from './helpers/test-server.ts';
 import {serverAppDirectories, projectLocation} from '../apps/server/src/project-host/directories.ts';
+import {createCopyActionRecords} from '../apps/server/src/project-host/copy-action-records.ts';
 import {ensureProjectRow} from '../apps/server/src/project-host/project-initialization.ts';
 import {fileIdentityOfStats} from '../packages/business/src/app-db/identity.ts';
 import type {ProjectTemplateCatalogEntry} from '../apps/server/src/project-host/templates.ts';
@@ -27,6 +28,12 @@ import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {failProjectMountRead, mountProjectVolumeFixture, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {interruptTemplateWrite} from './helpers/template-write-fault.ts';
+
+function readTemplateIntent(dataDir: string, requestId: string) {
+  const intent = createCopyActionRecords(dataDir, () => {}).read('project.template.instantiate', requestId);
+  assert.ok(intent?.operation === 'project.template.instantiate');
+  return intent;
+}
 
 const token = 'synthetic-template-server-authentication';
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -271,8 +278,9 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
     finally {restore();}
     assert.equal(failedWrite, true);
     assert.deepEqual(readdirSync(f.target).filter(name => !name.startsWith('._')), []);
-    const intent = JSON.parse(readFileSync(record, 'utf8'));
+    const intent = readTemplateIntent(f.dataDir, input.requestId);
     assert.equal(intent.resumableTemplate, true);
+    assert.equal(JSON.parse(readFileSync(record, 'utf8')).resumableTemplate, undefined);
     await f.restart();
     const result = success(await f.rpc(input));
     assert.deepEqual(success(await f.rpc(input)), result);
@@ -290,12 +298,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     const volume = await mountProjectVolumeFixture(t, format);
     if (!volume) return;
     const f = await fixture(t, volume.mount), diskFull = f.input('Disk full'), interrupted = f.input('Interrupted');
-    const intentFile = (requestId: string) => path.join(f.dataDir, 'project-copy-actions', `project.template.instantiate-${requestId}.json`);
-    const saved = (requestId: string) => JSON.parse(readFileSync(intentFile(requestId), 'utf8')) as {
-      projectId: string; contentToken: string; phase: string;
-      stageDirectory: string | null; resumableTemplate?: true; retainedTemplateStage?: true;
-      templateStage?: {entries: Array<{kind: string; path: string; identity: {dev: string; ino: string; birthtimeNs: string}}>};
-    };
+    const saved = (requestId: string) => readTemplateIntent(f.dataDir, requestId);
     const valid = (name: string, copy: ProjectCopyResponse) => {
       assert.deepEqual(readFileSync(path.join(f.target, name, 'media', 'scene.png')), f.bytes);
       const store = f.targetStore(copy);
@@ -354,14 +357,24 @@ for (const format of ['exFAT', 'FAT32'] as const) {
   });
 }
 
-for (const phase of ['ready', 'directory-placeholder', 'project-published', 'registered'] as const)
+for (const phase of ['ready', 'records-published', 'directory-placeholder', 'project-published', 'registered'] as const)
   test(`template ${phase} interruption resumes the same ID, folder and single receipt after server restart`, async t => {
     const f = await fixture(t), input = f.input(), original = f.tree(), stopped = Error(`stop ${phase}`);
     f.setBoundary(boundary => {if (boundary === phase) throw stopped;});
     await assert.rejects(f.native.instantiateTemplate!(input), error => error === stopped);
     const records = path.join(f.dataDir, 'project-copy-actions', `project.template.instantiate-${input.requestId}.json`);
-    const intent = JSON.parse(readFileSync(records, 'utf8')) as {projectId: string; contentToken: string; response: ProjectCopyResponse};
+    const intent = readTemplateIntent(f.dataDir, input.requestId);
+    assert.ok(intent.response);
     assert.equal(intent.response.project.projectId, intent.projectId); assert.equal(intent.response.contentToken, intent.contentToken);
+    const legacy = JSON.parse(readFileSync(records, 'utf8'));
+    if (phase === 'project-published' || phase === 'registered') {
+      assert.equal(legacy.phase, 'project-published');
+      assert.deepEqual(legacy.response, intent.response);
+    } else {
+      assert.equal(legacy.phase, 'captured');
+      for (const field of ['stageDirectory', 'stageDirectoryIdentity', 'stageIdentity', 'historyIdentity', 'recordsIdentity',
+        'placeholderIdentity', 'directoryPlaceholderIdentity', 'response']) assert.equal(legacy[field], null, field);
+    }
     if (phase === 'ready') assert.equal(existsSync(path.join(f.target, input.name)), false);
     await f.restart();
     const copy = success(await f.rpc(input)); assert.deepEqual(copy, intent.response);

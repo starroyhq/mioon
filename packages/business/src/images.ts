@@ -379,7 +379,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
    try{storage.discardStagedPng(stageTask(result),()=>{current(result);});}catch{/* A retained private stage is safe; never undo a committed result. */}
   } catch (error) {
    if (isProjectStore(store) && file.publication) {
-    try {discardUnregisteredFatOutput(store, file.publication);} catch {/* Keep a result whose ownership cannot be proved. */}
+    try {await discardUnregisteredFatOutput(store, file.publication);} catch {/* Keep a result whose ownership cannot be proved. */}
    }
    throw error;
   }
