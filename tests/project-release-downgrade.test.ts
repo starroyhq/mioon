@@ -62,6 +62,7 @@ function templateFixture(root: string): ProjectTemplateCatalogEntry {
 type CopyRequest = {family: 'duplicate'; input: ProjectCopyInput}
   | {family: 'copyTo'; input: ProjectCopyToInput}
   | {family: 'instantiateTemplate'; input: ProjectTemplateInput};
+type DiskIdentity = {dev: string; ino: string};
 type CopyCase = CopyRequest & {
   boundary: string;
   requestId: string;
@@ -69,6 +70,7 @@ type CopyCase = CopyRequest & {
   contentToken: string;
   projectFile: string;
   occupant?: {file: string; device: bigint; inode: bigint; birthtime: bigint};
+  legacySignedFile?: {file: string; dev: bigint; ino: bigint; birthtimeNs: bigint; bytes: Buffer; directoryMismatch: boolean};
 };
 
 const priorInterrupted = {code: 'PROJECT_COPY_INTERRUPTED'};
@@ -76,20 +78,29 @@ const earlyCopy = (boundary: string) => ['prepared', 'captured', 'copy-build-chu
 const mayEndInterrupted = (item: CopyCase) => earlyCopy(item.boundary) || item.family === 'instantiateTemplate'
   && ['ready', 'records-prepared', 'records-published', 'directory-placeholder'].includes(item.boundary);
 const foreignContents = 'not created by the publisher';
-type LegacyFailure = 'fileIdentity.ino' | 'placeholderIdentity.ino' | 'copy-target/identity' | 'final-hash/identity';
+type LegacyFailure = 'fileIdentity.ino' | 'project.fileIdentity.ino' | 'placeholderIdentity.ino'
+  | 'template/target-changed' | 'copy-target/identity' | 'final-hash/identity';
 
 function legacyFailure(error: unknown): LegacyFailure | undefined {
-  const rejected = error as {name?: string; code?: string; details?: {point?: string; field?: string};
+  const rejected = error as {name?: string; code?: string; details?: {point?: string; field?: string; reason?: string; path?: string};
     issues?: {code: string; validation?: string; path: string[]}[]};
   const issue = rejected.issues?.[0];
   if (rejected.name === 'ZodError' && rejected.issues?.length === 1 && issue?.code === 'invalid_string' && issue.validation === 'regex') {
     const field = issue.path.join('.');
-    if (field === 'fileIdentity.ino' || field === 'placeholderIdentity.ino') return field;
+    if (field === 'fileIdentity.ino' || field === 'project.fileIdentity.ino' || field === 'placeholderIdentity.ino') return field;
   }
   if (rejected.code === 'INVALID_MEDIA' && rejected.details?.field === 'identity') {
     if (rejected.details.point === 'copy-target') return 'copy-target/identity';
     if (rejected.details.point === 'final-hash') return 'final-hash/identity';
   }
+  if (rejected.code === 'PROJECT_TEMPLATE_INVALID' && rejected.details?.reason === 'target-changed'
+    && rejected.details.path === 'media/scene.png') return 'template/target-changed';
+}
+
+function signedStat(file: string, recorded: DiskIdentity | null | undefined) {
+  const info = lstatSync(file, {bigint: true, throwIfNoEntry: false});
+  return info && recorded && info.ino < 0n && recorded.dev === String(info.dev)
+    && recorded.ino === String(BigInt.asUintN(64, info.ino)) ? info : undefined;
 }
 
 function usesLegacyFat(release: Release, volume: Volume): boolean {
@@ -134,10 +145,20 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
       const group = family === 'duplicate' ? 'project-copies' : 'project-copy-actions';
       const record = path.join(dataDir, group, operations[family] + '-' + requestId + '.json');
       const saved = readFileSync(record), raw = JSON.parse(saved.toString('utf8')) as
-        {projectId: string; contentToken: string; phase: string; stageDirectory: string | null};
+        {projectId: string; contentToken: string; phase: string; stageDirectory: string | null;
+          stageIdentity: DiskIdentity | null; stageDirectoryIdentity: DiskIdentity | null};
       const schema = family === 'duplicate' ? oldSchemas.duplicate : oldSchemas.action;
       assert.deepEqual(saved, Buffer.from(JSON.stringify(schema.parse(raw))), family + ' ' + boundary);
       const item: CopyCase = {...request, boundary, requestId, projectId: raw.projectId, contentToken: raw.contentToken, projectFile};
+      if (volume === 'exFAT' && releaseTag === 'v0.5.0') {
+        const candidate = existsSync(projectFile) ? projectFile : raw.stageDirectory && path.join(raw.stageDirectory, 'project.mioon');
+        const info = candidate && signedStat(candidate, raw.stageIdentity);
+        if (candidate && info) {
+          const {dev, ino, birthtimeNs} = info;
+          item.legacySignedFile = {file: candidate, dev, ino, birthtimeNs, bytes: readFileSync(candidate),
+            directoryMismatch: !!raw.stageDirectory && !!signedStat(raw.stageDirectory, raw.stageDirectoryIdentity)};
+        }
+      }
       if (leaveOccupant) {
         assert.equal(raw.phase, 'captured');
         assert.equal(raw.stageDirectory, null);
@@ -174,7 +195,26 @@ async function replayCopies(server: Server, cases: readonly CopyCase[], priorFai
       const safeFatRefusal = rejected === 'placeholderIdentity.ino' && priorFailures?.get(item.family) === rejected
         && ['ready', 'records-prepared', 'records-published'].includes(item.boundary);
       const interrupted = mayEndInterrupted(item) && (error as {code?: string}).code === priorInterrupted.code;
-      if ((!safeFatRefusal && !interrupted) || existsSync(item.projectFile)) throw error;
+      const signed = item.legacySignedFile;
+      // A signed legacy stat cannot match the unsigned spelling of the same
+      // inode in the new receipt. The pure old writer must also refuse it.
+      const signature = error as {code?: string; message?: string};
+      const baseline = priorFailures?.get(item.family);
+      if (signed && (baseline === 'project.fileIdentity.ino' || baseline === 'template/target-changed') &&
+          signature.code === 'PROJECT_COPY_TARGET_CHANGED' && [
+            '准备好的项目文件已被替换。',
+            '已复制的项目被移动、替换或移除，未重新创建。',
+            '已复制项目的位置或身份已改变，未重新创建。',
+            ...(signed.directoryMismatch ? ['复制的暂存目录身份已改变。', '项目复制暂存目录已改变。'] : []),
+          ].includes(signature.message ?? '')) {
+        const current = lstatSync(signed.file, {bigint: true});
+        assert.deepEqual([current.dev, current.ino, current.birthtimeNs], [signed.dev, signed.ino, signed.birthtimeNs]);
+        assert.deepEqual(readFileSync(signed.file), signed.bytes);
+        if (signed.file !== item.projectFile) assert.equal(existsSync(item.projectFile), false);
+      } else if ((!safeFatRefusal && !interrupted) || existsSync(item.projectFile)) throw error;
+      if (priorFailures && !['registered', 'completed'].includes(item.boundary)) {
+        await assert.rejects(server.projectEntries.acquire({projectId: item.projectId, windowId: randomUUID()}), {code: 'PROJECT_NOT_FOUND'});
+      }
     }
     if (item.occupant) {
       const {file, device, inode, birthtime} = item.occupant, found = lstatSync(file, {bigint: true});
@@ -219,15 +259,18 @@ async function pureLegacyCopyBaseline(t: TestContext, startOlder: Start, options
       openFailure = 'fileIdentity.ino';
       t.diagnostic('Pure v0.5.0 FAT project registry rejects fileIdentity.ino');
     }
-    for (const family of ['duplicate', 'copyTo'] as const) {
-      const projectFile = path.join(targets, 'Legacy-' + family + '.mioon'), requestId = randomUUID();
-      const request: CopyRequest = family === 'duplicate'
-        ? {family, input: {projectId: source.projectId, projectFile, requestId}}
-        : {family, input: {...observed, projectFile, requestId}};
+    for (const family of ['duplicate', 'copyTo', 'instantiateTemplate'] as const) {
+      const requestId = randomUUID();
+      const name = 'Legacy-' + family;
+      const projectFile = family === 'instantiateTemplate' ? path.join(targets, name, name + '.mioon') : path.join(targets, name + '.mioon');
+      const request: CopyRequest = family === 'duplicate' ? {family, input: {projectId: source.projectId, projectFile, requestId}}
+        : family === 'copyTo' ? {family, input: {...observed, projectFile, requestId}}
+        : {family, input: {templateId: 'downgrade-example', templateVersion: 1, name, parentDir: targets, requestId}};
       try {await invokeCopy(server, request);}
       catch (error) {
         const failure = legacyFailure(error);
-        if (failure !== 'placeholderIdentity.ino') throw error;
+        if (failure !== 'placeholderIdentity.ino' && failure !== 'project.fileIdentity.ino'
+          && (family !== 'instantiateTemplate' || failure !== 'template/target-changed')) throw error;
         assert.equal(existsSync(projectFile), false);
         failures.set(family, failure);
         t.diagnostic('Pure v0.5.0 ' + family + ' rejects ' + failure);
