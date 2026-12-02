@@ -376,6 +376,18 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Test Final Cut Pro package recovery and released readers on macOS
+        timeout-minutes: 8
+        env:
+          MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES: '1'
+          MIOON_REQUIRE_FCP_RELEASE_051: '1'
+        run: |
+          scratch="$(mktemp -d /private/tmp/mioon-fcp-recovery-ci.XXXXXX)"
+          trap 'rmdir "$scratch/home" "$scratch/tmp" "$scratch" 2>/dev/null || true' EXIT
+          mkdir -m 700 "$scratch/home" "$scratch/tmp"
+          export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
+          node --test --test-concurrency=1 --test-reporter=tap tests/fcp-export.test.ts
+
       - name: Measure speed interpolation phase prototype on macOS arm64
         id: interp
         if: github.event_name == 'pull_request'
