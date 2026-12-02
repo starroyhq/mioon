@@ -302,6 +302,8 @@ test('CLI and MCP can confirm and reread a format-6 export while project metadat
     const preflightInput = {projectId, expectedRevision: before.timelineRevision, exportRange, exportSettings};
     const cliPreflight = await runCli(env, ['timeline', 'export', 'preflight'], preflightInput);
     assert.equal(cliPreflight.ok, true);
+    assert.equal(cliPreflight.data.status, 'ready', JSON.stringify({status: cliPreflight.data.status,
+      issues: cliPreflight.data.issues?.map((issue: {code: string}) => issue.code)}));
     assert.equal(cliPreflight.data.summary.fps, fps);
     assert.equal(cliPreflight.data.snapshotHash, preflight.snapshotHash);
     const ack = await runCli(env, ['timeline', 'render'], input);
@@ -317,8 +319,12 @@ test('CLI and MCP can confirm and reread a format-6 export while project metadat
 
     await mcp.connect(new StdioClientTransport({command: process.execPath, args: ['apps/mcp/src/index.ts'], env, stderr: 'pipe'}));
     const preflightTool = await mcp.callTool({name: 'timeline_export_preflight', arguments: preflightInput});
-    const preflightResult = preflightTool.structuredContent as {ok?: unknown; data?: {snapshotHash?: unknown}} | undefined;
+    const preflightResult = preflightTool.structuredContent as {ok?: unknown; data?: {
+      status?: unknown; issues?: {code: string}[]; snapshotHash?: unknown;
+    }} | undefined;
     assert.equal(preflightResult?.ok, true, JSON.stringify(preflightResult));
+    assert.equal(preflightResult?.data?.status, 'ready', JSON.stringify({status: preflightResult?.data?.status,
+      issues: preflightResult?.data?.issues?.map(issue => issue.code)}));
     assert.equal(preflightResult?.data?.snapshotHash, preflight.snapshotHash);
     const replayTool = await mcp.callTool({name: 'timeline_render', arguments: input});
     const replayResult = replayTool.structuredContent as {ok?: unknown; data?: unknown} | undefined;
