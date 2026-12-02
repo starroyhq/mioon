@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtemp, readFile, readdir, realpath, rename, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,12 @@ import {projectApiPath, projectRpcPath} from '../packages/contracts/src/project-
 import type {SequenceEditEnvelope} from '../packages/contracts/src/sequence-edit.ts';
 import {TIMELINE_EXPORT_DEFAULT_SETTINGS} from '../packages/contracts/src/timeline-export-profile.ts';
 import {startServer, type InspectProject} from './helpers/test-server.ts';
+import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
+import {projectLocation, serverAppDirectories} from '../apps/server/src/project-host/directories.ts';
+import {createProjectFile} from '../packages/business/src/project-file/index.ts';
+import {openServerTestStore} from '../packages/business/src/project-file/test-store.ts';
+import {createServices} from '../packages/business/src/services.ts';
+import {readMioProjectImportDependencies} from '../packages/business/src/agent/mio-project-import-dependencies.ts';
 
 const execute = promisify(execFile);
 const repo = path.resolve(import.meta.dirname, '..');
@@ -164,7 +170,7 @@ for (const {route, prepared, endFrame, issue} of cases) {
       assert.fail('Export did not finish');
     }
 
-    if (hasPlaceholderOutsideRange) await t.test('selection includes trailing black before a detached overlay placeholder', async () => {
+    if (hasPlaceholderOutsideRange) await t.test('selection includes trailing black before a detached overlay placeholder', {timeout: 180_000}, async sub => {
       // Retain only [0,30) with content. The removed main clip used to own the
       // overlay, which stays at [60,90) when detached by the sequence action.
       const read = () => rpc<{timeline: {revision: number; durationFrames: number; tracks: {id: string; name: string}[];
@@ -200,8 +206,15 @@ for (const {route, prepared, endFrame, issue} of cases) {
       assert.equal((await check(0, 61)).status, 'blocked', 'an overlapping overlay placeholder cannot be rendered');
       const checked = await check(0, 45);
       assert.equal(checked.status, 'ready', JSON.stringify(checked));
-      const queued = await rpc<ExportRecord>('timeline.render', {...request, purpose: 'export',
-        requestId: randomUUID(), preflightSnapshotHash: checked.snapshotHash});
+      assert.equal(checked.summary?.clipCount, 1);
+      assert.equal(checked.summary?.durationFrames, 45);
+      const renderInput = {...request, purpose: 'export', requestId: randomUUID(), preflightSnapshotHash: checked.snapshotHash};
+      const queued = await rpc<ExportRecord & {snapshot: {timeline: {durationFrames: number;
+        clips: {assetId: string; startFrame: number; durationFrames: number}[]}; assets: {id: string}[]}}>('timeline.render', renderInput);
+      assert.equal(queued.snapshot.timeline.durationFrames, 46);
+      assert.deepEqual(queued.snapshot.timeline.clips.map(clip => [clip.assetId, clip.startFrame, clip.durationFrames]),
+        [[assetId, 0, 30], [assetId, 45, 1]]);
+      assert.deepEqual(queued.snapshot.assets.map(asset => asset.id), [assetId]);
       const final = await finishExport(queued.id);
       assert.equal(final.status, 'succeeded', JSON.stringify(final.error));
       assert.ok(final.assetId);
@@ -211,6 +224,7 @@ for (const {route, prepared, endFrame, issue} of cases) {
       const dir = inspect(projectId, db => path.dirname(String(db.prepare('PRAGMA database_list').all()
         .find(row => row.name === 'project')?.file)));
       const file = path.join(dir, String(output?.relative));
+      const outputBytes = await readFile(file);
       const frames = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
         '-show_entries', 'stream=nb_frames', '-of', 'csv=p=0', file],
       {timeout: 15_000, maxStdoutBytes: 1024, maxStderrBytes: 4096});
@@ -220,6 +234,95 @@ for (const {route, prepared, endFrame, issue} of cases) {
         {env: mediaEnvironment(), timeout: 15_000, maxBuffer: 16_384});
       assert.match(black.stderr, /black_start:1(?:\.0+)? black_end:1\.4[0-9]+/u);
       assert.deepEqual((await read()).timeline, saved);
+
+      // Replace the checked bytes at their original locator. Both the accepted
+      // response and the terminal row must still be readable by the releases.
+      const source = inspect(projectId, db => db.prepare(
+        "SELECT json_extract(data, '$.reference.path') AS relative FROM project.assets WHERE id=?").get(assetId));
+      assert.equal(typeof source?.relative, 'string');
+      const replacement = Buffer.from(bytes);
+      replacement[replacement.length - 1] = replacement[replacement.length - 1]! ^ 0xff;
+      const changedFile = path.join(root, 'changed-source.mp4');
+      await writeFile(changedFile, replacement);
+      await rename(changedFile, path.join(dir, String(source?.relative)));
+      const failedInput = {...renderInput, requestId: randomUUID()};
+      const acceptedFailure = await rpc<ExportRecord>('timeline.render', failedInput);
+      const failed = await finishExport(acceptedFailure.id);
+      assert.equal(failed.status, 'failed');
+      assert.deepEqual(failed.error, {code: 'MANAGED_SOURCE_CHANGED', message: '导出素材文件已更改。请重新链接或重新导入素材，再导出。', retryable: false});
+      const {id: unrelatedAsset} = await rpc<{id: string}>('asset.import', {projectId, name: 'Unused.mp4',
+        mimeType: 'video/mp4', dataBase64: bytes.toString('base64')});
+      assert.notEqual(unrelatedAsset, assetId);
+
+      const projectFile = inspect(projectId, db => String(db.prepare('PRAGMA database_list').all().find(row => row.name === 'project')?.file));
+      const locate = () => projectLocation(serverAppDirectories(path.join(root, 'app')), projectId);
+      // The generated overlay's shot reaches a separate, pre-existing refusal
+      // before Mio gets to the export rows. Scan the exact durable exports
+      // and acknowledgements in a second store with only their catalog rows.
+      const evidence = inspect(projectId, db => ({
+        project: db.prepare('SELECT data FROM project.projects WHERE id=?').get(projectId)!,
+        assets: db.prepare('SELECT data FROM project.assets').all(),
+        exports: db.prepare('SELECT id,data FROM main.exports WHERE id IN (?,?)').all(final.id, failed.id),
+        receipts: db.prepare('SELECT requestId,requestHash,response FROM main.timeline_requests WHERE requestId IN (?,?)')
+          .all(renderInput.requestId, failedInput.requestId),
+      }));
+      const scanRoot = path.join(root, 'scan-fixture');
+      await mkdir(scanRoot);
+      const scanFile = path.join(scanRoot, 'Scan.mioon');
+      const scanOptions = {projectFile: scanFile, locate: () => projectLocation(serverAppDirectories(scanRoot), projectId)};
+      createProjectFile(scanFile, {projectId, targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+      const scannerFixture = openServerTestStore(scanOptions, scanRoot);
+      try {
+        scannerFixture.tx(() => {
+          scannerFixture.put('projects', JSON.parse(String(evidence.project.data)));
+          for (const asset of evidence.assets) scannerFixture.put('assets', JSON.parse(String(asset.data)));
+          for (const exported of evidence.exports) scannerFixture.db.prepare('INSERT INTO main.exports(id,projectId,data) VALUES(?,?,?)')
+            .run(exported.id!, projectId, exported.data!);
+          for (const receipt of evidence.receipts) scannerFixture.db.prepare('INSERT INTO main.timeline_requests(requestId,requestHash,response) VALUES(?,?,?)')
+            .run(receipt.requestId!, receipt.requestHash!, receipt.response!);
+        });
+      } finally {scannerFixture.close();}
+      assert.ok(server);
+      await server.close();
+      server = undefined;
+      const verify = async (open: typeof openServerTestStore, assemble: typeof createServices,
+        scan: typeof readMioProjectImportDependencies, expectedFailureReplay: ExportRecord) => {
+        const store = open({projectFile, locate}, path.join(root, 'app'));
+        const rows = () => store.db.prepare('SELECT id,data FROM main.exports ORDER BY id').all();
+        const receipts = () => store.db.prepare('SELECT requestId,requestHash,response FROM main.timeline_requests ORDER BY requestId').all();
+        const before = {rows: rows(), receipts: receipts()};
+        let services: ReturnType<typeof createServices> | undefined;
+        try {
+          services = assemble(store, new Map());
+          const detail = await services.call('project.get', {projectId}) as {timeline: unknown; exports: ExportRecord[]};
+          assert.deepEqual(detail.timeline, saved);
+          for (const expected of [final, failed]) {
+            assert.deepEqual(detail.exports.find(exported => exported.id === expected.id), expected);
+            assert.deepEqual(await services.call('export.get', {exportId: expected.id}), expected);
+          }
+          assert.deepEqual(await services.call('timeline.render', renderInput), queued);
+          assert.deepEqual(await services.call('timeline.render', failedInput), expectedFailureReplay);
+          assert.deepEqual({rows: rows(), receipts: receipts()}, before);
+        } finally {try {await services?.drain();} finally {store.close();}}
+        const scanStore = open(scanOptions, scanRoot);
+        try {
+          assert.deepEqual(scan(scanStore, unrelatedAsset), {status: 'clear'});
+          assert.deepEqual(scan(scanStore, assetId), {status: 'referenced', source: 'main.timeline_requests.response'});
+          assert.deepEqual(scan(scanStore, final.assetId!), {status: 'referenced', source: 'main.exports.data'});
+        } finally {scanStore.close();}
+      };
+      for (const tag of ['v0.5.0', 'v0.5.1'] as const) await sub.test(tag, async () => {
+        const releaseRoot = path.join(root, tag);
+        await mkdir(releaseRoot);
+        const prior = prepareDowngradeRelease(releaseRoot, tag);
+        const {openServerTestStore: open} = await prior.load('packages/business/src/project-file/test-store.ts') as {openServerTestStore: typeof openServerTestStore};
+        const {createServices: assemble} = await prior.load('packages/business/src/services.ts') as {createServices: typeof createServices};
+        const {readMioProjectImportDependencies: scan} = await prior.load('packages/business/src/agent/mio-project-import-dependencies.ts') as
+          {readMioProjectImportDependencies: typeof readMioProjectImportDependencies};
+        await verify(open, assemble, scan, acceptedFailure);
+      });
+      await verify(openServerTestStore, createServices, readMioProjectImportDependencies, failed);
+      assert.deepEqual(await readFile(file), outputBytes);
     });
 
     if (prepared) await t.test('format 5 render replay, revision rejection and worker failure agree across HTTP, CLI, and MCP', {timeout: 90_000}, async () => {

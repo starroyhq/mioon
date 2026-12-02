@@ -41,6 +41,7 @@ export interface Format5RenderProjection {
   readonly format5: Format5Timeline;
   readonly legacy: TimelineRecord;
   readonly assets: ReadonlyMap<string, ManagedAssetRecord>;
+  readonly rangeTailId?: string;
 }
 function stripClip(clip: Format5Timeline['clips'][number]): TimelineClipRecord {
   const {sourceState: _state, sequenceSource: _sequence, anchor: _anchor, ...legacy} = clip as TimelineClipRecord & Row;
@@ -62,15 +63,32 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
   const selected = range ? clips.filter(clip => clip.sourceState !== 'placeholder'
     || clip.startFrame < range.endFrame && clip.startFrame + clip.durationFrames > range.startFrame) : clips;
-  // Selected exports may omit a placeholder completely outside the range.
-  // Keep any selected silence/black frames beyond the last retained clip.
-  // The caller validates the request against the saved aggregate duration.
   const selectedEnd = range && !timelineExportRangeBoundsIssue({exportRange: range}, timeline.durationFrames) ? range.endFrame : 0;
-  const durationFrames = selected.length === clips.length ? timeline.durationFrames
-    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), selectedEnd);
   const legacyClips = selected.map(stripClip);
-  const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < durationFrames).map(cue =>
-    stripCue({...cue, durationFrames: Math.min(cue.durationFrames, durationFrames - cue.startFrame)}));
+  const lastClipEnd = selected.length === clips.length ? timeline.durationFrames
+    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), 0);
+  const cueEnd = Math.max(lastClipEnd, selectedEnd);
+  let rangeTailId: string | undefined;
+  if (selectedEnd > lastClipEnd) {
+    const omitted = clips.find(clip => clip.sourceState === 'placeholder' && clip.startFrame >= selectedEnd);
+    const donor = legacyClips.find(clip => typeof clip.assetId === 'string');
+    if (omitted && donor) {
+      // Released readers require a real source on each clip and the duration
+      // to equal the last clip end. Reuse an already-frozen source for one
+      // frame outside the half-open range. The worker renders the preceding
+      // gap as black/silence without reading this frame or changing the editor.
+      const {trackId, assetId, name, sourceInFrame, rect, layout, colour, soundOnly, versionId, shotId, jobId} = donor;
+      legacyClips.push({id: omitted.id, trackId, assetId, name, startFrame: selectedEnd, durationFrames: 1,
+        sourceInFrame, rect, gain: 0,
+        ...(layout === undefined ? {} : {layout}), ...(colour === undefined ? {} : {colour}),
+        ...(soundOnly === undefined ? {} : {soundOnly}), ...(versionId === undefined ? {} : {versionId}),
+        ...(shotId === undefined ? {} : {shotId}), ...(jobId === undefined ? {} : {jobId})});
+      rangeTailId = omitted.id;
+    }
+  }
+  const durationFrames = rangeTailId === undefined ? cueEnd : cueEnd + 1;
+  const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < cueEnd).map(cue =>
+    stripCue({...cue, durationFrames: Math.min(cue.durationFrames, cueEnd - cue.startFrame)}));
   const legacy: TimelineRecord = {...header, durationFrames, clips: legacyClips,
     ...(subtitles && cues.length ? {subtitles: {profileId: subtitles.profileId,
       ...(subtitles.basisPresetId !== undefined ? {basisPresetId: subtitles.basisPresetId} : {}), cues}} : {})} as TimelineRecord;
@@ -87,7 +105,7 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
       assets.set(clip.assetId, asset as unknown as ManagedAssetRecord);
     }
   }
-  return {format5: timeline, legacy, assets};
+  return {format5: timeline, legacy, assets, rangeTailId};
 }
 
 /** Audio-only projection. It validates the whole format-5 aggregate, then omits
