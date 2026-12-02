@@ -11,7 +11,7 @@ jobs:
     if: github.ref == 'refs/heads/howard/format6-reader-requirements'
     name: macOS FAT copy comparison
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,15 +72,17 @@ jobs:
           }});
           JS
           export NODE_OPTIONS="--import=$work/inspect.mjs"
-          for round in 1 2 3 4 5 6; do
-            for branch in main speed-data reader; do
+          for round in 1 2 3 4; do
+            for branch in main reader; do
               scratch="$(mktemp -d "$work/$branch.XXXXXX")"
               mkdir -m 700 "$scratch/home" "$scratch/tmp"
               printf '\nRound %s, ref %s\n' "$round" "$branch"
               (
                 cd "$branch"
                 export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
-                node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' tests/project-copy-startup-recovery.test.ts
+                node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' \
+                  tests/project-output-publication.test.ts tests/project-output-crash-recovery.test.ts \
+                  tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
               ) > "$scratch/result.log" 2>&1 && status=0 || status=$?
               sed -E "s|$GITHUB_WORKSPACE|<source>|g; s|$work|<scratch>|g" "$scratch/result.log"
               printf 'FAT_COMPARISON %s %s %s\n' "$round" "$branch" "$status"
