@@ -1,3 +1,4 @@
+import type {TrackExportStageFile} from './export-disk-guard.ts';
 import {JFIF_INPUT_ARGS,JFIF_RGB24_FILTER,jpegDecodeIdentity} from './timeline-jpeg-decode.ts';
 import type {TimelineColourPlan,TimelineJpegEvidence} from '../../contracts/src/timeline-colour.ts';
 import {constants,openSync,fstatSync,readSync,closeSync} from 'node:fs';
@@ -11,7 +12,7 @@ import {timelineTransitionRegions,transitionPictureRange,transitionPlanSnapshot}
 import type {ManagedAssetRecord,TimelineRecord} from './timeline-inputs.ts';
 
 type StagingRuntime=Parameters<typeof createTimelineFloatStaging>[2];
-interface Options {signal?:AbortSignal;beforeEffect?:()=>void}
+interface Options {signal?:AbortSignal;beforeEffect?:()=>void;trackStageFile?:TrackExportStageFile}
 interface ImageStagingRaster {readonly width:number;readonly height:number;readonly nativePixels:number}
 interface LayerOptions extends Options {
  readonly raster?: ImageStagingRaster;
@@ -203,7 +204,7 @@ export async function prepareTimelineImageLayers(inputs:readonly TimelineImageLa
     await runtime.run('ffmpeg',['-hide_banner','-loglevel','error','-nostdin','-y','-threads','1','-filter_threads','1','-filter_complex_threads','1',...(item.jpegEvidence?JFIF_INPUT_ARGS:[]),'-noautorotate','-i',item.sourcePath,
      '-filter_complex',filters.join(';'),'-map','[layer]','-frames:v','1','-an','-threads','1','-c:v','png','-pix_fmt','rgba','-compression_level','1','-map_metadata','-1',
      '-fs',String(maximum),'-f','image2','-update','1',file],{timeout:TIMELINE_IMAGE_LAYER_LIMITS.deriveTimeoutMs,maxStdoutBytes:0,maxStderrBytes:65536,signal:options.signal,beforeEffect:verifyBytes});
-    verifyBytes();const recorded=inspect(file,maximum,undefined,{width:item.width,height:item.height});
+    owned.complete(file);verifyBytes();const recorded=inspect(file,maximum,undefined,{width:item.width,height:item.height});
     if(recorded.bytes>totalByteLimit-totalBytes)throw fault(true);
     verified.push({file,maximum,...recorded});files.set(key,{file,lookHash});totalBytes+=recorded.bytes;totalPixels+=pixels;verifyBytes();
    }

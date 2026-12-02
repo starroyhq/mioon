@@ -337,7 +337,8 @@ test('HTTP, CLI, MCP and approved Mio preserve the same definite storage rejecti
  assert.equal(error.code,'EXPORT_DISK_SPACE_INSUFFICIENT');
  assert.equal(error.details.location,'shared');
  assert.equal(error.details.availableBytes,0);
- assert.ok(error.details.requiredBytes>error.details.estimatedBytes);
+ assert.ok(error.details.requiredBytes > 8);
+ assert.equal((error.details.requiredBytes - 8) % 6400, 0);
  const viaCli=await cli(server.url,['timeline','render','--input',JSON.stringify(rpcRequest)]);
  const mcp=await officialMcp(t,server.url);
  const viaMcp=await mcp.call('timeline.render',rpcRequest);

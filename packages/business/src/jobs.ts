@@ -1,3 +1,6 @@
+import {minimumTimelineExportSpace} from './timeline-export-estimate.ts';
+import {createExportDiskGuard, ExportDiskFailure} from './export-disk-guard.ts';
+import type {ExportDiskGuardOptions} from './export-disk-guard.ts';
 import {exportAssetName, generatedVideoAssetName} from './output-asset-names.ts';
 import {CLIP_AUDIO_EXPORT_MODE, isClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
 import type {ClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
@@ -85,9 +88,11 @@ const isThenable=(value: unknown): value is PromiseLike<unknown>=>value!==null&&
 const isKnownAgentTaskBlock=(error: unknown): boolean=>isAgentTaskEffectBlocked(error)&&['AGENT_TASK_PAUSED','AGENT_TASK_STOPPED','AGENT_TASK_CONSENT_REQUIRED','AGENT_TASK_TARGET_CHANGED','AGENT_TASK_TARGET_CLAIMED','AGENT_TASK_APPROVAL_REQUIRED'].includes(stringValue(property(error,'code'))??'');
 
 export function startWorker(inputStore: ServiceStore,services: Services,providers: ReadonlyMap<string,Provider>,{
- signal:ownerSignal,subscribeVideoStorageAvailable,subscribeVideoConnectionChanges,
+ signal:ownerSignal,subscribeVideoStorageAvailable,subscribeVideoConnectionChanges,exportDisk,
 }: {
  signal?: AbortSignal;
+ /** Host-side fault injection; never supplied by a project or caller. */
+ exportDisk?: ExportDiskGuardOptions;
  subscribeVideoStorageAvailable?:(listener:()=>void)=>()=>void;
  subscribeVideoConnectionChanges?:(listener:(connectionIds:readonly string[])=>void)=>()=>void;
 }={}): Worker {
@@ -564,6 +569,8 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const writerOwner=registeredProjectStore(root),outputOwner:ProjectOutputOwner={kind:'export',id:e.id,requestId:typeof e.requestId==='string'?e.requestId:e.id,inputHash:outputArtifactDigest(exportOutputArtifactIdentity(e))};
   // Fresh non-overwriting publication also preserves a prior successful output.
   const relativePath=`media/export-${e.id}-${randomUUID()}.mp4`,file=path.join(root,relativePath);let part=file+'.part.mp4',artifact:OutputArtifact|null=null,artifactComplete=false,resumedArtifact=false;
+  const disk=writerOwner&&e.mode==='timeline'?createExportDiskGuard(writerOwner,signal,exportDisk):undefined;
+  const renderSignal=disk?.renderSignal??signal;
   const colourExport=Boolean(e.snapshot&&isRecord(e.snapshot)&&Object.hasOwn(e.snapshot,'colourPlan'));
   const readLut=colourExport?createTimelineColourLutReader(store.db,e.projectId):undefined;
   const agentBound=!!agentTaskJobBinding(store.db,'export',e.id);
@@ -628,22 +635,28 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
+   if(disk){
+    disk.bindStage(part,minimumTimelineExportSpace(1),artifact?.info.sizeBytes);
+    if(!artifact){await disk.start();beforeEffect();}
+   }
    if(writerOwner&&artifact)reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId);
    if(!artifact){
    outputHandle=await open(part,'wx',writerOwner?0o600:0o666);outputIdentity=await outputHandle.stat();beforeEffect?.();
    if(e.mode==='timeline') {
+    const usage=outputHandle&&disk?.trackStageFile(outputHandle.fd);
     if(!isTimelineExportSnapshot(e.snapshot,{purpose:e.purpose}))throw Object.assign(Error('Invalid timeline export delivery profile'),{code:'INVALID_TIMELINE_SNAPSHOT'});
-    const assets=await prepareTimelineInputs(e.snapshot as never,{root,projectId:e.projectId,signal,
-     beforeEffect,readLut:readLut as never,readAsset:(id: string)=>{beforeEffect?.();return readOwnedTimelineAsset(store.db,e.projectId,id) as never;},validateLinks:(timeline: unknown)=>{beforeEffect?.();return validateFrozenTimelineSourceGraph(store.db,e.projectId,timeline as never);}});checkpoint(signal);
+    const assets=await prepareTimelineInputs(e.snapshot as never,{root,projectId:e.projectId,signal:renderSignal,
+     beforeEffect,readLut:readLut as never,readAsset:(id: string)=>{beforeEffect?.();return readOwnedTimelineAsset(store.db,e.projectId,id) as never;},validateLinks:(timeline: unknown)=>{beforeEffect?.();return validateFrozenTimelineSourceGraph(store.db,e.projectId,timeline as never);}});checkpoint(renderSignal);
     if(currentOwnedExport(e)?.status!=='running')return;
     preparedAssets=assets as unknown as Map<string, unknown>;
     validateSources=()=>validatePreparedTimelineSources(store.db,e.projectId,e.snapshot as never,preparedAssets as never,{root});
     exportStage(store,e.id,'encoding');
     const rendered=await renderTimeline(e.snapshot as never,assets as never,part,{
-     signal,beforeEffect,...(agentBound?{beforeStart}:{}),readLut:readLut as never,
+     signal:renderSignal,diskGuard:disk,beforeEffect,...(agentBound?{beforeStart}:{}),readLut:readLut as never,
      onSegmentProgress:(completed,total)=>exportEncodingProgress(store,e.id,completed,total),
      ...(customExport(e)?{beforeEncode:()=>{if(currentOwnedExport(e)?.status!=='running')throw Object.assign(Error('The frozen export changed during local capability checking.'),{code:'INVALID_TIMELINE_SNAPSHOT'});checkCustomSources();}}:{}),
     });checkpoint(signal);
+    usage?.complete();
     if(floatExport)floatMeasurement=ownedFloatTimelineMeasurement(rendered);
    } else {
     // Every native await retains source ownership, including storyboard output
@@ -679,6 +692,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Rendering is finished. The remaining streams only read the stage or
    // destination. Full checks still run at the boundaries of each byte pass,
    // before publishing receipts and during the registration transaction.
+   disk?.enter('publishing');
    const outputFence=writerOwner?finalOutputFence():undefined;
    outputFence?.beforeEffect();
    const info=artifact?.info??await fileInfo(part,{signal,beforeEffect:outputFence?.beforeChunk??beforeEffect});checkpoint(signal);
@@ -710,7 +724,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const audioCheck=floatExport?restoredArtifactAudioCheck(artifact,e):undefined;
     const displayName=e.mode==='timeline'&&e.purpose!=='export'?undefined
      :stringValue(property(e.snapshot,'deliveryName'))??stringValue(property(get('projects',e.projectId),'name'))??'';
-    const publicationOptions={signal,beforeEffect,...outputFence};
+    const publicationOptions={signal,beforeEffect,...outputFence,beforeCopyBytes:disk?.beforeCopy};
     const completed=artifact;
     const published=await publishProjectOutput(writerOwner,{owner:outputOwner,assetId:completed.assetId,publicationId:completed.publicationId,targetKind:'exports',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes,...(displayName===undefined?{}:{displayName})},publicationOptions,published=>{
      beforeEffect();if(!resumedArtifact)checkCustomSources();
@@ -735,11 +749,12 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const a: Record<string, unknown>&{url: string}={id:randomUUID(),projectId:e.projectId,name:exportAssetName(store.db,e,outputGeometry),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'export',id:e.id}}:{relativePath}),provenance:'export',createdAt:now(),url:''};a.url=`/media/${String(a.id)}`;put('assets',a);put('exports',{...e,status:'succeeded',assetId:a.id,url:a.url,error:null,...(floatExport&&floatMeasurement?{audioCheck:bindFloatTimelineMeasurement(e as never,floatMeasurement,now(),{assetId:String(a.id),sha256:info.sha256})}:{}),updatedAt:now()});});
    publicationAccepted=true;
   } catch(error) {
-   terminationUnconfirmed=Boolean(property(error,'terminationUnconfirmed')||hasUnconfirmedMediaProcesses({signal}));
+   terminationUnconfirmed=Boolean(property(error,'terminationUnconfirmed')||hasUnconfirmedMediaProcesses({signal:renderSignal}));
    if(terminationUnconfirmed)failShutdown(error);
    if(publicationAccepted||isExportInstallUnresolved(error))return;
    if(isBackgroundTaskIndexUncertain(error))return;
    if(pauseUnavailableBackgroundTask(store.db,{kind:'export',taskId:e.id},error))return;
+   error=disk?.errorFor(error)??error;
    const failExport=(): boolean=>{
     const latest=currentOwnedExport(e);
     const latestStatus=stringValue(property(latest,'status'));
@@ -747,12 +762,13 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     if(isCancelledExport(latest)||latestStatus==='cancelled')return latest.assetId===null&&latest.url===null;
     if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return cancelled;}
     const audioCheck=floatExport&&!signal.aborted?(floatMeasurement?bindFloatTimelineMeasurement(e as never,floatMeasurement,now()):bindFloatTimelineFailure(e as never,error,now())):undefined;
-    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...safeError(error,'EXPORT_FAILED'),...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...safeError(error,'EXPORT_FAILED'),...(error instanceof ExportDiskFailure?{details:error.details,retryable:false}:{}),...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
     return !signal.aborted;
    };
    discardCompleted=tx(failExport);
   } finally {
    claimLive=false;
+   disk?.stopPolling();
    const cleanup=async(): Promise<void>=>{
    if(outputHandle)await outputHandle.close().catch(()=>{});
    if(writerOwner&&artifact&&discardCompleted)try{discardCompletedExportArtifact(writerOwner,artifact);}catch{/* An unverified file is not removed. */}
@@ -770,8 +786,8 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     }catch{/* An uncertain read or cleanup preserves the link and original error. */}
    }
    };
-   if(terminationUnconfirmed)void waitForMediaProcesses({signal}).then(cleanup).catch(()=>{});
-   else await cleanup();
+   if(terminationUnconfirmed)void waitForMediaProcesses({signal:renderSignal}).then(cleanup).finally(disk?.release).catch(()=>{});
+   else try{await cleanup();}finally{disk?.release();}
   }
  }
 

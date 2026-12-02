@@ -1,3 +1,4 @@
+import type {ExportDiskGuard,TrackExportStageFile} from './export-disk-guard.ts';
 import {getTimelineOpacityRenderBinding} from './timeline-opacity-render-binding.ts';
 import {planTimeline4kImageLayers,prepareTimelineImageLayers} from './timeline-image-staging.ts';
 import {validateTimelineImageSourceInterpretation} from './timeline-image-source.ts';
@@ -47,13 +48,15 @@ interface RenderTimelineOptions {
  signal?: AbortSignal;beforeEncode?: ()=>void;beforeStart?:()=>void;beforeEffect?: ()=>void;readLut?: (value: unknown)=>unknown;
  segmentConcurrency?: number;
  encoderPool?: MediaEncoderSlotPool;
+ diskGuard?: ExportDiskGuard;
  onSegmentProgress?: (completedFrames: number,totalFrames: number)=>void;
 }
 interface InodeIdentity {dev: number|bigint;ino: number|bigint;size: number;mtimeMs: number;ctimeMs: number}
-interface ReservedEntry {fd: number;identity: Stats}
+interface ReservedEntry {fd: number;identity: Stats;usage?: ReturnType<TrackExportStageFile>}
 interface OwnedTimelineWork {
  work: string;effect: ()=>void;
  reserve: (file: string)=>ReservedEntry;
+ complete: (file: string)=>void;
  openOwnedFile: (file: string)=>Promise<FileHandle>;
  writeOwnedFile: (file: string,bytes: string|Uint8Array)=>Promise<void>;
  cleanup: ()=>void;
@@ -69,7 +72,7 @@ const changedWork=(): Error=>Object.assign(Error('The local render staging files
 // This fixed flat set is bounded by <=200 segments, <=200 segment scripts,
 // <=102 subtitle files and one concat list. Never scan or recursively remove
 // children: replacements and files created by someone else must survive.
-function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefined,signal: AbortSignal|undefined): OwnedTimelineWork{
+function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefined,signal: AbortSignal|undefined,trackStageFile?:TrackExportStageFile): OwnedTimelineWork{
  checkMediaEffect(beforeEffect,signal);
  const work=mkdtempSync(path.join(path.dirname(destination),'.timeline-render-'));
  const directoryFd=openSync(work,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
@@ -85,7 +88,7 @@ function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefine
   effect();
   if(path.dirname(file)!==work||files.has(file)||files.size>=512)throw changedWork();
   const fd=openSync(file,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|(constants.O_NOFOLLOW??0),0o600);
-  const entry={fd,identity:fstatSync(fd)};files.set(file,entry);return entry;
+  const entry={fd,identity:fstatSync(fd),usage:trackStageFile?.(fd)};files.set(file,entry);return entry;
  };
  const openOwnedFile=async(file: string): Promise<FileHandle>=>{
   const entry=reserve(file);let handle: FileHandle|undefined;
@@ -96,9 +99,10 @@ function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefine
    return handle;
   }catch(error){await handle?.close().catch(()=>{});throw error;}
  };
+ const complete=(file:string):void=>{files.get(file)?.usage?.complete();};
  const writeOwnedFile=async(file: string,bytes: string|Uint8Array): Promise<void>=>{
   const handle=await openOwnedFile(file);let failure: unknown;
-  try{effect();await handle.writeFile(bytes);effect();}
+  try{effect();await handle.writeFile(bytes);effect();complete(file);}
   catch(error){failure=error;throw error;}
   finally{await handle.close().catch(error=>{if(!failure)throw error;});}
  };
@@ -107,11 +111,11 @@ function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefine
    for(const [file,entry] of files){if(!ownsDirectory())break;if(ownsFile(file,entry))try{unlinkSync(file);}catch{/* Preserve unknown/failed cleanup. */}}
    if(ownsDirectory())try{rmdirSync(work);}catch{/* Unknown children keep the directory. */}
   }finally{
-   for(const entry of files.values())try{closeSync(entry.fd);}catch{/* Best effort exact descriptor close. */}
+   for(const entry of files.values())try{entry.usage?.remove();closeSync(entry.fd);}catch{/* Best effort exact descriptor close. */}
    try{closeSync(directoryFd);}catch{/* Best effort exact descriptor close. */}
   }
  };
- return {work,effect,reserve,openOwnedFile,writeOwnedFile,cleanup};
+ return {work,effect,reserve,complete,openOwnedFile,writeOwnedFile,cleanup};
 }
 // Render both preview and export through this exact implementation. Segment at
 // clip edges so each encoder opens at most 12 media inputs even on long
@@ -119,7 +123,7 @@ function ownedTimelineWork(destination: string,beforeEffect: (()=>void)|undefine
 // the final AAC stream is encoded once. H264 video is concatenated losslessly.
 export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<string, RenderAsset>,destination: string,{
  signal,beforeEncode,beforeStart,beforeEffect,readLut,onSegmentProgress,
- segmentConcurrency: requestedSegmentConcurrency,encoderPool,
+ segmentConcurrency: requestedSegmentConcurrency,encoderPool,diskGuard,
 }: RenderTimelineOptions={}): Promise<unknown>{
  // Every project window shares one backend process and this application-wide
  // pool: two exports never start more segment encoders than the machine-wide
@@ -171,18 +175,22 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
  // Older deliveries retain native composition followed by an output scale.
  // 4K evaluates the source layers and subtitles directly on the delivery raster.
  const {width,height}=raster??timeline;
- const owned=floatChecked||colour?createTimelineFloatStaging(destination as never,{signal,beforeEffect} as never,{checkMediaEffect,createPrivateTemporaryDirectory,validatePrivateDirectory} as never)
-  :beforeEffect===undefined?null:ownedTimelineWork(destination,beforeEffect,signal);
+ const trackStageFile=diskGuard?.trackStageFile;
+ diskGuard?.check();
+ const owned=floatChecked||colour?createTimelineFloatStaging(destination as never,{signal,beforeEffect,trackStageFile},{checkMediaEffect,createPrivateTemporaryDirectory,validatePrivateDirectory} as never)
+  :beforeEffect===undefined?null:ownedTimelineWork(destination,beforeEffect,signal,trackStageFile);
  const work=owned?.work??await mkdtemp(path.join(path.dirname(destination),'.timeline-render-'));
  let effect=owned?.effect??beforeEffect;
  let unconfirmed=false,cleanupSignal=signal,audioCheck: Awaited<ReturnType<typeof checkFloatAudio>>|undefined,primaryFailure: unknown,colourStage: Awaited<ReturnType<typeof prepareTimelineColourLuts>>|undefined,imageStage: Awaited<ReturnType<typeof prepareTimelineImageLayers>>|undefined,premultipliedOverlayTag='';
  try{
   checkMediaEffect(effect,signal);
+  diskGuard?.check();
   const preparationRelease=fourK?await pool.acquire(preparationSignal,encoderOwner,encoderBytes):undefined;
   let subtitles: Awaited<ReturnType<typeof prepareTimelineSubtitles>>;
   try{
+  diskGuard?.check();
   if(colour){
-   colourStage=await prepareTimelineColourLuts(colour as never,destination,{signal:preparationSignal,beforeEffect:effect,readLut} as never,{checkMediaEffect,createPrivateTemporaryDirectory,validatePrivateDirectory} as never);
+   colourStage=await prepareTimelineColourLuts(colour as never,destination,{signal:preparationSignal,beforeEffect:effect,readLut,trackStageFile} as never,{checkMediaEffect,createPrivateTemporaryDirectory,validatePrivateDirectory} as never);
    effect=colourStage.effect;
    const imagePlan=raster?planTimeline4kImageLayers(snapshot):null;
    const images=raster?(imagePlan?.layers??[]).map(({assetId,...item})=>({...item,sourcePath:assets.get(assetId)?.path,
@@ -192,7 +200,7 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
     return {clipId:item.clipId,assetSha256:item.assetSha256,sourcePath:asset?.path,sourceWidth:item.evidence.width as number,sourceHeight:item.evidence.height as number,...(item.sourceProfileId==='jfif-ycbcr8-srgb-v1'?{jpegEvidence:item.evidence}:{}),
      width:placement.width,height:placement.height,...(crop?{crop}:{}),creativeLutPath,lookCacheKey:creativeLutPath?JSON.stringify(item.look):null};
    });
-   if(images.length){imageStage=await prepareTimelineImageLayers(images as never,destination,{signal:preparationSignal,beforeEffect:effect,
+   if(images.length){imageStage=await prepareTimelineImageLayers(images as never,destination,{signal:preparationSignal,beforeEffect:effect,trackStageFile,
     ...(imagePlan?{raster:imagePlan.raster}:{})},
     {checkMediaEffect,createPrivateTemporaryDirectory,validatePrivateDirectory,run,waitForMediaProcesses} as never);effect=imageStage.effect;
     // Staged layers are premultiplied RGBA8. FFmpeg 8.1+ tags decoded PNGs as
@@ -210,8 +218,10 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
     ...(owned?{openOwnedFile:owned.openOwnedFile,writeOwnedFile:owned.writeOwnedFile}:{})});
   }finally{if(preparationRelease)releaseRenderSlot(preparationRelease);}
   checkMediaEffect(effect,signal);
+  diskGuard?.enter('encoding');
   const encodeSegment=async(segment: number,segmentSignal: AbortSignal,onStopping: ()=>void)=>{
    checkMediaEffect(effect,segmentSignal);
+   diskGuard?.check();
    const selected=plan.segments[segment],begin=selected.beginFrame,end=selected.endFrame,frames=end-begin,samples=frames*SAMPLES_PER_FRAME;
    const clips=timeline.clips.filter(c=>{const range=transitionPictureRange(c as never,transitions);return range.start<=begin&&range.end>=end;}).sort((a,b)=>tracks.get(a.trackId)!.orderIndex-tracks.get(b.trackId)!.orderIndex||a.id.localeCompare(b.id));
    // This independently fences the exact PNG inputs opened by this segment,
@@ -285,10 +295,18 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
    args.push(...filterArgs,'-map','[outv]','-map','[outa]',...videoArgs,...(colour?TIMELINE_COLOUR_OUTPUT_ARGS:[]),'-c:a',floatChecked?'pcm_f32le':'pcm_s16le','-ar','48000','-ac','2','-t',seconds(selected.outputFrames),segmentFile);
    owned?.reserve(segmentFile);
    const release=await pool.acquire(segmentSignal,encoderOwner,encoderBytes);
+   let releaseDiskWriter:(()=>void)|undefined;
    try{
+    releaseDiskWriter=diskGuard?.openEncoder();
     beforeStart?.();await run('ffmpeg',args,{timeout:Math.max(120000,frames/FPS*5000),signal:segmentSignal,ownerSignal:segmentOwner,onStopping,beforeEffect:effect});
     checkMediaEffect(effect,segmentSignal);
-   }finally{releaseRenderSlot(release);}
+   }finally{
+    if(releaseDiskWriter&&hasUnconfirmedMediaProcesses({signal:segmentOwner}))
+     void waitForMediaProcesses({signal:segmentOwner}).then(releaseDiskWriter);
+    else releaseDiskWriter?.();
+    releaseRenderSlot(release);
+   }
+   owned?.complete(segmentFile);
    return {file:segmentFile,outputFrames:selected.outputFrames};
   };
   const ownedSegments: Awaited<ReturnType<typeof encodeSegment>>[]=new Array(plan.segments.length);
@@ -324,11 +342,14 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
   if(floatChecked){audioCheck=await checkFloatAudio(list,plan.outputFrames,{signal,beforeEffect:effect as never,ownedSegments});checkMediaEffect(effect,signal);assertTimelineFloatAudioAllowed(audioCheck as never);}
   // The fenced worker reserves and retains the destination inode and checks
   // it in beforeEffect. Only that owned empty output may be overwritten.
+  diskGuard?.enter('merging');
   const concatRelease=await pool.acquire(signal,encoderOwner,encoderBytes);
   try{
+   diskGuard?.check();
    await run('ffmpeg',['-hide_banner','-loglevel','error',owned?'-y':'-n','-f','concat','-safe','0','-i',list,'-map','0:v:0','-map','0:a:0','-c:v','copy',...(colour?TIMELINE_COLOUR_OUTPUT_ARGS:[]),'-video_track_timescale','30000','-af',floatChecked?'asetpts=N/SR/TB':`apad,atrim=end_sample=${plan.outputFrames*SAMPLES_PER_FRAME},asetpts=N/SR/TB`,'-c:a','aac','-b:a','128k','-ar','48000','-ac','2','-t',seconds(plan.outputFrames),'-movflags','+faststart',destination],{timeout:300000,signal:preparationSignal,beforeEffect:effect});
   }finally{releaseRenderSlot(concatRelease);}
   checkMediaEffect(effect,signal);
+  diskGuard?.check();
   const result=await probe(destination,{signal,beforeEffect:effect}),v=result.probe.streams.find(s=>s.codec_type==='video'),a=result.probe.streams.find(s=>s.codec_type==='audio');
   checkMediaEffect(effect,signal);
   const output=delivery?.effective||{width,height};
@@ -350,7 +371,7 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
   unconfirmed=Boolean((error as {terminationUnconfirmed?: boolean}|null|undefined)?.terminationUnconfirmed||ownedProcessUnconfirmed);
   if(ownedProcessUnconfirmed)cleanupSignal=segmentOwner;
   if(floatChecked&&audioCheck&&!signal?.aborted)rememberTimelineFloatAudioFailure(error,audioCheck as never);
-  throw error;
+  throw unconfirmed ? error : diskGuard?.errorFor(error) ?? error;
  }
  finally{
   if(unconfirmed)void waitForMediaProcesses({signal:cleanupSignal}).then(()=>{imageStage?.cleanup();colourStage?.cleanup();return owned?owned.cleanup():rm(work,{recursive:true,force:true});}).catch(()=>{});

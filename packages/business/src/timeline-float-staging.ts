@@ -1,3 +1,4 @@
+import type {TrackExportStageFile} from './export-disk-guard.ts';
 import path from 'node:path';
 import {open} from 'node:fs/promises';
 import type {FileHandle} from 'node:fs/promises';
@@ -9,7 +10,7 @@ interface FloatStagingRuntime {
   createPrivateTemporaryDirectory(root: string, prefix: string): string;
   validatePrivateDirectory(root: string): unknown;
 }
-interface Options {readonly signal?: AbortSignal; readonly beforeEffect?: () => void}
+interface Options {readonly signal?: AbortSignal; readonly beforeEffect?: () => void; readonly trackStageFile?: TrackExportStageFile}
 const changed = (): Error => Object.assign(new Error('The local render staging files changed.'), {code:'INVALID_TIMELINE_SNAPSHOT'});
 const same = (left: Stats, right: Stats): boolean => left.dev === right.dev && left.ino === right.ino;
 
@@ -20,6 +21,7 @@ export function createTimelineFloatStaging(destination: string, options: Options
   readonly work: string;
   effect(): void;
   reserve(file: string): void;
+  complete(file: string): void;
   openOwnedFile(file: string): Promise<FileHandle>;
   writeOwnedFile(file: string, bytes: string | Uint8Array): Promise<void>;
   cleanup(): boolean;
@@ -27,7 +29,7 @@ export function createTimelineFloatStaging(destination: string, options: Options
   runtime.checkMediaEffect(options.beforeEffect,options.signal);
   const work = runtime.createPrivateTemporaryDirectory(path.dirname(destination),'.timeline-render-');
   const directoryFd = openSync(work,constants.O_RDONLY | constants.O_NOFOLLOW), directory = fstatSync(directoryFd);
-  const files = new Map<string,{fd: number; identity: Stats}>();
+  const files = new Map<string,{fd: number; identity: Stats; usage?: ReturnType<TrackExportStageFile>}>();
   const ownsDirectory = (): boolean => {
     try { const current=lstatSync(work);return current.isDirectory()&&!current.isSymbolicLink()&&same(directory,current); } catch { return false; }
   };
@@ -44,7 +46,7 @@ export function createTimelineFloatStaging(destination: string, options: Options
     effect();
     if(path.dirname(file)!==work||files.has(file)||files.size>=512)throw changed();
     const fd=openSync(file,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
-    files.set(file,{fd,identity:fstatSync(fd)});
+    files.set(file,{fd,identity:fstatSync(fd),usage:options.trackStageFile?.(fd)});
   };
   const openOwnedFile = async (file: string): Promise<FileHandle> => {
     reserve(file);const entry=files.get(file)!;let handle: FileHandle | undefined;
@@ -55,9 +57,10 @@ export function createTimelineFloatStaging(destination: string, options: Options
       return handle;
     } catch(error) { await handle?.close().catch(()=>{});throw error; }
   };
+  const complete = (file: string): void => { files.get(file)?.usage?.complete(); };
   const writeOwnedFile = async (file: string, bytes: string | Uint8Array): Promise<void> => {
     const handle=await openOwnedFile(file);let failed=false;
-    try { effect();await handle.writeFile(bytes);effect(); }
+    try { effect();await handle.writeFile(bytes);effect();complete(file); }
     catch(error) { failed=true;throw error; }
     finally { await handle.close().catch(error=>{if(!failed)throw error;}); }
   };
@@ -70,10 +73,10 @@ export function createTimelineFloatStaging(destination: string, options: Options
       }
       if(ownsDirectory()){try{rmdirSync(work);}catch{confirmed=false;}}else confirmed=false;
     } finally {
-      for(const entry of files.values())try{closeSync(entry.fd);}catch{confirmed=false;}
+      for(const entry of files.values())try{entry.usage?.remove();closeSync(entry.fd);}catch{confirmed=false;}
       try{closeSync(directoryFd);}catch{confirmed=false;}
     }
     return confirmed;
   };
-  return {work,effect,reserve,openOwnedFile,writeOwnedFile,cleanup};
+  return {work,effect,reserve,complete,openOwnedFile,writeOwnedFile,cleanup};
 }
