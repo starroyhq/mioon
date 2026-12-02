@@ -1174,3 +1174,15 @@ test('Mio loads Final Cut Pro tools only on format 5 and records the confirmed p
     await settings.close();
   }
 });
+
+
+test('Mio returns the existing structured refusal for video export in a native timeline project', t => {
+  const store = fixture(t);
+  const tools = createAgentTaskTools({store, services: {generationAvailability: {mockAllowed: true}} as never});
+  try {
+    assert.throws(() => tools.prepare({projectId, operation: 'mioon_timeline_render',
+      input: {expectedRevision: 1, purpose: 'export', preflightSnapshotHash: '0'.repeat(64)}}),
+    {code: 'AGENT_TASK_TOOL_FORBIDDEN', status: 409, message: '当前项目暂不能通过 Mio 导出视频。'});
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM timeline_requests').get()?.n, 0);
+  } finally {tools.dispose();}
+});

@@ -15,8 +15,15 @@ import {isProjectFileHeld} from './project-file/held-files.ts';
 import {isAppLibraryHeld} from './app-db/connection.ts';
 import {floatSnapshotSha256} from './timeline-float-outcome.ts';
 import type {MediaFileInfo} from './media.ts';
+import type {JobRecord} from './services.ts';
 
 export const outputArtifactDigest=(value:string):string=>createHash('sha256').update(value).digest('hex');
+export const LOCAL_GENERATION_RECOVERY_PHASE = 'output_publication_recovering';
+export function generationArtifactBinding(job: JobRecord): {owner: ProjectOutputOwner; sourceIdentity: string} {
+ const owner: ProjectOutputOwner = {kind:'generation',id:job.id,requestId:job.requestId,inputHash:job.requestHash};
+ const sourceIdentity = outputArtifactDigest(JSON.stringify([job.projectId,job.id,job.requestId,job.requestHash,job.providerId,job.providerJobId,job.model,job.snapshot]));
+ return {owner,sourceIdentity};
+}
 const invalid=():never=>{throw Object.assign(Error('已完成的本地产物回执无法核对'),{code:'INVALID_OUTPUT_ARTIFACT'});};
 const sameOwner=(a:ProjectOutputOwner,b:ProjectOutputOwner):boolean=>a.kind===b.kind&&a.id===b.id&&a.requestId===b.requestId&&a.inputHash===b.inputHash;
 function folder(kind:OutputArtifact['kind']):string{return kind==='generation'?'job-results':'export-staging';}
