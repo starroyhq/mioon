@@ -16,7 +16,7 @@ import {createOwnedMediaGraphReader} from './inspection.ts';
 import {createImageEditSourceResolver,imageEditFields} from './images/edit-source.ts';
 import type {ImageEditSourceResolver,VerifiedEditSource} from './images/edit-source.ts';
 import {createImageStorage} from './image-storage.ts';
-import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isUnrecoverableProjectOutput,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
 import type {ImageReceipt,ImageStorageTask} from './image-storage.ts';
 import {createMockImageAdapter} from './images/adapter.ts';
 import type {ImageAdapterResult} from './images/adapter.ts';
@@ -379,7 +379,8 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
    try{storage.discardStagedPng(stageTask(result),()=>{current(result);});}catch{/* A retained private stage is safe; never undo a committed result. */}
   } catch (error) {
    if (isProjectStore(store) && file.publication) {
-    try {await discardUnregisteredFatOutput(store, file.publication);} catch {/* Keep a result whose ownership cannot be proved. */}
+    try {await discardUnregisteredFatOutput(store, file.publication);}
+    catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
    }
    throw error;
   }

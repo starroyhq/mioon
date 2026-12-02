@@ -425,7 +425,7 @@ jobs:
             tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
           node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a v0\.5\.0 exFAT (image|import) residue' \
             tests/image-generation-recovery.test.ts tests/referenced-asset-unpublished.test.ts
-          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a legacy exFAT video residue|unknown mount table on .* retains accepted media' tests/job-output-artifacts.test.ts
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a legacy exFAT video residue|unknown mount table on .* retains accepted media|output name exhaustion on' tests/job-output-artifacts.test.ts
 
       - name: Test persisted records through the last macOS release
         id: project-downgrade

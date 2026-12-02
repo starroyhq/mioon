@@ -17,6 +17,7 @@ import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {canonicalJson} from '../packages/business/src/project-versions/document.ts';
 import {detectFatProjectVolume,requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
+import {appleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 import {mockProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -571,8 +572,8 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
   assert.equal(f.store.list('assets',f.projectId).length,1);
   assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
  });
- for(const state of ['owned', 'same-inode-rewrite', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
-  const owned = state === 'owned';
+ for(const state of ['owned', 'orphan-companion', 'same-inode-rewrite', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
+  const owned = state === 'owned' || state === 'orphan-companion';
   const f=fixture(sub,owned?'assets':'generated',volume.mount);
   let final='',receiptFile='';
   const stop=Error('Stop before copying a legacy output');
@@ -598,6 +599,11 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
    }finally{closeSync(fd);}
   };
   const {empty,written,synced,visibleWhileOpen}=writeLegacyFile();
+  const orphan = state === 'orphan-companion' ? appleDoubleFixture(final) : undefined;
+  if (state === 'owned') {
+   const incidental = path.join(path.dirname(final), '._' + path.basename(final));
+   if (existsSync(incidental)) unlinkSync(incidental);
+  }
   // Recovery uses a closed pathname. FAT may report different facts on the
   // still-open writer, so use the closed file to seed the provably owned case.
   const closed=lstatSync(final,{bigint:true});
@@ -617,7 +623,15 @@ for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media public
    receipt:targetIdentity,beforeRecovery:describeOutputStat(beforeRecovery)})}`);
   assert.equal(beforeRecovery.size,BigInt(payload.length));
   assert.equal(sameOutputIdentity(targetIdentity,outputFileIdentity(beforeRecovery)),owned || rewrite);
-  if(owned){
+  if (orphan) {
+   const original = readFileSync(orphan), identity = outputFileIdentity(lstatSync(orphan, {bigint: true}));
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+   assert.deepEqual(readFileSync(final), payload);
+   assert.deepEqual(outputFileIdentity(lstatSync(final, {bigint: true})), closedIdentity);
+   assert.deepEqual(readFileSync(orphan), original);
+   assert.deepEqual(outputFileIdentity(lstatSync(orphan, {bigint: true})), identity);
+  } else if(owned){
    const output=await publishProjectOutput(f.store,f.input);
    assert.equal(output.relativePath,path.relative(f.projectDir,final));
    assert.deepEqual(readFileSync(final),bytes);
@@ -878,4 +892,41 @@ test('a registered output keeps its visible inode epoch stable while asynchronou
  const ready=statSync(final,{bigint:true}),read=registeredProjectAssetReferences(f.projectDir)!.read(f.input.assetId,{maxBytes:bytes.length,expectedSha256:f.input.sha256,expectedReferenceRevision:1});
  await registered;assert.deepEqual((await read).bytes,bytes);
  const finished=statSync(final,{bigint:true});for(const key of ['dev','ino','size','mtimeNs','ctimeNs','nlink'] as const)assert.equal(finished[key],ready[key],`a ready result must not acquire a later ${key} change from private cleanup`);
+});
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`publication protects orphan and rewritten AppleDouble files on ${format}`, {
+  timeout: 90_000,
+}, async t => {
+  const volume = await mountProjectVolumeFixture(t, format);
+  if (!volume) return;
+  for (const scenario of ['orphan before install', 'rewritten during rollback'] as const) await t.test(scenario, async sub => {
+    const f = fixture(sub, 'exports', volume.mount);
+    const payload = mp4HeaderFixture('AppleDouble rollback');
+    const input = videoExport(f, 'Protected', payload);
+    let file = '', companion = '', companionBytes: Buffer | undefined, companionIdentity: ReturnType<typeof outputFileIdentity> | undefined;
+    const clear = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+      file = path.join(f.projectDir, proof.relativePath);
+      if (point === (scenario === 'orphan before install' ? 'after_final' : 'after_visible_create')) companion = appleDoubleFixture(file);
+      if (point === 'after_install' && scenario === 'rewritten during rollback') {
+        rewriteAppleDoubleFixture(companion);
+        companionBytes = readFileSync(companion);
+        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+        throw Error('Stop before database commit');
+      }
+      if (point === 'after_final' && scenario === 'orphan before install') {
+        companionBytes = readFileSync(companion);
+        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+      }
+    }});
+    try {
+      await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), {code: 'OUTPUT_COMPANION_CONFLICT'});
+      await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    } finally {clear();}
+    assert.equal(f.store.get('assets', input.assetId), null);
+    if (scenario === 'orphan before install') assert.equal(existsSync(file), false);
+    else assert.deepEqual(readFileSync(file), payload);
+    assert.deepEqual(readFileSync(companion), companionBytes);
+    assert.deepEqual(outputFileIdentity(lstatSync(companion, {bigint: true})), companionIdentity);
+    assert.deepEqual(readFileSync(input.stageFile), payload);
+  });
 });

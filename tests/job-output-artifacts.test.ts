@@ -4,6 +4,8 @@ import {chmodSync,closeSync,existsSync,fstatSync,ftruncateSync,openSync,readFile
 import {mkdir,mkdtemp,copyFile,readFile,readdir,rename,rm,unlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {createHash,randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import {ensureProjectRow} from '../apps/server/src/project-host/project-initialization.ts';
@@ -33,6 +35,8 @@ import {isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowl
 import {timelineDeliveryContentDisposition} from '../packages/contracts/src/timeline-delivery.ts';
 import {readTimelineDeliveryDownload} from '../packages/business/src/timeline-delivery-read.ts';
 import {readOwnedTimelineAsset} from '../packages/business/src/timeline-sources.ts';
+import {testEnv} from './helpers/test-env.ts';
+import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
 import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 
@@ -321,6 +325,19 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
    assert.deepEqual(calls,{submit:1,poll:1,download:1,reconcile:0});
    assert.equal(row(await services.call('generation.submit',request)).id,jobId);
    legacy.assertOriginalFile();
+   if(condition==='attempt-limit'){
+    assert.equal(row(await services.call('job.reconcile',{jobId})).status,'downloading');
+    await worker.tick();
+    assert.equal(row(await services.call('job.get',{jobId})).status,'failed');
+    await unlink(legacy.target);
+    assert.equal(row(await services.call('job.reconcile',{jobId})).status,'downloading');
+    await worker.tick();
+    const recovered=row(await services.call('job.get',{jobId}));
+    assert.equal(recovered.status,'succeeded',JSON.stringify(recovered.error));
+    assert.equal(row(store.get('versions',String(recovered.versionId))).assetId,originalProof.assetId);
+    assert.deepEqual(await readFile(legacy.target),payload);
+    assert.deepEqual(calls,{submit:1,poll:1,download:1,reconcile:0});
+   }
   }finally{await worker?.stop();await services.drain();store.close();}
  });
 });
@@ -604,4 +621,126 @@ for(const float of [false,true])test(`completed ${float?'float-checked export ar
   await services.drain();store.close();store=openStore(root);services=createServices(store,new Map());
   assert.deepEqual(await services.call('export.output.get',{projectId,exportId}),output);
  }
+});
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) test(`output name exhaustion on ${format} cleans sealed renders and preserves occupied files`, {
+  timeout: 120_000,
+}, async t => {
+  const volume = await projectWriteVolumeFixture(t, format);
+  if (!volume) return;
+  const source = await sourceFile(volume.root);
+  for (const purpose of ['export', 'preview'] as const) await t.test(purpose, async sub => {
+    const projectDir = path.join(volume.mount, purpose), root = path.join(volume.root, 'data-' + purpose);
+    await mkdir(projectDir);
+    const projectFile = path.join(projectDir, 'movie.mioon'), projectId = createProjectFile(projectFile);
+    const options = {projectFile, locate: () => ({
+      localDir: path.join(root, 'local'), cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'tmp'),
+    })};
+    const open = () => openServerTestStore(options, path.join(root, 'app'));
+    const providers = new Map<string, Provider>();
+    const before = open(), initial = createServices(before, providers);
+    let input!: {projectId: string; expectedRevision: unknown; requestId: string; purpose: typeof purpose};
+    let accepted!: Record<string, unknown>;
+    try {
+      ensureProjectRow(before, {name: 'Publication collision'});
+      const imported = row(await initial.call('asset.import', {
+        projectId, name: 'source.mp4', mimeType: 'video/mp4', dataBase64: (await readFile(source)).toString('base64'),
+      }));
+      const timeline = row(await initial.call('timeline.get', {projectId}));
+      const edited = row(await initial.call('timeline.clip.add', {
+        projectId, expectedRevision: timeline.revision, requestId: randomUUID(),
+        assetId: imported.id, trackId: row((timeline.tracks as unknown[])[0]).id, startFrame: 0, durationFrames: 6,
+      }));
+      input = {projectId, expectedRevision: edited.revision, requestId: randomUUID(), purpose};
+      accepted = row(await initial.call('timeline.render', input));
+    } finally {await initial.drain(); before.close();}
+    const stopped = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/export-publication-crash-worker.ts', import.meta.url)),
+      JSON.stringify({root, projectFile})], {env: testEnv(), encoding: 'utf8', timeout: 45_000});
+    assert.equal(stopped.error, undefined);
+    assert.equal(stopped.signal, 'SIGKILL', stopped.stderr);
+
+    const exportId = String(accepted.id), temp = options.locate().tempDir;
+    const artifactPath = path.join(temp, 'export-staging', exportId, 'complete.json');
+    const artifact = outputArtifactSchema.parse(JSON.parse(await readFile(artifactPath, 'utf8')));
+    const receiptPath = path.join(temp, 'publications', artifact.publicationId + '.json');
+    const receipt = legacyProjectOutputPublicationReceiptSchema.parse(JSON.parse(await readFile(receiptPath, 'utf8')));
+    const stage = path.join(temp, artifact.stageRelativePath), firstFile = path.join(projectDir, receipt.proof.relativePath);
+    const replaced = await readFile(firstFile);
+    assert.deepEqual(await readFile(stage), replaced);
+    replaced[replaced.length - 1] = replaced[replaced.length - 1]! ^ 0xff;
+    await writeFile(firstFile, replaced, {flag: 'r+'});
+    const occupied = new Map<string, {bytes: Buffer; ino: bigint}>();
+    const companions = new Map<string, {bytes: Buffer; ino: bigint}>();
+    const rememberOccupant = (file: string, bytes: Buffer) => {
+      occupied.set(file, {bytes, ino: statSync(file, {bigint: true}).ino});
+      const companion = path.join(path.dirname(file), '._' + path.basename(file));
+      if (existsSync(companion)) companions.set(companion, {bytes: readFileSync(companion), ino: statSync(companion, {bigint: true}).ino});
+    };
+    rememberOccupant(firstFile, replaced);
+    const store = open(), services = createServices(store, providers);
+    let failed!: Record<string, unknown>;
+    let childStarts = 0;
+    const stopObserving = onMediaProcess(event => {if (event.type === 'started') childStarts++;});
+    const clear = setProjectOutputPublicationTestHooks(store, {fault(point, proof) {
+      if (point !== 'after_final') return;
+      const output = path.join(projectDir, proof.relativePath), bytes = Buffer.from('occupied ' + occupied.size);
+      const fd = openSync(output, 'wx');
+      try {writeSync(fd, bytes);} finally {closeSync(fd);}
+      rememberOccupant(output, bytes);
+    }});
+    const worker = startWorker(store, services, providers);
+    try {
+      await worker.tick();
+      failed = row(await services.call('export.get', {exportId}));
+      assert.equal(failed.status, 'failed', JSON.stringify(failed.error));
+      assert.equal(failed.assetId, null);
+      assert.equal(failed.url, null);
+      assert.deepEqual(failed.error, {
+        code: 'EXPORT_OUTPUT_NAME_EXHAUSTED', message: '多次尝试保存时文件名都被占用。', retryable: false,
+      });
+      assert.ok(isTimelineRenderRecord(failed, input));
+      assert.equal(existsSync(stage), false);
+      assert.equal(existsSync(artifactPath), false);
+      assert.equal(childStarts, 0);
+      assert.equal(occupied.size, 16);
+      assert.equal(legacyProjectOutputPublicationReceiptSchema.parse(JSON.parse(await readFile(receiptPath, 'utf8'))).attempt, 16);
+      assert.equal(store.list('assets', projectId).length, 1);
+      assert.deepEqual(await services.call('timeline.render', input), accepted);
+      await worker.tick();
+      assert.deepEqual(await services.call('export.get', {exportId}), failed);
+    } finally {clear();stopObserving();await worker.stop();await services.drain();store.close();}
+    for (const [output, saved] of [...occupied, ...companions]) {
+      assert.deepEqual(await readFile(output), saved.bytes);
+      assert.equal(statSync(output, {bigint: true}).ino, saved.ino);
+    }
+
+    if (format === 'exFAT' && purpose === 'export') {
+      for (const tag of ['v0.5.0', 'v0.5.1'] as const) await sub.test(tag + ' reads the terminal export', async () => {
+        const releaseRoot = path.join(volume.root, tag);
+        await mkdir(releaseRoot);
+        const release = prepareDowngradeRelease(releaseRoot, tag);
+        const {openServerTestStore: openOlder} = await release.load('packages/business/src/project-file/test-store.ts') as
+          {openServerTestStore: typeof openServerTestStore};
+        const {createServices: createOlderServices} = await release.load('packages/business/src/services.ts') as
+          typeof import('../packages/business/src/services.ts');
+        const {isTimelineRenderRecord: acceptsRecord} = await release.load('packages/contracts/src/timeline-acknowledgement.ts') as
+          typeof import('../packages/contracts/src/timeline-acknowledgement.ts');
+        const {projectOutputPublicationReceiptSchema: previousReceipt} = await release.load('packages/contracts/src/project-output-publication.ts') as
+          typeof import('../packages/contracts/src/project-output-publication.ts');
+        const old = openOlder(options, path.join(root, 'app'));
+        let reader: ReturnType<typeof createOlderServices> | undefined;
+        try {
+          reader = createOlderServices(old, providers);
+          assert.ok(acceptsRecord(failed, input));
+          assert.deepEqual(await reader.call('export.get', {exportId}), failed);
+          assert.doesNotThrow(() => previousReceipt.parse(JSON.parse(readFileSync(receiptPath, 'utf8'))));
+        } finally {try {await reader?.drain();} finally {old.close();}}
+      });
+      const reopened = open(), reader = createServices(reopened, providers);
+      try {
+        assert.deepEqual(await reader.call('export.get', {exportId}), failed);
+        assert.deepEqual(await reader.call('timeline.render', input), accepted);
+      } finally {await reader.drain();reopened.close();}
+    }
+  });
 });

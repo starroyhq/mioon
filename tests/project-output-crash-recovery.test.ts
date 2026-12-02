@@ -11,11 +11,12 @@ import {createProjectFile,openProjectStore} from '../packages/business/src/proje
 import {registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
 import {ensurePrivateDirectory} from '../packages/contracts/src/private-storage.ts';
 import {PROJECT_OUTPUT_FOLDERS} from '../packages/contracts/src/project-output-publication.ts';
-import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication,readPublishedProjectOutput,needsProjectOutputPreparationReplay} from '../packages/business/src/project-output-publication.ts';
+import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication,discardUnregisteredFatOutput,readPublishedProjectOutput,needsProjectOutputPreparationReplay} from '../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput,PublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
 import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
-import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {appleDoubleFixture,rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
 
 const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true}[]=[
@@ -237,4 +238,72 @@ for(const format of ['APFS','exFAT','FAT32'] as const)test(`same-inode rewrite a
   verifyInterruptedRewrite(sub,scenario,path.join(base,`data-${index}`),path.join(volume?.mount??base,`project-${index}`)));
  if(format==='APFS')await t.test('modified private hard link cannot supply the original upload',sub=>
   verifyInterruptedRewrite(sub,rewrites[4],path.join(base,'link-data'),path.join(base,'link-project'),true));
+});
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) test(`AppleDouble after an interrupted visible installation on ${format}`, {
+  timeout: 120_000,
+}, async t => {
+  const volume = await projectWriteVolumeFixture(t, format);
+  if (!volume) return;
+  const cases = [
+    {name: 'unchanged companion', point: 'after_install', kind: 'export', rewrite: false},
+    {name: 'rewritten companion', point: 'after_install', kind: 'export', rewrite: true},
+    {name: 'crash before companion proof', point: 'after_visible_create', kind: 'export', rewrite: false},
+    {name: 'prepared media rollback', point: 'before_database_commit', kind: 'image', rewrite: true},
+  ] as const;
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const root = path.join(volume.root, scenario.name), projectDir = path.join(volume.mount, scenario.name);
+    mkdirSync(projectDir);
+    const projectFile = path.join(projectDir, 'movie.mioon'), projectId = createProjectFile(projectFile);
+    const locate = () => ({localDir: path.join(root, 'local'), cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'tmp')});
+    const initial = openProjectStore({projectFile, locate});
+    try {initial.put('projects', {id: projectId, name: 'AppleDouble fixture'});} finally {initial.close();}
+    const stages = path.join(locate().tempDir, 'artifacts');
+    ensurePrivateDirectory(stages, {create: true});
+    const bytes = png(), stageFile = path.join(stages, 'complete.png');
+    writeFileSync(stageFile, bytes, {mode: 0o600});
+    const publication: ProjectOutputInput = {
+      owner: {kind: scenario.kind, id: randomUUID(), requestId: randomUUID(), inputHash: 'a'.repeat(64)},
+      assetId: randomUUID(), publicationId: randomUUID(), stageFile, targetKind: scenario.kind === 'export' ? 'exports' : 'generated',
+      mimeType: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length,
+    };
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts', import.meta.url)),
+      JSON.stringify({root, projectFile, publication, point: scenario.point, companion: true})],
+    {env: testEnv(), stdio: 'pipe', encoding: 'utf8', timeout: 30_000});
+    assert.equal(child.error, undefined);
+    assert.equal(child.signal, 'SIGKILL', child.stderr);
+    const primary = path.join(locate().tempDir, 'publications', publication.publicationId + '.json');
+    const {proof} = JSON.parse(readFileSync(primary, 'utf8'));
+    const file = path.join(projectDir, proof.relativePath);
+    const companion = appleDoubleFixture(file);
+    if (scenario.rewrite) rewriteAppleDoubleFixture(companion);
+    const saved = [file, companion].map(file => ({
+      file, bytes: readFileSync(file), identity: outputFileIdentity(statSync(file, {bigint: true})),
+    }));
+    const store = openProjectStore({projectFile, locate}), release = registerProjectMediaStore(store);
+    try {
+      const rollback = () => scenario.kind === 'export'
+        ? reconcileInterruptedExportPublication(store, publication.owner, publication.assetId)
+        : discardUnregisteredFatOutput(store, proof);
+      if (format !== 'APFS' && (scenario.rewrite || scenario.point === 'after_visible_create')) {
+        await assert.rejects(rollback(), {code: 'OUTPUT_COMPANION_CONFLICT'});
+        await assert.rejects(publishProjectOutput(store, publication), {code: 'OUTPUT_COMPANION_CONFLICT'});
+        for (const item of saved) {
+          assert.deepEqual(readFileSync(item.file), item.bytes);
+          assert.deepEqual(outputFileIdentity(statSync(item.file, {bigint: true})), item.identity);
+        }
+      } else if (scenario.kind === 'export') {
+        await rollback();
+        assert.equal(existsSync(file), false);
+        if (format === 'APFS') assert.deepEqual(readFileSync(companion), saved[1]!.bytes);
+        else assert.equal(existsSync(companion), false);
+      } else {
+        await rollback();
+        assert.deepEqual(readFileSync(file), saved[0]!.bytes);
+        assert.deepEqual(readFileSync(companion), saved[1]!.bytes);
+      }
+      assert.equal(store.get('assets', publication.assetId), null);
+      assert.deepEqual(readFileSync(stageFile), bytes);
+    } finally {release();store.close();}
+  });
 });
