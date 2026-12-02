@@ -71,6 +71,7 @@ type CopyCase = CopyRequest & {
   projectFile: string;
   occupant?: {file: string; device: bigint; inode: bigint; birthtime: bigint};
   legacySignedFile?: {file: string; dev: bigint; ino: bigint; birthtimeNs: bigint; bytes: Buffer; directoryMismatch: boolean};
+  movedLegacyExample?: {stageDirectory: string; files: string[]; snapshot: ReturnType<typeof snapshotExample>};
 };
 
 const priorInterrupted = {code: 'PROJECT_COPY_INTERRUPTED'};
@@ -101,6 +102,16 @@ function signedStat(file: string, recorded: DiskIdentity | null | undefined) {
   const info = lstatSync(file, {bigint: true, throwIfNoEntry: false});
   return info && recorded && info.ino < 0n && recorded.dev === String(info.dev)
     && recorded.ino === String(BigInt.asUintN(64, info.ino)) ? info : undefined;
+}
+
+function snapshotExample(files: readonly string[]) {
+  return files.map(file => {
+    const stat = lstatSync(file, {bigint: true});
+    const {dev, ino, birthtimeNs, mode, size} = stat;
+    // Refuse a replacement link even when its referent has the same bytes.
+    assert.ok(stat.isDirectory() || stat.isFile());
+    return {dev, ino, birthtimeNs, mode, size, content: stat.isDirectory() ? readdirSync(file).sort() : readFileSync(file)};
+  });
 }
 
 function usesLegacyFat(release: Release, volume: Volume): boolean {
@@ -145,18 +156,30 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
       const group = family === 'duplicate' ? 'project-copies' : 'project-copy-actions';
       const record = path.join(dataDir, group, operations[family] + '-' + requestId + '.json');
       const saved = readFileSync(record), raw = JSON.parse(saved.toString('utf8')) as
-        {projectId: string; contentToken: string; phase: string; stageDirectory: string | null;
+        {projectId: string; contentToken: string; phase: string; targetDirectory?: string | null; stageDirectory: string | null;
           stageIdentity: DiskIdentity | null; stageDirectoryIdentity: DiskIdentity | null};
       const schema = family === 'duplicate' ? oldSchemas.duplicate : oldSchemas.action;
       assert.deepEqual(saved, Buffer.from(JSON.stringify(schema.parse(raw))), family + ' ' + boundary);
       const item: CopyCase = {...request, boundary, requestId, projectId: raw.projectId, contentToken: raw.contentToken, projectFile};
       if (volume === 'exFAT' && releaseTag === 'v0.5.0') {
         const candidate = existsSync(projectFile) ? projectFile : raw.stageDirectory && path.join(raw.stageDirectory, 'project.mioon');
-        const info = candidate && signedStat(candidate, raw.stageIdentity);
+        const info = candidate ? signedStat(candidate, raw.stageIdentity) : undefined;
         if (candidate && info) {
           const {dev, ino, birthtimeNs} = info;
           item.legacySignedFile = {file: candidate, dev, ino, birthtimeNs, bytes: readFileSync(candidate),
             directoryMismatch: !!raw.stageDirectory && !!signedStat(raw.stageDirectory, raw.stageDirectoryIdentity)};
+        }
+        if (family === 'instantiateTemplate' && boundary === 'project-published' && raw.phase === 'project-published'
+          && candidate === projectFile && info?.isFile() && raw.stageDirectory && raw.targetDirectory === path.dirname(projectFile)
+          && raw.stageDirectoryIdentity && !lstatSync(raw.stageDirectory, {throwIfNoEntry: false})) {
+          const directory = lstatSync(raw.targetDirectory, {bigint: true});
+          if (directory.isDirectory() && String(directory.dev) === raw.stageDirectoryIdentity.dev
+            && String(BigInt.asUintN(64, directory.ino)) === raw.stageDirectoryIdentity.ino) {
+            const {localDir} = projectLocation(serverAppDirectories(dataDir), item.projectId);
+            const media = path.join(raw.targetDirectory, 'media');
+            const files = [raw.targetDirectory, projectFile, media, path.join(media, 'scene.png'), localDir, path.join(localDir, 'history.db')];
+            item.movedLegacyExample = {stageDirectory: raw.stageDirectory, files, snapshot: snapshotExample(files)};
+          }
         }
       }
       if (leaveOccupant) {
@@ -176,7 +199,7 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
   return cases;
 }
 
-async function replayCopies(server: Server, cases: readonly CopyCase[], priorFailures?: ReadonlyMap<Family, LegacyFailure>): Promise<Map<string, ProjectCopyResponse>> {
+async function replayCopies(t: TestContext, server: Server, cases: readonly CopyCase[], priorFailures?: ReadonlyMap<Family, LegacyFailure>): Promise<Map<string, ProjectCopyResponse>> {
   const completed = new Map<string, ProjectCopyResponse>();
   for (const item of cases) {
     const invoke = () => invokeCopy(server, item);
@@ -200,7 +223,15 @@ async function replayCopies(server: Server, cases: readonly CopyCase[], priorFai
       // inode in the new receipt. The pure old writer must also refuse it.
       const signature = error as {code?: string; message?: string};
       const baseline = priorFailures?.get(item.family);
-      if (signed && (baseline === 'project.fileIdentity.ino' || baseline === 'template/target-changed') &&
+      const moved = item.movedLegacyExample;
+      if (moved && baseline === 'project.fileIdentity.ino' && signature.code === 'PROJECT_COPY_TARGET_CHANGED'
+        && signature.message === '项目复制暂存目录已改变。') {
+        // v0.5.0 compares the signed inode, misses the already moved example,
+        // and looks for the stage at its old path.
+        assert.equal(lstatSync(moved.stageDirectory, {throwIfNoEntry: false}), undefined);
+        assert.deepEqual(snapshotExample(moved.files), moved.snapshot);
+        t.diagnostic('Downgraded v0.5.0 declines the moved exFAT example without modifying it');
+      } else if (signed && (baseline === 'project.fileIdentity.ino' || baseline === 'template/target-changed') &&
           signature.code === 'PROJECT_COPY_TARGET_CHANGED' && [
             '准备好的项目文件已被替换。',
             '已复制的项目被移动、替换或移除，未重新创建。',
@@ -312,13 +343,13 @@ async function copyRoundTrip(t: TestContext, release: Release, base: string, tar
       if (baseline?.openFailure !== 'fileIdentity.ino' || legacyFailure(error) !== baseline.openFailure) throw error;
       t.diagnostic('Downgraded v0.5.0 reproduces its FAT registry failure and still serves the independent project');
     }
-    replayed = await replayCopies(prior, cases, baseline?.failures);
+    replayed = await replayCopies(t, prior, cases, baseline?.failures);
     await verifyHost(prior, independent.projectId, token);
   } finally {await prior.close();}
   current = await startServer(options);
   try {
     await verifyHost(current, source.projectId, token);
-    const resumed = await replayCopies(current, cases);
+    const resumed = await replayCopies(t, current, cases);
     for (const item of cases) if (!mayEndInterrupted(item)) assert.ok(resumed.has(item.requestId));
     for (const [id, result] of replayed) assert.deepEqual(resumed.get(id), result);
     if (probe) assert.ok(probe.calls > 0);
