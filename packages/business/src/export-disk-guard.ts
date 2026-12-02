@@ -1,3 +1,4 @@
+import type {ExportDiskFailureDetails} from '../../contracts/src/timeline-export-disk-error.ts';
 import {fstatSync} from 'node:fs';
 import {dirname, sep} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -9,19 +10,11 @@ import {MEDIA_TERMINATION_POLICY} from './media-processes.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
 const MiB = 1024 * 1024;
-type Phase = 'prepare' | 'encoding' | 'merging' | 'publishing';
-interface DiskDetails {
-  readonly phase: Phase;
-  readonly location: ExportVolumeLocation;
-  readonly usedBytes: number;
-  readonly availableBytes: number | null;
-  readonly reserveBytes: number;
-  readonly requiredBytes: number;
-}
+type Phase = ExportDiskFailureDetails['phase'];
 
 export class ExportDiskFailure extends AppError {
-  declare details: DiskDetails;
-  constructor(details: DiskDetails, unavailable = false) {
+  declare details: ExportDiskFailureDetails;
+  constructor(details: ExportDiskFailureDetails, unavailable = false) {
     super(unavailable ? 'EXPORT_DISK_SPACE_UNAVAILABLE' : 'EXPORT_DISK_SPACE_INSUFFICIENT',
       unavailable ? '无法确认导出位置的可用空间' : '导出位置的可用空间不足', 409, details);
   }

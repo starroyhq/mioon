@@ -1,3 +1,5 @@
+import {writeExportDiskFailureDetails} from './export-disk-failure-details.ts';
+import type {ExportDiskFailureDetails} from '../../contracts/src/timeline-export-disk-error.ts';
 import {minimumTimelineExportSpace} from './timeline-export-estimate.ts';
 import {createExportDiskGuard, ExportDiskFailure} from './export-disk-guard.ts';
 import type {ExportDiskGuardOptions} from './export-disk-guard.ts';
@@ -578,6 +580,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   let preparedAssets: Map<string, unknown>|undefined,linkedOutput=false,publicationAccepted=false,discardCompleted=false,
    outputIdentity: {dev: number; ino: number; isFile(): boolean; nlink: number}|undefined,outputHandle: Awaited<ReturnType<typeof open>>|undefined,claimLive=true,validateSources: (()=>void)|undefined,
    floatMeasurement: ReturnType<typeof ownedFloatTimelineMeasurement>|undefined,terminationUnconfirmed=false,renderStarted=false,blockedGate=false;
+  let pendingDiskDetails: {row: Record<string, unknown>; details: ExportDiskFailureDetails} | undefined;
   const beforeStart=():void=>{if(agentBound&&!renderStarted){try{assertAgentTaskJobEffect(store.db,'export',e.id);}catch(error){if(isAgentTaskEffectBlocked(error))blockedGate=true;throw error;}renderStarted=true;}};
   const checkRunning=(): void=>{
    if(agentBound&&!renderStarted){
@@ -755,6 +758,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    if(isBackgroundTaskIndexUncertain(error))return;
    if(pauseUnavailableBackgroundTask(store.db,{kind:'export',taskId:e.id},error))return;
    error=disk?.errorFor(error)??error;
+   let committedDiskDetails: typeof pendingDiskDetails;
    const failExport=(): boolean=>{
     const latest=currentOwnedExport(e);
     const latestStatus=stringValue(property(latest,'status'));
@@ -762,10 +766,21 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     if(isCancelledExport(latest)||latestStatus==='cancelled')return latest.assetId===null&&latest.url===null;
     if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return cancelled;}
     const audioCheck=floatExport&&!signal.aborted?(floatMeasurement?bindFloatTimelineMeasurement(e as never,floatMeasurement,now()):bindFloatTimelineFailure(e as never,error,now())):undefined;
-    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...safeError(error,'EXPORT_FAILED'),...(error instanceof ExportDiskFailure?{details:error.details,retryable:false}:{}),...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    const diskError=!signal.aborted&&!terminationUnconfirmed&&error instanceof ExportDiskFailure?error:undefined;
+    const failedRow={...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),
+     status:signal.aborted?'queued':'failed',
+     error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:
+      {...safeError(error,'EXPORT_FAILED'),...(diskError||audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},
+     ...(audioCheck?{audioCheck}:{}),updatedAt:now()};
+    put('exports',failedRow);
+    if(diskError)committedDiskDetails={row:failedRow,details:diskError.details};
     return !signal.aborted;
    };
    discardCompleted=tx(failExport);
+   // Keep this supplementary write outside the authoritative task transaction.
+   // When the records share the full disk, cleanup may make a retry possible.
+   if(writerOwner&&committedDiskDetails&&!writeExportDiskFailureDetails(writerOwner,committedDiskDetails.row,committedDiskDetails.details))
+    pendingDiskDetails=committedDiskDetails;
   } finally {
    claimLive=false;
    disk?.stopPolling();
@@ -787,7 +802,11 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    }
    };
    if(terminationUnconfirmed)void waitForMediaProcesses({signal:renderSignal}).then(cleanup).finally(disk?.release).catch(()=>{});
-   else try{await cleanup();}finally{disk?.release();}
+   else try{await cleanup();}finally{
+    disk?.release();
+    if(writerOwner&&pendingDiskDetails)
+     writeExportDiskFailureDetails(writerOwner,pendingDiskDetails.row,pendingDiskDetails.details);
+   }
   }
  }
 

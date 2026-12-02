@@ -1,4 +1,5 @@
 import {z} from 'zod';
+import {disclosedExportDiskFailureSchema} from './timeline-export-disk-error.ts';
 import {timelineExportOutputFrames} from './timeline-export-range.ts';
 import {timelineRenderDeliveryFields} from './timeline-delivery.ts';
 import {TIMELINE_DELIVERY_MAX_EDGE,TIMELINE_EXPORT_RESOLUTIONS,isTimelineDeliveryGeometry,isTimelineExportVideoKbps,timelineDeliveryGeometry,timelineExportVideoKbps,timelineOutputPreset} from './timeline-output-geometry.ts';
@@ -224,6 +225,13 @@ export function isTimelineExportFloatReadResponse(
 ):boolean {
   try{
     if(!object(value))return true;
+    let stored = value;
+    if(value.mode==='timeline'&&object(value.error)&&own(value.error,'details')){
+      const failure=disclosedExportDiskFailureSchema.safeParse(value.error);
+      if(!failure.success||value.status!=='failed'||value.id!==exportId||value.assetId!==null||value.url!==null)return false;
+      const {details:_details,...error}=failure.data;
+      stored={...value,error};
+    }
     const snapshot=object(value.snapshot)?value.snapshot:null;
     const delivery=snapshot&&object(snapshot.delivery)?snapshot.delivery:null;
     const settings=delivery&&object(delivery.exportSettings)?delivery.exportSettings:null;
@@ -234,6 +242,6 @@ export function isTimelineExportFloatReadResponse(
     if(!id.safeParse(exportId).success||value.id!==exportId||!isTimelineExportFloatSnapshot(snapshot)||typeof isRenderRecord!=='function')return false;
     const input={projectId:value.projectId,requestId:value.requestId,expectedRevision:value.timelineRevision,
       purpose:'export',exportId,...timelineRenderDeliveryFields(snapshot)};
-    return isRenderRecord(value,input)===true;
+    return isRenderRecord(stored,input)===true;
   }catch{return false;}
 }

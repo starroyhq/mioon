@@ -181,17 +181,7 @@ const snapshotFields = ['timeline', 'assets'];
 const snapshotOptionalFields = ['subtitleProfile','delivery','deliveryName','exportRange','colourPlan','audioRoleProfile','volumeEnvelopeProfile'];
 const visualTypes = ['image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm'];
 const audioTypes = ['audio/wav', 'audio/mpeg', 'audio/mp4'];
-const diskErrorDetails = (value: unknown): boolean =>
-  fields(value, ['phase', 'location', 'usedBytes', 'availableBytes', 'requiredBytes', 'reserveBytes']) &&
-  ['prepare', 'encoding', 'merging', 'publishing'].includes(value.phase as string) &&
-  ['staging', 'output', 'shared'].includes(value.location as string) &&
-  integer(value.usedBytes, 0) && integer(value.requiredBytes, 0) && integer(value.reserveBytes, 0) &&
-  (value.availableBytes === null || integer(value.availableBytes, 0));
-const renderError = (value: unknown): boolean =>
-  fields(value, ['code', 'message'], ['retryable', 'details']) && text(value.code, 1, 200) && text(value.message, 1, 600) &&
-  (!Object.hasOwn(value, 'retryable') || typeof value.retryable === 'boolean') &&
-  (!Object.hasOwn(value, 'details') || (value.code === 'EXPORT_DISK_SPACE_INSUFFICIENT' || value.code === 'EXPORT_DISK_SPACE_UNAVAILABLE') &&
-    diskErrorDetails(value.details));
+const renderError = (value: unknown): boolean => fields(value, ['code', 'message'], ['retryable']) && text(value.code, 1, 200) && text(value.message, 1, 600) && (!Object.hasOwn(value, 'retryable') || typeof value.retryable === 'boolean');
 
 // A progressed export and an immutable acknowledgement share frozen identity.
 // Never require the current job status to equal its originally queued status.

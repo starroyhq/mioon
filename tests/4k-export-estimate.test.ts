@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {closeSync, existsSync, ftruncateSync, openSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {closeSync, existsSync, ftruncateSync, openSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -401,17 +401,42 @@ test('runtime space failure is terminal, readable by export.get and Mio task.wai
     readVolumes: () => ({staging: volume(1n, 5), output: volume(1n, 5)})}});
   t.after(() => worker.stop());
   await worker.tick();
-  const row = await services.call('export.get', {exportId: queued.id}) as {status: string; error: {code: string; details: unknown}};
+  const readTask = () => services.call('export.get', {exportId: queued.id}) as Promise<{status: string; error: {code: string; details?: unknown}}>;
+  const row = await readTask();
+  const raw = JSON.parse(String(store.db.prepare('SELECT data FROM exports WHERE id=?').get(queued.id)?.data));
+  assert.equal(raw.status, 'failed');
+  assert.deepEqual(raw.error, {code: 'EXPORT_DISK_SPACE_INSUFFICIENT', message: '导出位置的可用空间不足', retryable: false});
+  const project = await services.call('project.get', {projectId: binding.projectId}) as {exports: {id: string; error: unknown}[]};
+  assert.deepEqual(project.exports.find(record => record.id === queued.id)?.error, raw.error);
   assert.equal(row.status, 'failed');
   assert.equal(row.error.code, 'EXPORT_DISK_SPACE_INSUFFICIENT');
   assert.deepEqual(row.error.details,
     {phase: 'prepare', location: 'shared', usedBytes: 0, availableBytes: 5, reserveBytes: 56, requiredBytes: 64});
   const wait = tools.prepare({projectId: binding.projectId, operation: 'mioon_task_wait', input: {kind: 'export', id: queued.id}});
-  const receipt = await tools.execute(wait, {runId: randomUUID(), stepId: randomUUID(), requestId: randomUUID(),
-    beforeEffect: () => {}, recordInside: () => assert.fail('wait is read-only')});
-  assert.deepEqual((receipt.result as {error: unknown}).error, row.error);
+  const readMio = async () => {
+    const receipt = await tools.execute(wait, {runId: randomUUID(), stepId: randomUUID(), requestId: randomUUID(),
+      beforeEffect: () => {}, recordInside: () => assert.fail('wait is read-only')});
+    return (receipt.result as {error: unknown}).error;
+  };
+  assert.deepEqual(await readMio(), row.error);
   assert.deepEqual(await services.call('timeline.render', input), queued);
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM exports').get()?.n, 1);
+
+  const file = join(store.localDir, 'export-disk-failures', queued.id + '.json');
+  const original = readFileSync(file, 'utf8');
+  for (const alternative of ['{truncated', original.replace('"usedBytes":0', '"usedBytes":1'), 'x'.repeat(2049), null]) {
+    if (alternative === null) rmSync(file);
+    else writeFileSync(file, alternative, {mode: 0o600});
+    assert.deepEqual((await readTask()).error, raw.error);
+    assert.deepEqual(await readMio(), raw.error);
+  }
+  writeFileSync(file, original, {mode: 0o600});
+  // Simulate an older terminal row with the same export ID but a different update.
+  store.db.prepare("UPDATE exports SET data=json_set(data,'$.updatedAt',?) WHERE id=?")
+    .run('2026-01-01T00:00:00.000Z', queued.id);
+  assert.deepEqual((await readTask()).error, raw.error);
+  store.db.prepare('UPDATE exports SET data=? WHERE id=?').run(JSON.stringify(raw), queued.id);
+  assert.deepEqual(await readTask(), row);
 });
 
 test('worker shutdown during guarded admission keeps the original task queued', async t => {
