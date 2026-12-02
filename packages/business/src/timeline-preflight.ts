@@ -131,7 +131,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
+  const nativeTimeline=timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+  if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
     report.timelineId=format5Timeline.id;report.timelineRevision=format5Timeline.revision;
@@ -143,6 +144,9 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
      report.issues=blockers.slice(0,EXPORT_PREFLIGHT_LIMITS.issues).map(blocker=>({code:blocker.code,severity:'error',
        message:messages[blocker.code],clipId:blocker.clipId,...(blocker.shotTitle?{shotTitle:blocker.shotTitle}:{})}));
      return report;
+    }
+    if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
+     report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
     }
    }
   }
@@ -173,7 +177,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(!initial.timeline){report.issues=[issue('TIMELINE_MISSING')];return report;}
   report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;
   report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot!);report.checks.totalAssets=initial.snapshot!.assets.length;
-  const rangeIssue=timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
+  const rangeIssue=nativeTimeline?null:timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
   if(rangeIssue){report.snapshotHash=null;report.summary=null;}
   if(initial.timeline.revision!==input.expectedRevision){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];return report;}
   if(rangeIssue){report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;}
@@ -186,8 +190,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    if(validateSubtitleSnapshotProfile(validation))report.checks.subtitles={profileId:(validation as TimelinePreflightSnapshot).subtitleProfile!.profileId,fontVerified:false,inkMeasured:false};
    const savedAssets=new Map<string, TimelinePreflightSnapshotAsset>(validation.assets.map((a: TimelinePreflightSnapshotAsset)=>[a.id,a]));
    const trackFn=(timeline: TimelineRecord,id: string)=>timeline.tracks.find(t=>t.id===id)!;
-   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true});
-   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never});
+   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true,exportRange:validation.exportRange});
+   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,exportRange:validation.exportRange});
   }
   catch{report.issues=[issue('INVALID_TIMELINE_SNAPSHOT')];return report;}
   const remaining=limits.timeoutMs-(performance.now()-started);

@@ -437,7 +437,22 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
      .get(input.requestId as string) as {requestHash?:string;response?:string}|undefined;
    if(previous){
     if(previous.requestHash!==requestHash)throw new AppError('IDEMPOTENCY_CONFLICT','同一时间线请求 ID 已用于不同内容',409,{requestId:input.requestId});
-    return JSON.parse(String(previous.response));
+    const accepted=JSON.parse(String(previous.response));
+    // The admission receipt stays immutable for desktop intent recovery.
+    // Exact replay can also surface this job's terminal source refusal.
+    if(input.purpose==='export'&&input.preflightSnapshotHash!==undefined){
+     const failure=db.prepare(`SELECT json_extract(data,'$.error') AS error, json_extract(data,'$.updatedAt') AS updatedAt,
+      json_extract(data,'$.renderAttemptId') AS renderAttemptId, json_extract(data,'$.audioCheck') AS audioCheck
+      FROM main.exports WHERE id=? AND projectId=? AND json_extract(data,'$.requestId')=?
+      AND json_extract(data,'$.status')='failed' AND json_extract(data,'$.error.code')='MANAGED_SOURCE_CHANGED'
+      AND length(CAST(json_extract(data,'$.error') AS BLOB))<=4096
+      AND coalesce(length(CAST(json_extract(data,'$.audioCheck') AS BLOB)),0)<=16384`)
+      .get(accepted.id,input.projectId as string,input.requestId as string);
+     if(typeof failure?.error==='string')return {...accepted,status:'failed',error:JSON.parse(failure.error),updatedAt:failure.updatedAt,
+      ...(typeof failure.renderAttemptId==='string'?{renderAttemptId:failure.renderAttemptId}:{}),
+      ...(typeof failure.audioCheck==='string'?{audioCheck:JSON.parse(failure.audioCheck)}:{})};
+    }
+    return accepted;
    }
    const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
     {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};

@@ -17,6 +17,7 @@ import {FORMAT4_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-f
 import {createProjectStore, registerProjectTransactionFence} from '../packages/business/src/project-file/store.ts';
 import {createProjectServiceApplication} from '../packages/business/src/project-service-application.ts';
 import {createServices} from '../packages/business/src/services.ts';
+import {prepareTimelineReferenceHashes} from '../packages/business/src/timeline-reference-prepare.ts';
 import {createTimelinePreflightServices} from '../packages/business/src/timeline-preflight.ts';
 import {EXPORT_PREFLIGHT_LIMITS, exportPreflightResponseSchema} from '../packages/contracts/src/export-preflight.ts';
 import type {SequenceEditEnvelope} from '../packages/contracts/src/sequence-edit.ts';
@@ -238,7 +239,7 @@ test('a timeline changed and restored during hash preparation is still stale', {
 });
 
 
-for (const change of ['locator', 'file', 'missing row', 'owner'] as const) {
+for (const change of ['locator', 'file', 'missing row', 'owner', 'oversized metadata'] as const) {
   test(`preflight rejects a source change (${change}) after initial admission`, {timeout: 30_000}, async t => {
     const f = await fixture(t, 2);
     const [first, second] = f.assetIds.map(id => f.store.get('assets', id) as {
@@ -257,6 +258,9 @@ for (const change of ['locator', 'file', 'missing row', 'owner'] as const) {
       } else if (change === 'owner') {
         f.store.db.prepare("UPDATE project.assets SET data=json_set(data,'$.projectId',?) WHERE id=?")
           .run(randomUUID(), first!.id);
+      } else if (change === 'oversized metadata') {
+        f.store.db.prepare("UPDATE project.assets SET data=json_set(data,'$.testPadding',?) WHERE id=?")
+          .run('字'.repeat(6_000), first!.id);
       } else {
         const replacement = firstFile + '.replacement';
         await writeFile(replacement, await readFile(firstFile), {mode: 0o600});
@@ -267,3 +271,16 @@ for (const change of ['locator', 'file', 'missing row', 'owner'] as const) {
     assert.ok(['PREFLIGHT_STALE', 'PREFLIGHT_SOURCE_CHANGED'].includes(result.issues[0]!.code), JSON.stringify(result));
   });
 }
+
+test('reference preparation refuses oversized native asset JSON before the first file read', async t => {
+  const f = await fixture(t);
+  const id = f.assetIds[0]!;
+  f.store.db.prepare("UPDATE project.assets SET data=json_set(data,'$.testPadding',?) WHERE id=?")
+    .run('字'.repeat(6_000), id);
+  await assert.rejects(prepareTimelineReferenceHashes(f.store, f.store.projectId), {code: 'TIMELINE_SOURCE_UNAVAILABLE'});
+  const result = await f.preflight()();
+  assert.equal(result.status, 'blocked');
+  assert.deepEqual(result.issues.map(item => item.code), ['TIMELINE_SOURCE_UNAVAILABLE']);
+  assert.equal(result.checks.bytesHashed, 0);
+  assert.deepEqual(f.hashes(), [null]);
+});

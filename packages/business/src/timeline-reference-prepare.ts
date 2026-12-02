@@ -1,5 +1,5 @@
 import {isDeepStrictEqual} from 'node:util';
-import {validAssetLocator} from './asset-reference-record.ts';
+import {readBoundedProjectAsset, validAssetLocator} from './asset-reference-record.ts';
 import {readTimelineStorage, timelineStorageChanged} from './project-file/timeline-storage.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import {AppError} from '../../contracts/src/app-error.ts';
@@ -42,13 +42,13 @@ export async function prepareTimelineReferenceHashes(store: {db: DatabaseSync; r
  const stale: () => never = () => {throw new AppError(preflight ? 'PREFLIGHT_STALE' : 'TIMELINE_SOURCE_UNAVAILABLE', '检查期间时间线已有变化', 409);};
  const unavailable: () => never = () => {throw new AppError('TIMELINE_SOURCE_UNAVAILABLE','时间线素材不可用',409);};
  const readAsset = (id: string): Record<string, unknown> | undefined =>
-  owner.get('assets', id) as Record<string, unknown> | undefined;
+  before.format5 ? readBoundedProjectAsset(store.db, projectId, id) : owner.get('assets', id) as Record<string, unknown> | undefined;
  const expectedSources = new Map<string, ReturnType<typeof sourceRecord>>();
  const admittedFiles = new Map<string, Pick<VerifiedManagedSource, 'file' | 'info'>>();
  if (before.format5) {
   for (const id of ids) {
    const asset = readAsset(id);
-   if (!asset || asset.id !== id || asset.projectId !== projectId) unavailable();
+   if (!asset) unavailable();
    expectedSources.set(id, sourceRecord(asset));
   }
  }

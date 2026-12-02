@@ -13,6 +13,7 @@ import type {TimelineRecord, TimelineClipRecord, TimelineSubtitleCueRecord} from
 import {freezeTimelineSnapshot} from './timeline-inputs.ts';
 import type {ManagedAssetRecord} from './timeline-inputs.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
+import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
@@ -26,11 +27,8 @@ const mediaMime = (value: unknown): boolean => typeof value === 'string' &&
  * row instead of the legacy inspection graph (which is scoped to released
  * formats). The locator still has to be one the project file already admits. */
 function readFormat5Asset(store: ProjectStore, assetId: string): ManagedAssetRecord | null {
-  const row = store.db.prepare('SELECT data FROM project.assets WHERE id=?').get(assetId) as {data?: unknown} | undefined;
-  if (typeof row?.data !== 'string') return null;
-  let value: Row;
-  try {value = JSON.parse(row.data) as Row;} catch {return null;}
-  if (value.projectId !== store.projectId || value.id !== assetId || !sha256(value.sha256) || !mediaMime(value.mimeType)) return null;
+  const value = readBoundedProjectAsset(store.db, store.projectId, assetId);
+  if (!value || !sha256(value.sha256) || !mediaMime(value.mimeType)) return null;
   if (value.duration !== undefined && value.duration !== null && (typeof value.duration !== 'number' || !Number.isFinite(value.duration))) return null;
   const reference = value.reference === undefined ? null : value.reference;
   if (reference !== null) {
@@ -65,9 +63,11 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
   const selected = range ? clips.filter(clip => clip.sourceState !== 'placeholder'
     || clip.startFrame < range.endFrame && clip.startFrame + clip.durationFrames > range.startFrame) : clips;
   // Selected exports may omit a placeholder completely outside the range.
-  // The frozen renderer record still has to end at its last retained clip.
+  // Keep any selected silence/black frames beyond the last retained clip.
+  // The caller validates the request against the saved aggregate duration.
+  const selectedEnd = range && !timelineExportRangeBoundsIssue({exportRange: range}, timeline.durationFrames) ? range.endFrame : 0;
   const durationFrames = selected.length === clips.length ? timeline.durationFrames
-    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), 0);
+    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), selectedEnd);
   const legacyClips = selected.map(stripClip);
   const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < durationFrames).map(cue =>
     stripCue({...cue, durationFrames: Math.min(cue.durationFrames, durationFrames - cue.startFrame)}));
@@ -139,7 +139,7 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
     throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
       {expectedRevision: input.expectedRevision, currentRevision: timeline.revision});
   }
-  const rangeIssue = timelineExportRangeBoundsIssue(input, projection.legacy.durationFrames);
+  const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
   if (blockers.length) {
