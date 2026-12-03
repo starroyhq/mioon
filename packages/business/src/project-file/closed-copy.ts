@@ -1,4 +1,4 @@
-import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readSync,rmSync} from 'node:fs';
+import {closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readFileSync,readSync,rmSync,statfsSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {backup,DatabaseSync} from 'node:sqlite';
@@ -99,14 +99,55 @@ function historyHeader(file:string,expected:BigIntStats):void {
  }finally{closeSync(fd);}
 }
 
-function assertCopySourceState(file: string, database: 'project' | 'history', before: BigIntStats): void {
- const after = lstatSync(file, {bigint: true});
+function assertSameCopySourceState(database: 'project' | 'history', before: BigIntStats, after: BigIntStats): void {
  if (stamp(after) === stamp(before)) return;
  const sourceStateChanges = Object.fromEntries(PROJECT_COPY_SOURCE_STATE_FIELDS
   .filter(field => before[field] !== after[field])
   .map(field => [field, {before: String(before[field]), after: String(after[field])}]));
  throw projectFileError('PROJECT_INVALID', {database, reason: 'unusable', sourceStateChanges});
 }
+function assertCopySourceState(file: string, database: 'project' | 'history', before: BigIntStats): void {
+ assertSameCopySourceState(database, before, lstatSync(file, {bigint: true}));
+}
+
+function needsDarwinCopySourceSync(file: string): boolean {
+ if(process.platform!=='darwin')return false;
+ // The type number is boot-local. Compare with this Mac's APFS Data volume
+ // without making snapshot preparation depend on a mount-table subprocess.
+ try {
+  const apfs=statfsSync('/System/Volumes/Data').type,source=statfsSync(file).type;
+  return apfs!==0&&source!==0&&source!==apfs;
+ }catch{return false;}
+}
+
+function captureProjectMetadata(file: string, before: BigIntStats): BigIntStats {
+ if(!needsDarwinCopySourceSync(file))return before;
+ const sameFile=(actual: BigIntStats): boolean=>actual.isFile()&&actual.nlink===1n&&actual.dev===before.dev&&
+  actual.ino===before.ino&&actual.birthtimeNs===before.birthtimeNs&&actual.size===before.size;
+ // Close this descriptor before SQLite acquires POSIX locks on the source.
+ const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+ try {
+  const opened=fstatSync(fd,{bigint:true});
+  if(!sameFile(opened))throw invalid('project','unusable');
+  assertSameCopySourceState('project',before,opened);
+  // FAT can expose a deferred modification time while the backup reads the
+  // vnode. Flush once before fixing the baseline. Never retry a changed source.
+  try {fsyncSync(fd);}
+  catch(error){
+   const code=(error as NodeJS.ErrnoException).code;
+   if(!['ENOTSUP','EOPNOTSUPP','EINVAL','EROFS','EBADF','EACCES','EPERM'].includes(code??''))throw error;
+   const named=metadata(file,'project');
+   if(!sameFile(named))throw invalid('project','unusable');
+   assertSameCopySourceState('project',before,named);
+   return before;
+  }
+  const synced=fstatSync(fd,{bigint:true}),named=metadata(file,'project');
+  if(!sameFile(synced)||!sameFile(named))throw invalid('project','unusable');
+  assertSameCopySourceState('project',synced,named);
+  return named;
+ }finally{closeSync(fd);}
+}
+
 function validateHistory(db:DatabaseSync,schema:string,projectId:string,format4?:Format4Options):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
  if(pragma(db,`${schema}.application_id`)!==HISTORY_APPLICATION_ID||pragma(db,`${schema}.journal_mode`)!=='delete'||pragma(db,`${schema}.encoding`)!=='UTF-8')throw invalid('history');
  const versions=db.prepare(`SELECT version FROM ${schema}.schema_version`).all();
@@ -312,9 +353,10 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
  let connection:ReturnType<typeof openClosedProjectSnapshotConnection>|undefined,source:DatabaseSync|undefined,active:'project'|'history'='project';
  const created:string[]=[];
  try{
-  const before=metadata(project,'project');
-  if(options.expectedProjectGeneration!==undefined&&stamp(before)!==options.expectedProjectGeneration)
+  const observed=metadata(project,'project');
+  if(options.expectedProjectGeneration!==undefined&&stamp(observed)!==options.expectedProjectGeneration)
    throw new AppError('PROJECT_COPY_SOURCE_CHANGED','所选源项目内容已改变。',409);
+  const before=options.expectedProjectGeneration===undefined?captureProjectMetadata(project,observed):observed;
   journals(project,'project');
   const inspected=inspectProjectFileReadOnly(project,options.format4);
   const history=path.resolve(options.historyFile(inspected.projectId));
