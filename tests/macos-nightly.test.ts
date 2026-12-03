@@ -44,6 +44,7 @@ test('the shard log parser lists failed files with their failing test names', ()
     'TEST_FILE_FAILED tests/b.test.ts (12.34s)',
     'TEST_FILE_START tests/a.test.ts',
     'ok 1 - passes',
+    'TEST_FILE_END tests/a.test.ts',
     'TEST_FILE_START tests/c.test.ts',
     'TAP version 13',
     'not ok 1 - timeout case',
@@ -58,6 +59,27 @@ test('the shard log parser lists failed files with their failing test names', ()
 test('the shard log parser ignores passing files and unstarted failures', () => {
   assert.deepEqual(parseNightlyLog(['not ok 1 - before any file', 'TEST_FILE_START tests/a.test.ts', 'ok 1 - passes']), []);
   assert.deepEqual(parseNightlyLog([]), []);
+});
+
+test('interleaved TAP attributes every failed file from the terminal markers', () => {
+  const failures = parseNightlyLog([
+    'TEST_FILE_START tests/a.test.ts',
+    'not ok 1 - established name for a',
+    'TEST_FILE_START tests/b.test.ts',
+    'not ok 2 - ambiguous across children',
+    'TEST_FILE_START tests/c.test.ts',
+    'TEST_FILE_FAILED tests/a.test.ts (12.34s)',
+    'TEST_FILE_END tests/c.test.ts',
+    'not ok 3 - established name for b',
+    'TEST_FILE_TIMEOUT tests/b.test.ts (600.00s)',
+    'TEST_FILE_FAILED tests/d.test.ts (1.50s)',
+  ]);
+  assert.deepEqual(failures, [
+    {file: 'tests/a.test.ts', kind: 'failed', seconds: 12.34, tests: ['established name for a']},
+    {file: 'tests/b.test.ts', kind: 'timeout', seconds: 600, tests: ['established name for b']},
+    {file: 'tests/d.test.ts', kind: 'failed', seconds: 1.5, tests: []},
+  ]);
+  assert.match(renderNightlySummary({failures, exitCode: 1, files: 4, totalSeconds: 600}), /failed files: 3/u);
 });
 
 test('the nightly summary names every failed file and test case', () => {
