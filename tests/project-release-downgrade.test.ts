@@ -671,6 +671,9 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
   const inputs = new Map<'stage-identity' | 'attempt-limit', ProjectOutputInput>();
   const occupied: string[] = [];
   const payload = Buffer.concat([mp4HeaderFixture('Synthetic video'), Buffer.alloc(81_920, 0x23)]);
+  // These releases read the same receipt but still report the legacy code.
+  const priorAttemptLimitCode = ['v0.5.0', 'v0.5.1', 'v0.5.2'].includes(release.tag)
+    ? 'INVALID_MEDIA' : 'EXPORT_OUTPUT_NAME_EXHAUSTED';
 
   const current = openProjectStore(open), unregister = registerProjectMediaStore(current);
   try {
@@ -697,7 +700,8 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
           await assert.rejects(currentPublications.publishProjectOutput(current, input), /Synthetic stage interruption/u);
           unlinkSync(stageFile);
         } else {
-          await assert.rejects(currentPublications.publishProjectOutput(current, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+          await assert.rejects(currentPublications.publishProjectOutput(current, input),
+            {code: 'EXPORT_OUTPUT_NAME_EXHAUSTED', details: {publicationFailure: failure}});
         }
       } finally {stop();}
       if (failure === 'stage-identity') {
@@ -712,13 +716,16 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
     }
   } finally {unregister(); current.close();}
 
-  for (const [openStore, register, publisher] of [[openOldProject, registerOldStore, prior],
-    [openProjectStore, registerProjectMediaStore, currentPublications]] as const) {
+  for (const [openStore, register, publisher, attemptLimitCode] of [
+    [openOldProject, registerOldStore, prior, priorAttemptLimitCode],
+    [openProjectStore, registerProjectMediaStore, currentPublications, 'EXPORT_OUTPUT_NAME_EXHAUSTED'],
+  ] as const) {
     const store = openStore(open), unregisterStore = register(store);
     try {
       for (const [failure, input] of inputs) {
         const before = readFileSync(path.join(ledger, input.publicationId! + '.json'));
-        await assert.rejects(publisher.publishProjectOutput(store, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        const code = failure === 'attempt-limit' ? attemptLimitCode : 'INVALID_MEDIA';
+        await assert.rejects(publisher.publishProjectOutput(store, input), {code, details: {publicationFailure: failure}});
         assert.equal(store.get('assets', input.assetId), null);
         assert.deepEqual(readFileSync(path.join(ledger, input.publicationId! + '.json')), before, failure + ' replay receipt');
       }
