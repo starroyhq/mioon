@@ -24,7 +24,8 @@ import {createServices} from '../packages/business/src/services.ts';
 
 
 import {TIMELINE_COLOUR_PREFLIGHT_MESSAGES} from '../packages/contracts/src/timeline-colour.ts';
-import {TIMELINE_LIMITS,TIMELINE_SEGMENT_LIMIT_MESSAGE} from '../packages/contracts/src/timeline-limits.ts';
+import {LEGACY_TIMELINE_LIMITS,TIMELINE_LIMITS,timelineSegmentLimitMessage} from '../packages/contracts/src/timeline-limits.ts';
+import {FORMAT5_TIMELINE_FORMAT,FORMAT6_TIMELINE_FORMAT} from '../packages/contracts/src/timeline-replacement.ts';
 import {assertTimelineExportPlan,freezeTimelineSnapshot} from '../packages/business/src/timeline-inputs.ts';
 import {assertTransitionImageBudget} from '../packages/business/src/timeline-transition-filter.ts';
 import {createTimelinePreflightServices} from '../packages/business/src/timeline-preflight.ts';
@@ -88,15 +89,19 @@ test('render admission reports actual segment overflow from fitted saved transit
    startFrame:index*4,durationFrames:4,...(index>0&&index<=transitionCount?{transitionIn:make('dissolve',2)}:{})}));
   return {timeline:{fps:TIMELINE_LIMITS.framesPerSecond,durationFrames:clipCount*4,clips},assets:[still]};
  };
- const {maxClips,maxSegments}=TIMELINE_LIMITS;
- const transitionsAtLimit=(maxSegments-maxClips)/2;
- assert.doesNotThrow(()=>assertTimelineExportPlan(snapshot(maxClips,transitionsAtLimit),assets));
- const overLimit=snapshot(maxClips-1,transitionsAtLimit+1);
- const refusal={code:'TIMELINE_SEGMENT_LIMIT',message:TIMELINE_SEGMENT_LIMIT_MESSAGE,
-  details:{maxSegments,actualSegments:maxSegments+1}};
- assert.throws(()=>assertTimelineExportPlan(overLimit,assets),refusal);
- assert.throws(()=>assertTimelineExportPlan({...overLimit,exportRange:{startFrame:0,endFrame:1},
-  colourPlan:{clips:[{clipId:'clip-0',kind:'image'}]}},assets),refusal);
+ for(const [format,{maxClips,maxSegments}] of [
+  [FORMAT5_TIMELINE_FORMAT,LEGACY_TIMELINE_LIMITS],
+  [FORMAT6_TIMELINE_FORMAT,TIMELINE_LIMITS],
+ ] as const){
+  const transitionsAtLimit=(maxSegments-maxClips)/2;
+  assert.doesNotThrow(()=>assertTimelineExportPlan(snapshot(maxClips,transitionsAtLimit),assets,format));
+  const overLimit=snapshot(maxClips-1,transitionsAtLimit+1);
+  const refusal={code:'TIMELINE_SEGMENT_LIMIT',message:timelineSegmentLimitMessage(maxSegments),
+   details:{maxSegments,actualSegments:maxSegments+1}};
+  assert.throws(()=>assertTimelineExportPlan(overLimit,assets,format),refusal);
+  assert.throws(()=>assertTimelineExportPlan({...overLimit,exportRange:{startFrame:0,endFrame:1},
+   colourPlan:{clips:[{clipId:'clip-0',kind:'image'}]}},assets,format),refusal);
+ }
 });
 
 async function fixture(t: test.TestContext,opener:typeof openStore=openStore){
