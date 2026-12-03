@@ -8,6 +8,7 @@ import {publicOperationSchemas} from '../../../contracts/src/public-operations.t
 import {subjectVariantSnapshotSchema,SUBJECT_VARIANT_LIMITS} from '../../../contracts/src/subject-variants.ts';
 import {createProjectVersions} from '../project-versions/service.ts';
 import {readTimelineHeaderStorage,readTimelineStorage} from '../project-file/timeline-storage.ts';
+import {freezeFormat5RenderSnapshot} from '../format5-timeline-render.ts';
 import {previsThumbnailPublicSchemas} from '../../../contracts/src/previs.ts';
 import {prepareParityThumbnail,executeParityThumbnail,executeSubjectVariantRetry} from './task-parity-actions-v2.ts';
 import {isMioCanvasCopyOperation,mioCanvasCopyOperations} from '../../../contracts/src/mio-canvas-copy.ts';
@@ -973,7 +974,22 @@ function prepare({projectId,operation,input,beforeTargetRead,toolLoadMode='names
  if(!format6&&operation===exportEstimateOperation)fail('AGENT_TASK_TOOL_FORBIDDEN','当前项目暂不能通过 Mio 估算导出。');
  if(isMioFcpExportOperation(operation)&&(!format5||!isProjectStore(store)||store.projectId!==projectId))fail('AGENT_TASK_TOOL_FORBIDDEN','Final Cut Pro 导出只用于当前格式 5 项目');
  if(isMioSequenceWriteOperation(operation)||operation==='sequence.tool.undo')return prepareMioSequence(operation as MioSequenceGroupOperation|'sequence.tool.undo',projectId,input,locale,canvasRequester?.stepId);
- if(format5&&sequenceToolUnavailable(operation,format6))fail('AGENT_TASK_TOOL_FORBIDDEN',FORMAT5_UNAVAILABLE_OPERATIONS[operation]!);
+ if(format5&&sequenceToolUnavailable(operation,format6)){
+  // Format-5 video rendering remains unavailable to Mio. A valid direct or
+  // previously offered invocation can still get the shared, read-only limit diagnosis.
+  if(operation==='timeline.render'&&isProjectStore(store)&&store.projectId===projectId&&object(input)&&
+     !Object.hasOwn(input,'projectId')&&!Object.hasOwn(input,'requestId')){
+   const candidate=schemas['timeline.render'].safeParse({...input,projectId,requestId:canvasRequester?.stepId??'00000000-0000-4000-8000-000000000000'});
+   if(candidate.success)try{
+    freezeFormat5RenderSnapshot(store,candidate.data,{assertRenderLimits:true,
+      ...(canvasRequester?{proof:{projectId,requestId:canvasRequester.stepId}}:{})});
+   }catch(error){
+    if(!(error instanceof AppError)||error.code==='TIMELINE_LIMIT')throw error;
+    // A different render diagnostic does not change the existing admission policy.
+   }
+  }
+  fail('AGENT_TASK_TOOL_FORBIDDEN',FORMAT5_UNAVAILABLE_OPERATIONS[operation]!);
+ }
   if(operation==='asset.import'){
    const parsed=mioAssetImportInputSchema.safeParse(input);
    if(!parsed.success)fail('VALIDATION_ERROR','请指定项目相对文件或用户已选择的句柄');

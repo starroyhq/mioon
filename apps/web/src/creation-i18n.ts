@@ -168,6 +168,7 @@ export function taskErrorDescriptor(error: unknown, service?: string): DisplayMe
     case 'UNAUTHORIZED': case 'FORBIDDEN': case 'PROVIDER_AUTH_FAILED': return message('tasks.error.authorization');
     case 'SUBMISSION_UNKNOWN': case 'PROVIDER_SUBMISSION_UNKNOWN': return message('tasks.error.submissionUnknown');
     case 'PROVIDER_GENERATION_FAILED': case 'GENERATION_FAILED': case 'PROVIDER_FAILED': case 'PROVIDER_ERROR': return message('tasks.error.providerFailed');
+    case 'OUTPUT_COMPANION_CONFLICT': return message('tasks.error.outputCompanionConflict');
     case 'OUTPUT_WRITE_FAILED': case 'OUTPUT_VERIFY_FAILED': case 'OUTPUT_UNAVAILABLE': case 'OUTPUT_INVALID': return message('tasks.error.outputFailed');
     case 'EXPORT_CANCELLED': return message('tasks.error.exportCancelled');
     // The specific raw code stays available inside Details; the
@@ -182,6 +183,7 @@ export function generationFailureDescriptor(error: unknown, service?: string): D
   if (httpError) return httpError;
   const code = safeTaskErrorCode(error);
   switch (code) {
+    case 'OUTPUT_COMPANION_CONFLICT': return message('tasks.error.outputCompanionConflict');
     case 'MOCK_GENERATION_FAILED': return message('tasks.error.mockGenerationFailed');
     case 'MOCK_RENDERER_UNSUPPORTED': return message('tasks.error.mockRendererUnsupported');
     case 'PROVIDER_GENERATION_FAILED': case 'PROVIDER_FAILED': case 'PROVIDER_ERROR':

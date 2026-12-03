@@ -9,7 +9,7 @@ import path from 'node:path';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {createPrivateTemporaryDirectory,ensurePrivateDirectory,validateManagedDirectory,validateManagedFile,readPrivateFile,writePrivateFileAtomic,getWindowsManagedFileIO,PrivateStorageError} from '../../contracts/src/private-storage.ts';
 import type {MediaReference} from '../../contracts/src/media-reference.ts';
-import {PROJECT_OUTPUT_FOLDERS, projectOutputOwnerSchema, projectOutputPublicationProofSchema, projectOutputPublicationReceiptSchema as receiptSchema, legacyProjectOutputPublicationReceiptSchema as legacyReceiptSchema, projectOutputRecoverySidecarSchema as recoverySidecarSchema, projectOutputPublicationIndexSchema as indexSchema} from '../../contracts/src/project-output-publication.ts';
+import {PROJECT_OUTPUT_FOLDERS, projectOutputCompanionSchema, projectOutputOwnerSchema, projectOutputPublicationProofSchema, projectOutputPublicationReceiptSchema as receiptSchema, legacyProjectOutputPublicationReceiptSchema as legacyReceiptSchema, projectOutputRecoverySidecarSchema as recoverySidecarSchema, projectOutputPublicationIndexSchema as indexSchema} from '../../contracts/src/project-output-publication.ts';
 import type {ProjectOutputOwner, ProjectOutputPublicationProof, ProjectOutputPublicationReceipt as Receipt, ProjectOutputPublicationIndex} from '../../contracts/src/project-output-publication.ts';
 import {projectIdSchema as uuid} from '../../contracts/src/project-file.ts';
 import {projectVideoExportBasename} from '../../contracts/src/timeline-delivery.ts';
@@ -25,6 +25,8 @@ import {outputNeedsPrivateCopy} from './project-output-volume.ts';
 import {assertProjectOutputStore, outputFileIdentity, sameOutputIdentity,isProjectOutputAdmissionFailure} from './project-output-owner.ts';
 import type {OutputFileIdentity} from './project-output-owner.ts';
 import {isPublishedProjectOutput} from './project-output-proof.ts';
+import {canRemoveAppleDouble, captureAppleDouble, hasAppleDouble} from './apple-double.ts';
+import type {AppleDoubleProof} from './apple-double.ts';
 
 export type {ProjectOutputOwner, ProjectOutputPublicationProof};
 export {isPublishedProjectOutput} from './project-output-proof.ts';
@@ -36,6 +38,8 @@ export interface ProjectOutputOptions {
   readonly beforeChunk?: () => void;
   /** Trusted export guard. Receives the exact remaining private copy bytes. */
   readonly beforeCopyBytes?: (remaining: number, written: number) => void;
+  /** The video worker is resuming a sealed result after an explicit job.reconcile. */
+  readonly retryGenerationNames?: boolean;
 }
 type CheckOutput = (phase?: 'chunk') => void;
 export interface ProjectOutputInput {
@@ -56,7 +60,7 @@ const privateOutputDirectory = '.mioon-export-staging';
 export interface ProjectOutputPublicationTestHooks {
   readonly forceCopy?: boolean;
   readonly copyChunkBytes?: number;
-  readonly fault?: (point: 'after_ordinary_choice' | 'after_intent' | 'after_target_create' | 'after_target_identity' | 'after_copy_chunk' | 'after_final' | 'after_install' | 'after_registered',
+  readonly fault?: (point: 'after_ordinary_choice' | 'after_intent' | 'after_target_create' | 'after_target_identity' | 'after_copy_chunk' | 'after_final' | 'after_visible_create' | 'after_install' | 'after_registered',
     proof: ProjectOutputPublicationProof, workingFile?: string) => void;
 }
 const testHooks = new WeakMap<ProjectStore, ProjectOutputPublicationTestHooks>();
@@ -71,18 +75,23 @@ export function setProjectOutputPublicationTestHooks(store: ProjectStore, hooks:
 function invalid(): never {throw new AppError('INVALID_MEDIA', '本地产物或发布回执无法验证', 409);}
 type RecoveryFailure = NonNullable<Receipt['failure']>;
 class UnrecoverableProjectOutput extends AppError {
-  constructor(failure: RecoveryFailure | 'attempt-limit' | 'sidecar-unavailable') {
+  constructor(failure: RecoveryFailure | 'attempt-limit' | 'sidecar-unavailable' | 'companion-conflict', exportOutput = false) {
     const messages = {
       'stage-identity': '无法核对原任务的完整暂存文件。已有文件已保留，此任务无法恢复。',
       'target-identity': '原任务留下的文件身份不符，已保留文件并停止发布。',
       'candidate-identity': '原任务留下的文件身份不符，已保留文件并停止发布。',
-      'attempt-limit': '多次尝试保存时文件名都被占用，已保留原任务的暂存文件。',
+      'attempt-limit': exportOutput ? '多次尝试保存时文件名都被占用。' : '多次尝试保存时文件名都被占用，已保留原任务的暂存文件。',
       'sidecar-unavailable': '无法安全写入发布恢复记录，已保留现有文件。',
+      'companion-conflict': '保存位置已有同名文件的附加信息，已保留现有文件。',
     };
-    super('INVALID_MEDIA', messages[failure], 409, {publicationFailure: failure});
+    const code = failure === 'companion-conflict' ? 'OUTPUT_COMPANION_CONFLICT'
+      : failure === 'attempt-limit' && exportOutput ? 'EXPORT_OUTPUT_NAME_EXHAUSTED' : 'INVALID_MEDIA';
+    super(code, messages[failure], 409, {publicationFailure: failure});
   }
 }
 export const isUnrecoverableProjectOutput = (error: unknown): error is AppError => error instanceof UnrecoverableProjectOutput;
+export const isProjectOutputCompanionConflict = (error: unknown): error is AppError =>
+  isUnrecoverableProjectOutput(error) && error.code === 'OUTPUT_COMPANION_CONFLICT';
 function assertRecoverableReceipt(receipt: Receipt): void {
   if (receipt.failure) throw new UnrecoverableProjectOutput(receipt.failure);
 }
@@ -170,6 +179,41 @@ function syncDirectory(directory: string): void {
     fsyncSync(fd);
     if (!sameOutputIdentity(outputFileIdentity(opened), outputFileIdentity(lstatSync(directory, {bigint: true})))) invalid();
   } finally {closeSync(fd);}
+}
+function companionRecordPath(store: ProjectStore, receipt: Receipt): string {
+  return path.join(store.tempDir, 'publication-companion-v1', receipt.proof.publicationId + '.json');
+}
+function readCompanionRecord(store: ProjectStore, receipt: Receipt): AppleDoubleProof | 'blocked' | undefined {
+  if (process.platform !== 'darwin' || !receipt.targetIdentity) return;
+  const raw = readPrivateFile(companionRecordPath(store, receipt), {root: store.tempDir, maxBytes: 4096, allowMissing: true});
+  if (raw === null) return;
+  let value: unknown;
+  try {value = JSON.parse(raw.toString());} catch {return;}
+  const result = projectOutputCompanionSchema.safeParse(value);
+  if (result.success && result.data.attempt === receipt.attempt && result.data.relativePath === receipt.proof.relativePath &&
+      sameOutputIdentity(result.data.targetIdentity, receipt.targetIdentity)) return result.data.companion;
+}
+function writeCompanionRecord(store: ProjectStore, receipt: Receipt, companion: AppleDoubleProof | 'blocked'): void {
+  const file = companionRecordPath(store, receipt), directory = path.dirname(file);
+  const entry = projectOutputCompanionSchema.parse({version: 1, attempt: receipt.attempt, relativePath: receipt.proof.relativePath,
+    targetIdentity: receipt.targetIdentity, companion});
+  ensurePrivateDirectory(directory, {create: true});
+  writePrivateFileAtomic(file, JSON.stringify(entry), {root: store.tempDir, maxBytes: 4096});
+  syncDirectory(directory);
+  syncDirectory(store.tempDir);
+}
+function assertCompanionNotBlocked(store: ProjectStore, receipt: Receipt): void {
+  if (receipt.phase !== 'registered' && readCompanionRecord(store, receipt) === 'blocked')
+    throw new UnrecoverableProjectOutput('companion-conflict');
+}
+function stopForCompanion(store: ProjectStore, receipt: Receipt): never {
+  writeCompanionRecord(store, receipt, 'blocked');
+  throw new UnrecoverableProjectOutput('companion-conflict');
+}
+function assertCompanionRemovable(store: ProjectStore, receipt: Receipt, file: string): void {
+  if (!hasAppleDouble(file)) return;
+  const proof = readCompanionRecord(store, receipt);
+  if (!canRemoveAppleDouble(file, proof === 'blocked' ? undefined : proof)) stopForCompanion(store, receipt);
 }
 function receiptDigest(raw: Buffer | string): string {
   return createHash('sha256').update(raw).digest('hex');
@@ -616,15 +660,20 @@ export async function readPublishedProjectOutput(store: ProjectStore, input: {ow
     throw error;
   }
 }
+const publicationAttemptLimit = 16;
+const attemptsExhausted = (receipt: Receipt): boolean =>
+  receipt.attempt >= publicationAttemptLimit || receipt.abandoned.length >= publicationAttemptLimit;
 function assertAttemptsRemain(receipt: Receipt): void {
-  if (receipt.attempt >= 16 || receipt.abandoned.length >= 16) throw new UnrecoverableProjectOutput('attempt-limit');
+  if (attemptsExhausted(receipt))
+    throw new UnrecoverableProjectOutput('attempt-limit', receipt.proof.targetKind === 'exports');
 }
 function nextAttempt(store: ProjectStore, receipt: Receipt, input: ProjectOutputInput, options: ProjectOutputOptions, abandon = true): Receipt {
   assertAttemptsRemain(receipt);
-  const abandoned = abandon ? [...receipt.abandoned, receipt.proof.relativePath] : receipt.abandoned;
+  const abandoned = abandon ? [...new Set([...receipt.abandoned, receipt.proof.relativePath])] : receipt.abandoned;
   const relativePath = nextOutputPath(store, input, receipt.proof.publicationId, receipt.attempt + 1, abandoned);
   const result: Receipt = {...receipt, proof: {...receipt.proof, relativePath},
-    attempt: receipt.attempt + 1, mode: 'link', phase: 'intent', targetIdentity: null, finalStats: null, abandoned};
+    attempt: receipt.attempt + 1, mode: 'link', phase: 'intent', targetIdentity: null, finalStats: null,
+    abandoned: abandoned.filter(name => name !== relativePath)};
   delete result.failure;
   writeReceipt(store, result, options); return result;
 }
@@ -646,7 +695,7 @@ function removeOwnedOutput(file: string, directoryIdentity: OutputFileIdentity, 
   unlinkSync(file);
   syncDirectory(directory);
 }
-async function reclaimLegacyOutputPrefix(stage: string, stageInfo: BigIntStats, file: string, target: BigIntStats, receipt: Receipt,
+async function reclaimLegacyOutputPrefix(store: ProjectStore, stage: string, stageInfo: BigIntStats, file: string, target: BigIntStats, receipt: Receipt,
   check: CheckOutput, options: ProjectOutputOptions): Promise<boolean> {
   if (!target.isFile() || target.nlink !== 1n || target.size > stageInfo.size) return false;
   const length = Number(target.size), chunkBytes = bytePassChunkSize(options, receipt.proof.sizeBytes);
@@ -661,6 +710,9 @@ async function reclaimLegacyOutputPrefix(stage: string, stageInfo: BigIntStats, 
     const currentStage = fileMetadata(stage, check);
     assertFileFacts(currentStage, pinnedFile(receipt.proof, stageInfo), 'stage-hash');
     if (currentStage.ctimeNs !== stageInfo.ctimeNs) return false;
+    // Legacy FAT copies have no companion proof. In particular, an orphan
+    // beside such a file cannot be reclaimed with the verified media prefix.
+    assertCompanionRemovable(store, receipt, file);
     removeOwnedOutput(file, receipt.directoryIdentity, outputFileIdentity(target), 1n, candidate.stats);
     return true;
   } catch (error) {
@@ -688,6 +740,8 @@ async function removeVerifiedInstalledOutput(store: ProjectStore, receipt: Recei
   maxLinks: bigint, options: ProjectOutputOptions, beforeRemove?: () => void): Promise<boolean> {
   const check: CheckOutput = phase => checkReceiptDirectories(store, receipt, options, phase);
   try {
+    const protectCompanion = process.platform === 'darwin' &&
+      (receipt.privateCopy || await outputNeedsPrivateCopy(store, assertProjectOutputStore(store)));
     const visible = fileMetadata(file, check);
     if (visible.nlink < 1n || visible.nlink > maxLinks || !sameOutputIdentity(identity, outputFileIdentity(visible))) return false;
     const stage = stagePath(store, receipt);
@@ -696,7 +750,11 @@ async function removeVerifiedInstalledOutput(store: ProjectStore, receipt: Recei
     const current = fileMetadata(stage, check);
     assertFileFacts(current, pinnedFile(receipt.proof, original), 'stage-hash');
     if (current.ctimeNs !== original.ctimeNs || current.nlink !== original.nlink || !unregisteredOutput(store, receipt)) return false;
-    beforeRemove?.();
+    if (protectCompanion) assertCompanionRemovable(store, receipt, file);
+    if (beforeRemove) {
+      beforeRemove();
+      if (protectCompanion) assertCompanionRemovable(store, receipt, file);
+    }
     removeOwnedOutput(file, receipt.directoryIdentity, identity, maxLinks, verified);
     return true;
   } catch (error) {
@@ -718,6 +776,7 @@ async function canReplayUnregisteredOutput(store: ProjectStore, receipt: Receipt
   return true;
 }
 async function needsNewOutputName(store: ProjectStore, receipt: Receipt, visible: BigIntStats | null, options: ProjectOutputOptions): Promise<boolean> {
+  assertCompanionNotBlocked(store, receipt);
   if (receipt.failure) {
     if (!unregisteredOutput(store, receipt)) assertRecoverableReceipt(receipt);
   } else {
@@ -740,6 +799,7 @@ export async function needsProjectOutputPreparationReplay(store: ProjectStore, p
     try {await verifiedFinal(store, receipt, options); return false;}
     catch (error) {if (await canReplayUnregisteredOutput(store, receipt, error, options)) return true; throw error;}
   }
+  assertCompanionNotBlocked(store, receipt);
   await verifiedRecoveryStage(store, receipt, options);
   return true;
 }
@@ -749,6 +809,7 @@ export async function discardUnregisteredFatOutput(store: ProjectStore, proof: P
   const receipt = readReceipt(store, proof.owner, proof.assetId, {});
   if (!receipt?.privateCopy || receipt.phase !== 'prepared' || receipt.failure || !receipt.targetIdentity ||
       !isDeepStrictEqual(receipt.proof, proof) || committedOutput(store, proof)) return;
+  assertCompanionNotBlocked(store, receipt);
   checkReceiptDirectories(store, receipt, {});
   const file = path.join(store.projectDir, proof.relativePath);
   const pending = lstatSync(file, {bigint: true, throwIfNoEntry: false});
@@ -812,6 +873,27 @@ function privateOutputCopyPath(store: ProjectStore, receipt: Receipt): string {
   return path.join(store.projectDir, privateOutputDirectory,
     receipt.proof.publicationId + '-' + receipt.attempt + '.' + extensions[receipt.proof.mimeType]);
 }
+/** attempt names a slot in the current pass. Only explicit local video recovery
+ * revisits previously occupied slots. Leave any visible or private file alone. */
+function firstFreeGenerationReceipt(store: ProjectStore, input: ProjectOutputInput, receipt: Receipt, privateMedia: boolean): Receipt {
+  const abandoned = new Set([...receipt.abandoned, receipt.proof.relativePath]);
+  for (let attempt = 1; attempt <= publicationAttemptLimit; attempt++) {
+    const relativePath = outputPath(input, receipt.proof.publicationId, attempt);
+    const file = path.join(store.projectDir, relativePath);
+    if (lstatSync(file, {throwIfNoEntry: false}) || privateMedia && hasAppleDouble(file)) continue;
+    const working = privateOutputCopyPath(store, {...receipt, attempt});
+    if (privateMedia && (lstatSync(working, {throwIfNoEntry: false}) || hasAppleDouble(working))) continue;
+    // The unpublished-output reader still needs the other abandoned names to
+    // detect ambiguous files. Only the selected empty name becomes current.
+    const remaining = [...abandoned].filter(name => name !== relativePath);
+    if (remaining.length >= publicationAttemptLimit) invalid();
+    const result: Receipt = {...receipt, proof: {...receipt.proof, relativePath}, attempt,
+      mode: 'link', phase: 'intent', targetIdentity: null, finalStats: null, abandoned: remaining};
+    delete result.failure;
+    return result;
+  }
+  throw new UnrecoverableProjectOutput('attempt-limit');
+}
 /** A hard-link install interrupted before unlink may leave both names.
  * Only the exact pair associated with this private receipt may be collapsed. */
 function reconcilePrivateInstallLink(store: ProjectStore, receipt: Receipt, file: string, check: () => void): void {
@@ -836,6 +918,7 @@ export async function reconcileInterruptedExportPublication(store: ProjectStore,
   options: ProjectOutputOptions = {}): Promise<void> {
   const receipt = readReceipt(store, owner, assetId, options);
   if (!receipt?.targetIdentity || receipt.proof.targetKind !== 'exports' || receipt.phase === 'registered') return;
+  assertCompanionNotBlocked(store, receipt);
   checkReceiptDirectories(store, receipt, options);
   const file = path.join(store.projectDir, receipt.proof.relativePath), working = privateOutputCopyPath(store, receipt);
   try {
@@ -843,7 +926,10 @@ export async function reconcileInterruptedExportPublication(store: ProjectStore,
     if (visible && sameOutputIdentity(receipt.targetIdentity, outputFileIdentity(visible)) && !committedOutput(store, receipt.proof)) {
       await removeVerifiedInstalledOutput(store, receipt, file, receipt.targetIdentity, 2n, options);
     }
-  } catch (error) {throw new ExportInstallUnresolved(error);}
+  } catch (error) {
+    if (isProjectOutputCompanionConflict(error)) throw error;
+    throw new ExportInstallUnresolved(error);
+  }
   const candidate = lstatSync(working, {bigint: true, throwIfNoEntry: false});
   if (candidate && sameOutputIdentity(receipt.targetIdentity, outputFileIdentity(candidate))) {
     checkReceiptDirectories(store, receipt, options);
@@ -874,6 +960,8 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
   options: ProjectOutputOptions, register?: RegisterExport, privateMedia = false): Promise<PublishedProjectOutput> {
   const {proof} = receipt, file = path.join(store.projectDir, proof.relativePath);
   const workingFile = privateOutputCopyPath(store, receipt), directory = path.dirname(workingFile);
+  const protectCompanion = process.platform === 'darwin' &&
+    (privateMedia || await outputNeedsPrivateCopy(store, assertProjectOutputStore(store)));
   checkReceiptDirectories(store, receipt, options);
   ensurePrivateDirectory(directory, {create: true});
   const directoryInfo = lstatSync(directory, {bigint: true}), directoryIdentity = outputFileIdentity(directoryInfo);
@@ -962,10 +1050,29 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
       const install = (): void => {
         checkCandidate(() => check());
         register?.(published);
-        const recheck = () => checkCandidate(() => {publicationCheck(); checkDirectory();});
-        recheck();
-        const mode = installOutputFile(workingFile, file, receipt.directoryIdentity, proof.sizeBytes, recheck);
+        const beforeInstall = () => {
+          checkCandidate(() => {publicationCheck(); checkDirectory();});
+          if (protectCompanion) {
+            if (lstatSync(file, {throwIfNoEntry: false})) throw new ExportNameOccupied();
+            if (hasAppleDouble(file)) stopForCompanion(store, receipt);
+          }
+        };
+        beforeInstall();
+        // A public companion could change as soon as the install is visible.
+        // Capture the private bytes first; rename can change the FAT inode.
+        const hadCompanion = protectCompanion && hasAppleDouble(workingFile);
+        const privateCompanion = hadCompanion ? captureAppleDouble(workingFile) : null;
+        const mode = installOutputFile(workingFile, file, receipt.directoryIdentity, proof.sizeBytes, beforeInstall);
         installed = true;
+        fault('after_visible_create');
+        if (protectCompanion) {
+          const companion = captureAppleDouble(file);
+          if (privateCompanion && companion?.size === privateCompanion.size && companion.sha256 === privateCompanion.sha256) {
+            writeCompanionRecord(store, receipt, companion);
+          } else if (hadCompanion || companion || hasAppleDouble(file)) {
+            stopForCompanion(store, receipt);
+          }
+        }
         const installedBeforeHook = fileMetadata(file, publicationCheck);
         assertFileFacts(installedBeforeHook, expected, 'registration');
         if (installedBeforeHook.nlink !== (mode === 'link' ? 2n : 1n)) throw new BytesMismatch('registration', 'identity');
@@ -1000,19 +1107,24 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
   } catch (error) {
     if (candidateIdentity) {
       let unresolved = false;
+      let companionConflict: AppError | undefined;
       // A failed DB acknowledgement alone cannot authorize removal.
       try {
-        if (installed && (!register || !committedOutput(store, proof))) {
+        if (installed && !isProjectOutputCompanionConflict(error) && (!register || !committedOutput(store, proof))) {
           await removeVerifiedInstalledOutput(store, receipt, file, candidateIdentity, 2n, {});
         }
-      } catch {
-        try {
-          const visible = lstatSync(file, {bigint: true, throwIfNoEntry: false});
-          unresolved = Boolean(visible && sameOutputIdentity(candidateIdentity, outputFileIdentity(visible)));
-        } catch {unresolved = true;}
+      } catch (failure) {
+        if (isProjectOutputCompanionConflict(failure)) companionConflict = failure;
+        else {
+          try {
+            const visible = lstatSync(file, {bigint: true, throwIfNoEntry: false});
+            unresolved = Boolean(visible && sameOutputIdentity(candidateIdentity, outputFileIdentity(visible)));
+          } catch {unresolved = true;}
+        }
       }
       try {removeOwnedOutput(workingFile, directoryIdentity, candidateIdentity, 2n);}
       catch { /* A replaced candidate belongs to its current owner. */ }
+      if (companionConflict) throw companionConflict;
       // Recovery can reconcile the exact receipt once the owner can reopen.
       // A still-visible, uncertain install must not be called a failed export.
       if (unresolved) throw new ExportInstallUnresolved(error);
@@ -1027,19 +1139,34 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   let receipt = readReceipt(store, input.owner, input.assetId, options);
   let privateMedia = false;
   let stageInfo: BigIntStats | undefined;
+  let retryNames = Boolean(options.retryGenerationNames && input.owner.kind === 'generation' && input.targetKind === 'generated' &&
+    input.mimeType === 'video/mp4' && receipt && receipt.phase !== 'registered' && attemptsExhausted(receipt));
+  const retryAtFreeName = async (current: Receipt): Promise<Receipt> => {
+    retryNames = false;
+    if (!unregisteredOutput(store, current)) invalid();
+    const result = firstFreeGenerationReceipt(store, input, current, privateMedia);
+    stageInfo = await verifiedRecoveryStage(store, current, options, stageInfo?.mtimeNs);
+    if (!privateMedia) pinOrdinaryChoice(store, result, options);
+    writeReceipt(store, result, options);
+    return result;
+  };
   if (receipt) {
     if (receipt.proof.targetKind !== input.targetKind || receipt.proof.sha256 !== input.sha256 || receipt.proof.sizeBytes !== input.sizeBytes || receipt.proof.mimeType !== input.mimeType || input.publicationId && receipt.proof.publicationId !== input.publicationId) conflict();
     checkReceiptDirectories(store, receipt, options);
+    assertCompanionNotBlocked(store, receipt);
     if (receipt.failure) {
       if (!unregisteredOutput(store, receipt)) assertRecoverableReceipt(receipt);
-      assertAttemptsRemain(receipt);
-      stageInfo = await verifiedRecoveryStage(store, receipt, options);
-      receipt = nextAttempt(store, receipt, input, options);
+      if (!retryNames) {
+        assertAttemptsRemain(receipt);
+        stageInfo = await verifiedRecoveryStage(store, receipt, options);
+        receipt = nextAttempt(store, receipt, input, options);
+      }
     }
     if (input.targetKind !== 'exports') {
       privateMedia = await mediaReceiptNeedsPrivateCopy(store, receipt);
       checkReceiptDirectories(store, receipt, options);
-      if (receipt.phase === 'intent' && !privateMedia) pinOrdinaryChoice(store, receipt, options);
+      if (receipt.failure && retryNames) receipt = await retryAtFreeName(receipt);
+      else if (receipt.phase === 'intent' && !privateMedia) pinOrdinaryChoice(store, receipt, options);
     }
   } else {
     const stageRelativePath = path.relative(store.tempDir, input.stageFile).split(path.sep).join('/');
@@ -1080,8 +1207,12 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   while (true) {
     const current = receipt, check: CheckOutput = phase => checkReceiptDirectories(store, current, options, phase), file = path.join(store.projectDir, current.proof.relativePath);
     check(); const existing = lstatSync(file, {throwIfNoEntry: false, bigint: true});
+    const identity = current.targetIdentity ?? (current.mode === 'link' ? current.stageIdentity : null);
+    if (retryNames && (!existing || !identity || !sameOutputIdentity(identity, outputFileIdentity(existing)))) {
+      receipt = await retryAtFreeName(current);
+      continue;
+    }
     if (existing) {
-      const identity = current.targetIdentity ?? (current.mode === 'link' ? current.stageIdentity : null);
       if (identity && sameOutputIdentity(identity, outputFileIdentity(existing))) {
         try {
           const result = await verifiedFinal(store, current, options, true);
@@ -1100,7 +1231,11 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
           // same-volume install was already complete when it became visible.
           if (legacyFatCopy) {
             stageInfo = await verifiedRecoveryStage(store, current, options);
-            if (await reclaimLegacyOutputPrefix(stagePath(store, current), stageInfo, file, existing, current, check, options)) continue;
+            if (await reclaimLegacyOutputPrefix(store, stagePath(store, current), stageInfo, file, existing, current, check, options)) continue;
+          }
+          if (retryNames) {
+            receipt = await retryAtFreeName(current);
+            continue;
           }
           assertAttemptsRemain(current);
           stageInfo ??= await verifiedRecoveryStage(store, current, options);

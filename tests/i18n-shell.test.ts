@@ -11,6 +11,7 @@ import type { DisplayMessage, Locale, MessageKey } from '../packages/i18n/src/in
 const tr = (locale: Locale, key: string, params: Record<string, unknown> = {}): string => translate(locale, key as MessageKey, params as never);
 import { referenceSourceDetails, referenceTargetOptions, referenceAttachIssueDescriptor, canvasEdge } from '../apps/web/src/reference-connections.ts';
 import { importFeedback, renderImportFeedback } from '../apps/web/src/import-feedback.ts';
+import { timelineRenderLimitMessage } from '../apps/web/src/timeline-render-limit-message.ts';
 
 import { lenientFunction, stripSourceTypes } from './helpers/eval-source.ts';
 const Function = lenientFunction;
@@ -60,6 +61,10 @@ test('stored uncertainty notices re-render without changing filenames, outcomes,
     assert.equal(renderMessage(locale, message('shell.confirm.switchProject')), translate(locale, 'shell.confirm.switchProject'));
   }
   assert.equal(outputs.size, 4); assert.deepEqual(notice, before);
+  const conflict = importFeedback(input, 1, { kind: 'rejected', code: 'OUTPUT_COMPANION_CONFLICT' });
+  for (const locale of LOCALES) {
+    assert.ok(renderImportFeedback(locale, conflict).endsWith(translate(locale, 'redesign.export.failure.companionConflict')));
+  }
 });
 
 test('shell component controllers are not keyed or reconstructed by locale', () => {
@@ -117,7 +122,8 @@ test('header actions and native settings remain reachable without locale or resi
 test('known workspace, storage and video recovery diagnostics retain actionable meaning without exposing raw server text', () => {
   const app = readFileSync(new URL('../apps/web/src/App.tsx', import.meta.url), 'utf8');
   const source = app.slice(app.indexOf('function readableError(error'), app.indexOf('function Modal('));
-  const readableError = Function('msg', `${stripSourceTypes(source,{loader:'tsx'})}; return readableError;`)(message) as (error: { code?: string; message?: string; displayMessage?: DisplayMessage }) => { key: MessageKey; displayMessage?: DisplayMessage };
+  const readableError = Function('msg', 'timelineRenderLimitMessage', `${stripSourceTypes(source,{loader:'tsx'})}; return readableError;`)(message, timelineRenderLimitMessage) as
+    (error: {code?: string; message?: string; displayMessage?: DisplayMessage; details?: unknown}) => DisplayMessage;
   const cases = {
     STORAGE_MIGRATION_BLOCKED: 'shell.error.storageMigration',
     WORKSPACE_INTENT_ALREADY_PINNED: 'shell.error.workspacePinned',
@@ -137,6 +143,9 @@ test('known workspace, storage and video recovery diagnostics retain actionable 
   }
   const pending = message('shell.error.workspacePinned');
   assert.equal(readableError({ displayMessage: pending }), pending, 'Existing exact sidecars retain precedence');
+  const overLimit = {code: 'TIMELINE_LIMIT', message: 'Raw provider diagnostic', details: {limit: 'durationFrames', actual: 18001, maximum: 18000}};
+  assert.equal(renderMessage('zh-Hans', readableError(overLimit)), '时间线长 10:01，超过 10 分钟的上限，请缩短后再试。');
+  assert.equal(readableError({...overLimit, displayMessage: pending}), pending);
   assert.equal(readableError({ code: 'NEW_UNKNOWN', message: 'Secret backend details' }).key, 'shell.error.incomplete');
 });
 

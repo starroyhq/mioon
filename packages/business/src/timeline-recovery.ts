@@ -13,6 +13,8 @@ export {TIMELINE_RESPONSE_BYTES,TIMELINE_REPLACEMENT_RESPONSE_BYTES,TIMELINE_REN
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {readTimelineStorage,timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {isTimelineMutationResponseFor, isTimelineRecordFor, isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
+import {timelineLimitError} from './timeline-format5-render-limits.ts';
 import {canvasActiveCondition} from './canvas-active.ts';
 import {INSPECTION_ROW_LIMITS} from './inspection-query.ts';
 import {validateSavedTimeline} from './timeline-inputs.ts';
@@ -348,6 +350,10 @@ export function createTimelineRecoveryBoundary(db: DatabaseSync,input: TimelineR
   if(operation===TIMELINE_LOUDNESS_APPLY_OPERATION)return loudnessRecovery.replay(text);
   if(operation==='timeline.format.set')readTimelineFormatProvenance(db,input,readTimelineReceipt(db,input,operation)?.requestHash);
   let response;try{response=JSON.parse(text);}catch{invalidTimeline();}
+  if(operation==='timeline.render'){
+   const limit=retainedFormat5RenderLimit(db,response,{projectId:input.projectId,requestId:input.requestId,input});
+   if(limit)throw timelineLimitError(limit);
+  }
   if(!isTimelineMutationResponseFor(db,operation,input,response))invalidTimeline();
   const current=read({sourceSemantics:operation!=='timeline.render'});
   if(!current)return unavailable();

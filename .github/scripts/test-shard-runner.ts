@@ -78,6 +78,8 @@ function runTestFile(root: string, file: string, {env, timeoutFor, write, signal
         if (!tail.length) write('  (no output)\n');
       } else if (!stopped && code !== 0) {
         write(`TEST_FILE_FAILED ${file} (${elapsed().toFixed(2)}s)\n`);
+      } else if (code === 0) {
+        write(`TEST_FILE_END ${file}\n`);
       }
       resolve(stopped || code === null ? {passed: false} : {passed: code === 0, seconds: elapsed()});
     };

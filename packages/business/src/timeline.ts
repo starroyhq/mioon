@@ -15,8 +15,10 @@ import {createTimelineLoudnessTransactions} from './timeline-loudness-transactio
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {freezeFormat5RenderSnapshot} from './format5-timeline-render.ts';
 import {createTimelineExportResourceServices, readTimelineExportBasis, timelineExportResourceError} from './timeline-export-estimate.ts';
-import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
+import {projectSupports4kExport,usesNativeTimelineExport} from './timeline-export-format.ts';
 import {timeline4kImageStagingIssue} from './timeline-image-staging.ts';
+import {assertFormat5RenderRecordReadable,assertProjectTimelineOutputLimits,timelineLimitError} from './timeline-format5-render-limits.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {sequenceExportBindingHash} from './timeline-preflight.ts';
 import {createAgentTimelineMoveBoundary, createAgentTimelineGainBoundary} from './agent/timeline-edit-domain.ts';
 import {createSubtitleMutations} from './timeline-subtitles.ts';
@@ -218,7 +220,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
  // The trusted host opens the actual project format. No RPC input can opt a
  // format-3 project into writing the new geometry.
  const format4=()=>usesTimelineFrameTransaction(db);
- const format5Store=()=>isProjectStore(store)&&timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+ const format5Store=()=>isProjectStore(store)&&usesNativeTimelineExport(store.db);
  function find(projectId: string): TimelineRecord|null{
   const snapshot=readTimelineStorage(db,projectId);
   if(!snapshot)return null;
@@ -416,7 +418,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   // Format 5 stores native clip/cue rows; project them into the renderer's frozen
   // legacy snapshot through the TSb export ticket rules instead of the legacy
   // aggregate reader.
-  if(isProjectStore(store)&&timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
+  if(isProjectStore(store)&&usesNativeTimelineExport(store.db)){
    checkFormat5RenderResources(input);
    const frozen=freezeFormat5RenderSnapshot(store,input);
    if(expectedTimelineId!==undefined&&(frozen as {timeline:{id:string}}).timeline.id!==expectedTimelineId)
@@ -468,6 +470,8 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    if(previous){
     if(previous.requestHash!==requestHash)throw new AppError('IDEMPOTENCY_CONFLICT','同一时间线请求 ID 已用于不同内容',409,{requestId:input.requestId});
     const accepted=JSON.parse(String(previous.response));
+    const retainedLimit=retainedFormat5RenderLimit(db,accepted,{projectId:input.projectId,requestId:input.requestId,input});
+    if(retainedLimit)throw timelineLimitError(retainedLimit);
     // The admission receipt stays immutable for desktop intent recovery.
     // Exact replay can also surface this job's terminal source refusal.
     if(input.purpose==='export'&&input.preflightSnapshotHash!==undefined){
@@ -490,7 +494,8 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
     {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};
    let frozen: unknown;
-   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);}
+   const proof={projectId:input.projectId,requestId:input.requestId};
+   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input,{assertRenderLimits:true,proof});}
    catch(error) {
     if(input.preflightSnapshotHash!==undefined&&error instanceof AppError&&
      ['TIMELINE_SOURCE_UNAVAILABLE','EXPORT_BLOCKED','EMPTY_TIMELINE'].includes(error.code)) stale();
@@ -503,6 +508,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const result={id:randomUUID(),projectId:input.projectId,requestId:input.requestId,mode:'timeline',purpose:input.purpose,
      timelineRevision:(frozen as {timeline:{revision:number}}).timeline.revision,snapshot:frozen,status:'queued',
      assetId:null,url:null,error:null,createdAt,updatedAt:createdAt};
+   if(!projectSupports4kExport(db))assertFormat5RenderRecordReadable(result,input,proof);
    put('exports',result);
    recordOutputLocale(db,result.id,requestHash,outputLocale);
    bindAgentTaskJobInside(db,'export',result.id);
