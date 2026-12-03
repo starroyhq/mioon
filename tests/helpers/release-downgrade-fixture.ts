@@ -45,9 +45,12 @@ function linkDependencies(source: string): void {
 
 export function prepareDowngradeRelease(root: string, releaseTag?: string) {
   // A release-ref build must exercise its predecessor even if HEAD is tagged.
-  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
-    '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
-  assert.match(tag, /^v\d+\.\d+\.\d+$/u);
+  // A stacked branch can reach the newest release through a main merge.
+  const stable = /^v\d+\.\d+\.\d+$/u;
+  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'tag', '--merged', 'HEAD^',
+    '--sort=-version:refname', '--list', 'v[0-9]*.[0-9]*.[0-9]*'], {encoding: 'utf8', env: testEnv()})
+    .split('\n').find(candidate => stable.test(candidate));
+  assert.ok(tag && stable.test(tag), 'A previous stable release tag must be reachable');
   const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();
   const source = path.join(root, 'release'), archive = path.join(root, 'release.tar');
   mkdirSync(source, {mode: 0o700});
