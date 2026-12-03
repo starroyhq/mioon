@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
+import {testEnv} from './test-env.ts';
 
 export function nativeAppleDoubleFixture(file: string, value: string): string {
-  const result = spawnSync('/usr/bin/xattr', ['-w', 'org.mioon.test-publication', value, file], {encoding: 'utf8', timeout: 10_000});
+  const result = spawnSync('/usr/bin/xattr', ['-w', 'org.mioon.test-publication', value, file], {
+    encoding: 'utf8', timeout: 10_000, env: testEnv(),
+  });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
   const companion = path.join(path.dirname(file), '._' + path.basename(file));
