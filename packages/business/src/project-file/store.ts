@@ -11,6 +11,7 @@ import {isSequenceProjectFormat} from './schema/databases.ts';
 import {fenceFormat5ProjectContent} from './format5-content.ts';
 import {putFormat5TimelineInside, readFormat5TimelineRecord} from './format5-timeline.ts';
 import {readProjectContentStamp, sameContentStamp, type ContentStamp} from './content-stamp.ts';
+import {readBoundedProjectAssetData} from '../asset-reference-record.ts';
 import {mediaUnavailableError} from '../../../contracts/src/media-reference-errors.ts';
 import {markBackgroundTaskChanged, flushBackgroundTaskChanges, discardBackgroundTaskChanges, closeBackgroundTaskEvents,
   validateBackgroundTaskAdmission, validateBackgroundTaskChanges} from '../background-task-events.ts';
@@ -24,7 +25,7 @@ export interface ProjectStore extends Store, ProjectStoreContract<DatabaseSync> 
 // Only the exact store returned by this kernel has this capability. Copying
 // its public fields (even the native connection) must not manufacture a store
 // identity for the workspace compatibility boundary.
-const verifiedStores = new WeakMap<object, {readonly connection: ReturnType<typeof openProjectConnection>; readonly isClosed: () => boolean}>();
+const verifiedStores = new WeakMap<object, {readonly connection: ReturnType<typeof openProjectConnection>; readonly isClosed: () => boolean; readonly closing: AbortSignal}>();
 export function isProjectStore(value: unknown): value is ProjectStore {
   if (value === null || typeof value !== 'object') return false;
   const verified = verifiedStores.get(value);
@@ -33,6 +34,11 @@ export function isProjectStore(value: unknown): value is ProjectStore {
   return isProjectDatabase(connection.db) && store.db === connection.db && store.root === connection.projectDir
     && store.projectId === connection.projectId && store.projectFile === connection.projectFile && store.projectDir === connection.projectDir
     && store.localDir === connection.localDir && store.cacheDir === connection.cacheDir && store.tempDir === connection.tempDir;
+}
+
+export function projectStoreClosingSignal(store: ProjectStore): AbortSignal {
+  if (!isProjectStore(store)) throw new TypeError('A live project store is required');
+  return verifiedStores.get(store)!.closing;
 }
 
 /** Narrow metadata assertion over this exact kernel capability. A copied
@@ -111,8 +117,7 @@ export function commitProjectAssetHash(store: ProjectStore, options: CommitProje
     for (const transactionFence of transactionFences.get(db) ?? []) transactionFence();
     fence();
     if (options.expectedContentStamp) requireStamp(options.expectedContentStamp);
-    const persisted = db.prepare('SELECT id,projectId,data FROM project.assets WHERE id=?').get(options.assetId);
-    if (!persisted || persisted.id !== options.assetId || persisted.projectId !== store.projectId || persisted.data !== options.expectedRaw) changed();
+    if (readBoundedProjectAssetData(db, store.projectId, options.assetId) !== options.expectedRaw) changed();
     const current: unknown = JSON.parse(options.expectedRaw);
     if (current === null || typeof current !== 'object' || Array.isArray(current)) changed();
     const row = current as Record<string, unknown>;
@@ -137,7 +142,7 @@ export function commitProjectAssetHash(store: ProjectStore, options: CommitProje
     if (contentStamp) requireStamp(contentStamp);
     // A backend fence may observe current metadata but may never replace the
     // asset that this hash was prepared for, even immediately before COMMIT.
-    if (db.prepare('SELECT data FROM project.assets WHERE id=? AND projectId=?').get(options.assetId, store.projectId)?.data !== resultRaw) changed();
+    if (readBoundedProjectAssetData(db, store.projectId, options.assetId) !== resultRaw) changed();
     db.exec('COMMIT');
     return {asset: result, contentStamp};
   } catch (error) {
@@ -266,8 +271,10 @@ function storeFromConnection(connection: ProjectConnection): ProjectStore {
     return result;
   };
   let closed = false;
+  const closing = new AbortController();
   const close = (): void => {
     if (closed) return;
+    closing.abort();
     connection.close();
     closeBackgroundTaskEvents(database);
     closed = true;
@@ -278,7 +285,7 @@ function storeFromConnection(connection: ProjectConnection): ProjectStore {
     localDir: connection.localDir, cacheDir: connection.cacheDir, tempDir: connection.tempDir, historyState: connection.historyState, historyAdmission: connection.historyAdmission,
     get, list, put, tx, close,
   };
-  verifiedStores.set(store, {connection, isClosed: () => closed});
+  verifiedStores.set(store, {connection, isClosed: () => closed, closing: closing.signal});
   return store;
 }
 

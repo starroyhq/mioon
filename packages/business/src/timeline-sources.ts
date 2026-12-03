@@ -32,7 +32,7 @@ interface TimelineSnapshotLike {
  assets: FrozenSourceAsset[];
  colourPlan?: TimelineColourPlanRecord;
  subtitleProfile?: unknown;
- delivery?: unknown;
+ delivery?: unknown;exportRange?: unknown;
 }
 interface PreparedSource {
  id: string;sha256: string;mimeType: string;reference?: MediaReference;referenceRevision?: number;relativePath?: string;path: string;
@@ -175,7 +175,7 @@ export async function prepareTimelineInputs(snapshot: TimelineSnapshotLike,{root
  if(!snapshot?.timeline||!Array.isArray(snapshot.assets))throw Error('Timeline render has no frozen snapshot');
  if(snapshot.timeline.projectId!==projectId||!isTimelineSubtitleSnapshotProfile(snapshot)||!isTimelineExportSnapshot(snapshot)||!isTimelineColourSnapshot(snapshot))throw invalid();
  if(snapshot.assets.length>100||snapshot.assets.some(a=>!object(a)||!uuid(a.id)||typeof a.mimeType!=='string'||typeof a.sha256!=='string'||!/^[a-f0-9]{64}$/.test(a.sha256))||new Set(snapshot.assets.map(a=>a.id)).size!==snapshot.assets.length)throw invalid();
- validateTimeline(snapshot.timeline,new Map(snapshot.assets.map(a=>[a.id,a])) as unknown as ReadonlyMap<string, ManagedAssetRecord>,{structureOnly:true});
+ validateTimeline(snapshot.timeline,new Map(snapshot.assets.map(a=>[a.id,a])) as unknown as ReadonlyMap<string, ManagedAssetRecord>,{structureOnly:true,exportRange:snapshot.exportRange});
  const referenced=new Set(snapshot.timeline.clips.map(clip=>clip.assetId));
  if(referenced.size!==snapshot.assets.length||snapshot.assets.some(asset=>!referenced.has(asset.id)))throw invalid();
  validateLinks?.(snapshot.timeline);
@@ -229,7 +229,7 @@ export async function prepareTimelineInputs(snapshot: TimelineSnapshotLike,{root
   onChecked?.(a.id);
   }catch(error){throw timelineInputSourceError(error,a.id);}
  }
- checkMediaEffect(beforeEffect,signal);validateTimeline(snapshot.timeline,assets);
+ checkMediaEffect(beforeEffect,signal);validateTimeline(snapshot.timeline,assets,{exportRange:snapshot.exportRange});
  if(snapshot.colourPlan||retainOpacitySourceIdentity){
   for(const verified of assets.values()){
    try{

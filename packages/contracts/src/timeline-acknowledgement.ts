@@ -1,6 +1,6 @@
 import {mediaFingerprintSchema, mediaReferenceSchema} from './media-reference.ts';
 import {createVolumeEnvelopeEvaluator, type VolumeEnvelope, type VolumeEnvelopeClip} from './timeline-volume-envelope.ts';
-import {isVolumeEnvelope,isVolumeEnvelopeProcessingSnapshot} from './timeline-volume-envelope-processing.ts';
+import {isVolumeEnvelope} from './timeline-volume-envelope-processing.ts';
 import {isClipAudioRole} from './timeline-audio-role.ts';
 import {isTimelineClipColour} from './timeline-colour.ts';
 import {createTimelineLoudnessApplyContracts,TIMELINE_LOUDNESS_APPLY_OPERATION,hasTimelineLoudnessApplyNotAppliedProof} from './timeline-loudness-apply.ts';
@@ -21,6 +21,7 @@ import {FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT, isSequenceTimelineForm
 import {sourceFrameCount} from './source-range.ts';
 import {SUBJECT_MUTATION_OPERATIONS} from './subjects.ts';
 import {REFERENCE_MUTATION_OPERATIONS} from './reference-acknowledgement.ts';
+import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS} from './timeline-limits.ts';
 import {type z} from 'zod';
 
 type Rec = Record<string, unknown>;
@@ -74,7 +75,7 @@ export const TIMELINE_MUTATION_OPERATIONS = Object.freeze([
   TIMELINE_CLIP_TRANSFORM_OPERATION,
   TIMELINE_CLIP_TRANSITION_OPERATION,
 ]);
-export const TIMELINE_RENDER_RESPONSE_BYTES = 4 * 1024 * 1024;
+export const TIMELINE_RENDER_RESPONSE_BYTES = FORMAT5_RENDER_LIMITS.recordBytes;
 
 // Identity and source-intent checks that can be verified without the previous
 // aggregate. Ownership, exact history transitions and immutable receipt hashes
@@ -190,6 +191,8 @@ const renderError = (value: unknown): boolean => fields(value, ['code', 'message
 // relativePath or hasAudio. Those omissions are preserved rather than repaired.
 export function isTimelineRenderRecord(value: unknown, input: unknown, options: TimelineRecordOptions = {}): boolean {
   const request = input as Rec;
+  const retainedFormat5Render = options.format === FORMAT5_TIMELINE_FORMAT && options.retainedFormat5Render === true;
+  const maxAssets = retainedFormat5Render ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips : FORMAT5_RENDER_LIMITS.assets;
   if (!baseInput(input) || typeof request.purpose !== 'string' || !['preview', 'export'].includes(request.purpose) || !isTimelineDeliveryNameInput(input,request.purpose) || !isTimelineExportRangeInput(input,request.purpose) ||
       (request.preflightSnapshotHash !== undefined && !digest(request.preflightSnapshotHash)) ||
       (request.exportSettings !== undefined && (request.purpose!=='export'||!timelineExportSettingsSchema.safeParse(request.exportSettings).success)) ||
@@ -199,13 +202,13 @@ export function isTimelineRenderRecord(value: unknown, input: unknown, options: 
       !['queued', 'running', 'succeeded', 'failed'].includes((value as Rec).status as string) || !timestamp((value as Rec).createdAt) || !timestamp((value as Rec).updatedAt)) return false;
   const render = value as Rec;
   const snapshot = render.snapshot;
-  if (!fields(snapshot, snapshotFields, snapshotOptionalFields) || !isTimelineExportSnapshot(snapshot,{purpose:request.purpose,exportSettings:request.exportSettings,input}) || !isTimelineSubtitleSnapshotProfile(snapshot) || !isVolumeEnvelopeProcessingSnapshot(snapshot)) return false;
+  if (!fields(snapshot, snapshotFields, snapshotOptionalFields) || !isTimelineExportSnapshot(snapshot,{purpose:request.purpose,exportSettings:request.exportSettings,input,retainedFormat5Render}) || !isTimelineSubtitleSnapshotProfile(snapshot)) return false;
   const snapshotRecord = snapshot as Rec;
   const timeline = snapshotRecord.timeline as TimelineRecord;
-  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId}) ||
+  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId, exportRange: snapshotRecord.exportRange}) ||
       timeline.revision !== request.expectedRevision || !timeline.clips.length ||
       (request.timelineId !== undefined && timeline.id !== request.timelineId) ||
-      !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > 100 ||
+      !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > maxAssets ||
       !(render.error === null || renderError(render.error))) return false;
   if (render.status === 'succeeded') {
     if (!uuid(render.assetId) || render.url !== `/media/${render.assetId}` || render.error !== null) return false;

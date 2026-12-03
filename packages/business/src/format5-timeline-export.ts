@@ -16,6 +16,7 @@ import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {createHash} from 'node:crypto';
 import {AppError, sourceFrameCount} from '@mioon/contracts';
 import type {Format5Clip, Format5Timeline} from '../../contracts/src/project-format5.ts';
+import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {readProjectContentStamp} from './project-file/content-stamp.ts';
 import type {ProjectStore} from './project-file/store.ts';
@@ -95,8 +96,6 @@ export function format5ExportBlockersFromTimeline(db: ProjectStore['db'], timeli
     .map(row => [String(row.id), JSON.parse(String(row.data)) as Row]));
   const versions = new Map((db.prepare('SELECT id,data FROM project.versions').all() as Row[])
     .map(row => [String(row.id), JSON.parse(String(row.data)) as Row]));
-  const assets = new Map((db.prepare('SELECT id,data FROM project.assets').all() as Row[])
-    .map(row => [String(row.id), JSON.parse(String(row.data)) as Row]));
   for (const clip of timeline.clips) {
     if (clip.trackId !== mainTrackId || !intersects(clip, range)) continue;
     const source = clip.sequenceSource;
@@ -112,7 +111,7 @@ export function format5ExportBlockersFromTimeline(db: ProjectStore['db'], timeli
     const selected = typeof shot?.selectedVersionId === 'string' ? shot.selectedVersionId : null;
     if (selected === null || selected === clip.versionId) continue;
     const version = versions.get(selected);
-    const asset = version && typeof version.assetId === 'string' ? assets.get(version.assetId) : undefined;
+    const asset = version && typeof version.assetId === 'string' ? readBoundedProjectAsset(db, timeline.projectId, version.assetId) : undefined;
     const sourceFrames = sourceFrameCount(asset?.duration);
     const needed = clip.sourceInFrame + clip.durationFrames;
     if (sourceFrames !== null && sourceFrames < needed) {

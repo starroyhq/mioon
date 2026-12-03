@@ -1279,6 +1279,92 @@ test('Mio approval freezes the format-6 speed request, allocation and impact bef
     runtime.close();
     await runtime.drain();
     tools.dispose();
+    await settings.close();
+  }
+});
+
+test('Mio returns the existing structured refusal for video export in a native timeline project', t => {
+  const store = fixture(t);
+  const tools = createAgentTaskTools({store, services: {generationAvailability: {mockAllowed: true}} as never});
+  try {
+    assert.throws(() => tools.prepare({projectId, operation: 'mioon_timeline_render',
+      input: {expectedRevision: 1, purpose: 'export', preflightSnapshotHash: '0'.repeat(64)}}),
+    {code: 'AGENT_TASK_TOOL_FORBIDDEN', status: 409, message: '当前项目暂不能通过 Mio 导出视频。'});
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM timeline_requests').get()?.n, 0);
+  } finally {tools.dispose();}
+});
+
+test('Mio reports render limits in the tool result without offering video rendering', async t => {
+  const store = fixture(t, {withMioRuntime: true});
+  const removePlaceholder = previewMioSequenceAction(store, projectId, randomUUID(), {kind: 'delete-node', nodeId: shotB});
+  assert.equal(commitMioSequenceAction(store, removePlaceholder).status, 'applied');
+  const timeline = readFormat5TimelineRecord(store.db, 'project')!;
+  const clips = timeline.clips.map(clip =>
+    clip.id === imageClip ? {...clip, durationFrames: 18_001 - clip.startFrame} : clip);
+  store.tx(() => store.put('timelines', {...timeline, durationFrames: 18_001, clips}));
+  const services = createServices(store, new Map());
+  const journal = createMioJournal(store, mioTestPolicy);
+  const tools = createAgentTaskTools({store, services, journal});
+  const settings = await createTestAgentSettings({persistence: {load: async () => null, save: async () => {}}});
+  const authorizations = createTestAuthorizations(store, settings);
+  const preflight = 'mioon_timeline_export_preflight';
+  const check = {expectedRevision: timeline.revision};
+  const rounds = [[call('mioon_tools_load', {names: [preflight]})], [call(preflight, check)]];
+  const requests: string[] = [];
+  const gateway: TaskGateway = async function* (request) {
+    request.beforeSubmit?.();
+    requests.push(request.body);
+    const calls = rounds.shift() ?? [];
+    yield {type: 'done', output: output('chat_completions', calls, calls.length ? '' : '已说明时间线上限。')};
+  };
+  const runtime = createMioRuntime({store, journal, policy: mioTestPolicy, tools, agentSettings: settings,
+    authorizations, gateway, selfPort: () => 4318});
+  try {
+    assert.equal(tools.list().some(tool => tool.operation === 'timeline.render'), false);
+    const sharedRejection = await services.call('timeline.export.preflight', {projectId, ...check}).then(
+      () => assert.fail('the shared check must reject the oversized timeline'),
+      (error: {code: string; status: number; message: string; details: Record<string, unknown>}) => error);
+    assert.equal(sharedRejection.code, 'TIMELINE_LIMIT');
+    assert.equal(sharedRejection.status, 409);
+    const {limit, actual, maximum} = sharedRejection.details;
+    assert.equal(actual, 18_001);
+    assert.equal(maximum, 18_000);
+    const stepId = randomUUID();
+    assert.throws(() => tools.prepare({projectId, operation: 'mioon_timeline_render', input: {...check, purpose: 'export'},
+      canvasRequester: {runId: randomUUID(), stepId}}),
+      (error: typeof sharedRejection) => {
+        assert.equal(error.code, sharedRejection.code);
+        assert.equal(error.status, sharedRejection.status);
+        assert.equal(error.message, sharedRejection.message);
+        assert.deepEqual([error.details.limit, error.details.actual, error.details.maximum], [limit, actual, maximum]);
+        assert.equal(error.details.mutationOutcome, 'not_applied');
+        assert.equal(error.details.requestId, stepId);
+        return true;
+      });
+    await putTestAgentConfiguration(settings, {expectedRevision: 0, configuration: defaultTestAgentConfiguration('chat_completions'),
+      secret: {action: 'replace', storage: 'persistent', value: 'SYNTHETIC_MIO_RENDER_LIMIT'}});
+    await authorizeTestScope(authorizations, 'project_agent');
+    const started = await runtime.send(projectId, {requestId: randomUUID(), text: '检查这条时间线能否导出',
+      locale: 'zh-Hans', expectedSettingsRevision: testAgentExecution(await settings.get()).revision});
+    await runtime.drain();
+    const completed = runtime.get(projectId, started.run.id);
+    assert.equal(completed.run.status, 'completed');
+    const checked = completed.steps.find(step => step.toolCall?.name === preflight);
+    assert.equal(checked?.status, 'rejected');
+    const result = checked?.result as {error: {code: string; message: string; status: number; details: Record<string, unknown>; mutationOutcome: string}};
+    assert.deepEqual({code: result.error.code, message: result.error.message, status: result.error.status, mutationOutcome: result.error.mutationOutcome},
+      {code: 'TIMELINE_LIMIT', message: sharedRejection.message, status: 409, mutationOutcome: 'not_applied'});
+    assert.deepEqual([result.error.details.limit, result.error.details.actual, result.error.details.maximum], [limit, actual, maximum]);
+    const next = JSON.parse(requests[2]!) as {messages: {role: string; content: string}[]};
+    const feedback = next.messages.find(message => message.role === 'tool' && message.content.includes('TIMELINE_LIMIT'));
+    assert.ok(feedback);
+    assert.deepEqual(JSON.parse(feedback.content), result);
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM timeline_requests').get()?.n, 0);
+    assert.deepEqual(store.list('exports', projectId), []);
+  } finally {
+    runtime.close();
+    await runtime.drain();
+    tools.dispose();
     await services.drain();
     await settings.close();
   }

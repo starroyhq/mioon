@@ -26,7 +26,7 @@ test('four-locale pending copy uses plain product language', () => {
   for (const locale of LOCALES) {
     for (const key of ['export.pending.notStarted', 'export.pending.notExecuted', 'export.pending.continue',
       'export.pending.discard', 'export.pending.timelineChanged', 'export.pending.unavailable', 'export.pending.retry',
-      'export.pending.reasonConflict', 'export.pending.reasonBlocked', 'export.pending.reasonGeneric'] as const) {
+      'export.pending.reasonConflict', 'export.pending.reasonBlocked', 'export.pending.reasonGeneric', 'export.pending.retainedLimit'] as const) {
       const text = translate(locale, key, {reason: 'x'} as never);
       assert.ok(text.length > 0, `${locale}:${key}`);
       assert.doesNotMatch(text, /请求|請求|还原入口|還原入口|重送|核对同一请求|核對同一請求|リクエスト/u, `${locale}:${key}`);
@@ -36,7 +36,7 @@ test('four-locale pending copy uses plain product language', () => {
 
 test('the production dialog wires automatic check, continue and discard', () => {
   for (const fragment of ['runPendingExportCheck', 'pendingExportCheckFlight', 'setPendingExportCheck',
-    'pendingExportCheck={pendingExportCheck}', 'onContinuePending=', 'onDiscardPending=', 'onRetryPending=',
+    'pendingExportCheck={exportRecoveryView}', 'onContinuePending=', 'onDiscardPending=', 'onRetryPending=',
     "setDeliveryAttempt({projectId, id: after.intent.outcome.exportId})"]) assert.ok(app.includes(fragment), fragment);
   assert.match(app, /reexportDisabled=\{!timeline\?\.clips\.length \|\| pendingTimelineExport/u);
   assert.match(app, /const pendingTimelineExport = activePending\.some\(entry => entry\.key === 'timeline:render:export'\) \|\| \(localDelivery\.state\.pending\)/u);

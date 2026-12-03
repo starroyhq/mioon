@@ -1,5 +1,8 @@
 import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-render.ts';
-import {exportAssetName, generatedVideoAssetName} from './output-asset-names.ts';
+import {translate} from '../../i18n/src/index.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
+import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
+import {exportAssetName, generatedVideoAssetName, outputLocaleFor} from './output-asset-names.ts';
 import {CLIP_AUDIO_EXPORT_MODE, isClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
 import type {ClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
 import {runClipAudioExport} from './clip-audio-export.ts';
@@ -19,6 +22,7 @@ import {timelineRenderDeliveryFields,hasTimelineDeliveryIdentity,TIMELINE_DELIVE
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {isTimelineExportSnapshot} from '@mioon/contracts';
 import {isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {lstatSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
@@ -44,9 +48,8 @@ import {effectiveVideoParameters,isWan30Binding} from '../../contracts/src/wan-v
 import {isSeedance25Binding} from '../../contracts/src/seedance-video.ts';
 import {markGenerationPreflightFailure,isGenerationPreflightFailure,currentGenerationClaim,readGenerationLinkedJob} from './generation-inputs.ts';
 import {adoptFormat5GeneratedVersionInside} from './format5-sequence-sync.ts';
-import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {assertMediaTerminated,awaitProvider,boundedShutdown,checkpoint} from './operation-lifecycle.ts';
-import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
 import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,discardCompletedExportArtifact,sealOutputArtifactStage,generationArtifactBinding,LOCAL_GENERATION_RECOVERY_PHASE} from './output-artifact-storage.ts';
 import type {OutputArtifact} from '../../contracts/src/output-artifact.ts';
 import {exportOutputArtifactIdentity} from '../../contracts/src/output-artifact.ts';
@@ -138,6 +141,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const value=record as ExportRecord;
   if(value.id!==row.id||value.projectId!==row.projectId)return invalidExport();
   if(value.mode==='timeline'&&property(property(value.snapshot,'timeline'),'projectId')!==row.projectId)return invalidExport();
+  if(retainedFormat5RenderLimit(store.db,record,{id:row.id,projectId:row.projectId}))return null;
   try{assertFloatTimelineExportRead(store.db,record,{isTimelineRenderRecord:(value,input)=>isTimelineRenderRecordFor(store.db,value,input),readOwnedAsset:(projectId: string,assetId: string)=>readOwnedTimelineAsset(store.db,projectId,assetId)});}catch(error){if(!invalidTimeline(error))throw error;return invalidExport();}
   return value;
  }
@@ -458,7 +462,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     }
     if(projectOwner&&!artifact)artifact=writeOutputArtifact(projectOwner,{owner,kind:'generation',sourceIdentity,stageFile:part,info},checkOutput);
     hasSealedArtifact=artifact!==null;
-    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput}):null;
+    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput,retryGenerationNames:localRecovery}):null;
     const publishedReference=published?(({relativePath:_path,...locator})=>locator)(published):null;
     const commit = () => tx(()=>{if(projectOwner){checkOutput();if(published)assertPublishedProjectOutput(projectOwner,published.publication);}const previous=list('versions',j!.projectId).map(value=>recordValue(value)).find(v=>v?.jobId===j!.id);if(previous){if(artifact&&(previous.id!==artifact.versionId||previous.assetId!==artifact.assetId||previous.sha256!==artifact.info.sha256))throw Object.assign(Error('Generation result conflicts with completed artifact'),{code:'INVALID_OUTPUT_ARTIFACT'});services.saveJob(j!,{status:'succeeded',phase:'complete',versionId:previous.id,progress:100,error:null});return;}
      const asset={id:artifact?.assetId??randomUUID(),projectId:j!.projectId,name:generatedVideoAssetName(store.db,j!,String(property(j!.snapshot,'title'))),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'generation',id:j!.id}}:{relativePath}),url:null as string|null,provenance:j!.providerId==='mock'?'synthetic-mock':'generated',createdAt:now()};asset.url=`/media/${asset.id}`;put('assets',asset);
@@ -481,7 +485,8 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
           return markProjectOutputRegistered(projectOwner, published.publication, {signal});
         });
       } catch (error) {
-        try {await discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
+        try {await discardUnregisteredFatOutput(projectOwner, published.publication);}
+        catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
         throw error;
       }
     } else commit();
@@ -763,7 +768,15 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     if(isCancelledExport(latest)||latestStatus==='cancelled')return latest.assetId===null&&latest.url===null;
     if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return cancelled;}
     const audioCheck=floatExport&&!signal.aborted?(floatMeasurement?bindFloatTimelineMeasurement(e as never,floatMeasurement,now()):bindFloatTimelineFailure(e as never,error,now())):undefined;
-    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...safeError(error,'EXPORT_FAILED'),...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    const {code,message,retryable}=safeError(error,'EXPORT_FAILED');
+    const failure={code,message,retryable};
+    const deliveryFailure=code==='EXPORT_OUTPUT_NAME_EXHAUSTED'?'redesign.export.failure.nameExhausted'
+     :code==='OUTPUT_COMPANION_CONFLICT'?'redesign.export.failure.companionConflict':null;
+    if(deliveryFailure){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans',deliveryFailure);failure.retryable=false;}
+    const sourceChanged=e.mode==='timeline'&&e.purpose==='export'&&failure.code==='MANAGED_SOURCE_CHANGED'&&
+     isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)));
+    if(sourceChanged){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans','redesign.export.failure.sourceChanged');failure.retryable=false;}
+    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...failure,...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
     return !signal.aborted;
    };
    discardCompleted=tx(failExport);

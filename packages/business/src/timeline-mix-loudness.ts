@@ -1,4 +1,6 @@
 import {assertTimelineSpeedRenderable, isTimelineSpeedRenderError} from '../../contracts/src/timeline-speed-render.ts';
+import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {hasSampledTimelineReferences, prepareTimelineReferenceHashes} from './timeline-reference-prepare.ts';
 import {mediaLocatorFields, validAssetLocator} from './asset-reference-record.ts';
 import type {MediaLocator} from './asset-reference-record.ts';
@@ -325,7 +327,11 @@ export function createTimelineMixLoudnessServices(store: TimelineMixLoudnessStor
       let response: TimelineMixLoudnessResponse;
       try {
         const result = await observe(joined, signal); fence();
-        response = publish(input, initial, result, bytesHashed, pcmBytes);
+        // The operation budget includes lazy preparation. The report proves
+        // only the two full verification passes around the measurement.
+        const verificationBytes = preparedBytes > 0 && isSequenceProjectFormat(timelineStorageFormat(store.db, timelineStorageSchema(store.db)))
+          ? bytesHashed - preparedBytes : bytesHashed;
+        response = publish(input, initial, result, verificationBytes, pcmBytes);
         fence();
       } catch (error) {
         try {fence();} catch { /* Preserve the first causal fence failure. */ }

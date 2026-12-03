@@ -10,6 +10,10 @@ import {mioTable} from './agent/mio-table-layout.ts';
 import {isSqliteReadOnly, SQLITE_READONLY_DBMOVED} from './project-file/errors.ts';
 import {subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
 import type {BackgroundTaskKind, BackgroundTaskRef} from './background-task-events.ts';
+import {TIMELINE_RENDER_RESPONSE_BYTES} from '../../contracts/src/timeline-acknowledgement.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 
 export interface TaskProjection extends BackgroundTaskRef {
   readonly classification: 'running' | 'remote_unknown' | 'result_pending' | 'waiting_user' | 'terminal';
@@ -153,6 +157,17 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     }
     let value: TaskProjection;
     if (ref.kind === 'job' || ref.kind === 'export') {
+      // Historical limit refusals are terminal for recovery and leases. Their
+      // queued/running bytes and original request receipt remain untouched.
+      if(ref.kind==='export'&&row.mode==='timeline'&&['queued','running'].includes(state)&&isSequenceTimelineFormat(timelineRecordFormatOf(db))){
+        const raw=db.prepare("SELECT data FROM exports WHERE id=? AND projectId=? AND typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND ?")
+          .get(ref.taskId,store.projectId,TIMELINE_RENDER_RESPONSE_BYTES);
+        if(typeof raw?.data==='string'){
+          let record:unknown;
+          try{record=JSON.parse(raw.data);}catch{/* The ordinary invalid-task path remains authoritative. */}
+          if(retainedFormat5RenderLimit(db,record,{id:ref.taskId,projectId:store.projectId}))return result('terminal',false,'TIMELINE_LIMIT');
+        }
+      }
       if (state === 'succeeded' || state === 'failed') return result('terminal', false);
       if (state === 'cancelled') return ref.kind === 'job' && row.cancelScope === 'local_only' && (row.providerJobId || Number(row.submissionCount) > 0)
         ? result(row.phase === 'output_review_required' ? 'waiting_user' : 'remote_unknown', false, errorCode) : result('terminal', false);

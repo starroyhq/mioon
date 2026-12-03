@@ -2,13 +2,16 @@ import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
+import {format5RenderLimitRoundTrip, hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {projectOutputCompanionSchema} from '../packages/contracts/src/project-output-publication.ts';
 import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {createProjectFile, FORMAT5_PROJECT_SCHEMA_VERSION, openProjectStore} from '../packages/business/src/project-file/index.ts';
@@ -159,7 +162,7 @@ async function copyCase(server: Server, dataDir: string, root: string, volume: V
         {projectId: string; contentToken: string; phase: string; targetDirectory?: string | null; stageDirectory: string | null;
           stageIdentity: DiskIdentity | null; stageDirectoryIdentity: DiskIdentity | null};
       const schema = family === 'duplicate' ? oldSchemas.duplicate : oldSchemas.action;
-      assert.deepEqual(saved, Buffer.from(JSON.stringify(schema.parse(raw))), family + ' ' + boundary);
+      assert.deepEqual(saved, Buffer.from(JSON.stringify(archivedRecord(schema, raw, family + ' copy intent ' + boundary))), family + ' ' + boundary);
       const item: CopyCase = {...request, boundary, requestId, projectId: raw.projectId, contentToken: raw.contentToken, projectFile};
       if (volume === 'exFAT' && releaseTag === 'v0.5.0') {
         const candidate = existsSync(projectFile) ? projectFile : raw.stageDirectory && path.join(raw.stageDirectory, 'project.mioon');
@@ -510,11 +513,15 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
         }
         const input: ProjectOutputInput = {owner, assetId: artifact?.assetId ?? randomUUID(), publicationId: artifact?.publicationId ?? randomUUID(),
           targetKind: target, stageFile, mimeType: mime, sha256: owner.inputHash, sizeBytes: payload.length};
+        const ordinary = volume === 'APFS' && target !== 'exports';
         const seen: string[] = [];
-        const stop = currentPublications.setProjectOutputPublicationTestHooks(first, {forceCopy: true, fault(point, proof) {
+        const stop = currentPublications.setProjectOutputPublicationTestHooks(first, {forceCopy: true, fault(point, proof, workingFile) {
           if (point === 'after_intent' || point === 'after_target_identity' || point === 'after_final' || point === 'after_registered') {
-            readReleaseReceipt(ledger, proof.publicationId, receiptSchema);
+            readReleaseReceipt(ledger, proof.publicationId, receiptSchema, ordinary);
             seen.push(point);
+          }
+          if (point === 'after_target_create' && ordinary) {
+            assert.equal(workingFile, undefined, 'ordinary project volume writes directly to the reserved name');
           }
           if (state === 'intent' && point === 'after_intent' || state === 'copying' && point === 'after_target_identity') {
             throw Error('Synthetic release interruption at output ' + state);
@@ -530,6 +537,7 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
           }
           assert.ok(seen.includes('after_intent'));
           if (state !== 'intent') assert.ok(seen.includes('after_target_identity'));
+          if (state === 'prepared' || state === 'registered') assert.ok(seen.includes('after_final'));
           if (state === 'registered') assert.ok(seen.includes('after_registered'));
         } finally {stop();}
         cases.push({input, bytes: payload, state, ...(artifact ? {artifact} : {})});
@@ -644,13 +652,112 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
   } finally {releaseNew(); reopened.close();}
 }
 
-function readReleaseReceipt(ledger: string, id: string, schema: Schema): {proof: {relativePath: string}} {
+async function publicationFailureRoundTrip(release: Release, base: string): Promise<void> {
+  const prior = await release.load('packages/business/src/project-output-publication.ts') as PublicationApi;
+  const {openProjectStore: openOldProject} = await release.load('packages/business/src/project-file/index.ts') as
+    {openProjectStore: typeof openProjectStore};
+  const {registerProjectMediaStore: registerOldStore} = await release.load('packages/business/src/project-media-storage.ts') as
+    {registerProjectMediaStore: typeof registerProjectMediaStore};
+  const {projectOutputPublicationReceiptSchema: receiptSchema} =
+    await release.load('packages/contracts/src/project-output-publication.ts') as {projectOutputPublicationReceiptSchema: Schema};
+  const directory = path.join(base, 'publication-failures');
+  mkdirSync(directory);
+  const projectFile = path.join(directory, 'Failures.mioon');
+  createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const locate = () => ({localDir: path.join(directory, 'local'), cacheDir: path.join(directory, 'cache'),
+    tempDir: path.join(directory, 'temp')});
+  const open = {projectFile, locate};
+  const ledger = path.join(locate().tempDir, 'publications');
+  const inputs = new Map<'stage-identity' | 'attempt-limit', ProjectOutputInput>();
+  const occupied: string[] = [];
+  const payload = Buffer.concat([mp4HeaderFixture('Synthetic video'), Buffer.alloc(81_920, 0x23)]);
+  // These releases read the same receipt but still report the legacy code.
+  const priorAttemptLimitCode = ['v0.5.0', 'v0.5.1', 'v0.5.2'].includes(release.tag)
+    ? 'INVALID_MEDIA' : 'EXPORT_OUTPUT_NAME_EXHAUSTED';
+
+  const current = openProjectStore(open), unregister = registerProjectMediaStore(current);
+  try {
+    ensureProjectRow(current, {name: 'Publication failures', description: ''});
+    for (const failure of ['stage-identity', 'attempt-limit'] as const) {
+      const owner = {kind: 'export' as const, id: randomUUID(), requestId: randomUUID(), inputHash: digest(payload)};
+      const stageFile = createOutputArtifactStage(current, owner, 'export');
+      writeFileSync(stageFile, payload, {mode: 0o600, flag: 'wx'});
+      const input: ProjectOutputInput = {owner, stageFile, targetKind: 'exports', mimeType: 'video/mp4',
+        sha256: owner.inputHash, sizeBytes: payload.length, publicationId: randomUUID(), assetId: randomUUID()};
+      inputs.set(failure, input);
+      const stop = currentPublications.setProjectOutputPublicationTestHooks(current, {fault(point, proof) {
+        if (point !== 'after_intent') return;
+        if (failure === 'stage-identity') throw Error('Synthetic stage interruption');
+        assert.match(proof.relativePath, /-1\.mp4$/u);
+        for (let attempt = 1; attempt <= 16; attempt++) {
+          const target = path.join(directory, proof.relativePath.replace(/-1\.mp4$/u, '-' + attempt + '.mp4'));
+          writeFileSync(target, foreignContents, {flag: 'wx'});
+          occupied.push(target);
+        }
+      }});
+      try {
+        if (failure === 'stage-identity') {
+          await assert.rejects(currentPublications.publishProjectOutput(current, input), /Synthetic stage interruption/u);
+          unlinkSync(stageFile);
+        } else {
+          await assert.rejects(currentPublications.publishProjectOutput(current, input),
+            {code: 'EXPORT_OUTPUT_NAME_EXHAUSTED', details: {publicationFailure: failure}});
+        }
+      } finally {stop();}
+      if (failure === 'stage-identity') {
+        await assert.rejects(currentPublications.publishProjectOutput(current, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        const raw = readFileSync(path.join(ledger, input.publicationId! + '.json'));
+        const extra = readFileSync(path.join(current.tempDir, 'publication-recovery-v1', input.publicationId! + '.json'), 'utf8');
+        assert.ok((JSON.parse(extra) as {records: {digest: string; failure?: string}[]}).records.some(
+          record => record.digest === digest(raw) && record.failure === failure), 'failure sidecar is bound to the released receipt');
+      }
+      readReleaseReceipt(ledger, input.publicationId!, receiptSchema);
+      assert.equal(current.get('assets', input.assetId), null);
+    }
+  } finally {unregister(); current.close();}
+
+  for (const [openStore, register, publisher, attemptLimitCode] of [
+    [openOldProject, registerOldStore, prior, priorAttemptLimitCode],
+    [openProjectStore, registerProjectMediaStore, currentPublications, 'EXPORT_OUTPUT_NAME_EXHAUSTED'],
+  ] as const) {
+    const store = openStore(open), unregisterStore = register(store);
+    try {
+      for (const [failure, input] of inputs) {
+        const before = readFileSync(path.join(ledger, input.publicationId! + '.json'));
+        const code = failure === 'attempt-limit' ? attemptLimitCode : 'INVALID_MEDIA';
+        await assert.rejects(publisher.publishProjectOutput(store, input), {code, details: {publicationFailure: failure}});
+        assert.equal(store.get('assets', input.assetId), null);
+        assert.deepEqual(readFileSync(path.join(ledger, input.publicationId! + '.json')), before, failure + ' replay receipt');
+      }
+      for (const target of occupied) assert.equal(readFileSync(target, 'utf8'), foreignContents);
+    } finally {unregisterStore(); store.close();}
+  }
+}
+
+function archivedRecord(schema: Schema, value: unknown, label: string): unknown {
+  try {return schema.parse(value);}
+  catch (error) {
+    const {issues} = error as {issues?: {path: (string | number)[]; keys?: string[]; code: string}[]};
+    const fields = issues?.flatMap(({path: keys, keys: unexpected, code}) => unexpected?.length
+      ? unexpected.map(key => [...keys, key].join('.'))
+      : [(keys.join('.') || '(whole record)') + ' (' + code + ')']);
+    throw Error('previous release rejected ' + label + (fields?.length ? ': ' + fields.join(', ') : ''), {cause: error});
+  }
+}
+
+function readReleaseReceipt(ledger: string, id: string, schema: Schema, ordinaryWrite = false): {proof: {relativePath: string}} {
   const raw = readFileSync(path.join(ledger, id + '.json'), 'utf8');
-  const content = schema.parse(JSON.parse(raw)) as {proof: {relativePath: string}; finalStats?: unknown};
+  const parsed = JSON.parse(raw) as {proof?: {owner?: {kind?: string}}; phase?: string};
+  const content = archivedRecord(schema, parsed, 'publication receipt ' + parsed.proof?.owner?.kind + '/' + parsed.phase) as
+    {proof: {relativePath: string}; phase: string; finalStats?: unknown};
   const {finalStats, ...base} = content;
   // The released writer appends finalStats the first time it verifies an
   // output. Once it reads back a receipt, the schema supplies the key order.
-  assert.ok(raw === JSON.stringify(content) || raw === JSON.stringify({...base, finalStats}), 'released receipt byte shape');
+  const schemaOrder = JSON.stringify(content), firstWriteOrder = JSON.stringify({...base, finalStats});
+  if (ordinaryWrite) {
+    assert.equal(Object.hasOwn(content, 'privateCopy'), false);
+    assert.equal(raw, content.phase === 'registered' ? schemaOrder : firstWriteOrder, 'released ordinary receipt bytes');
+  } else assert.ok(raw === schemaOrder || raw === firstWriteOrder, 'released receipt byte shape');
   return content;
 }
 
@@ -681,5 +788,126 @@ test('persisted projects and publications survive a round trip through the last 
     mkdirSync(projects, {recursive: true});
     await copyRoundTrip(sub, release, base, projects, volume);
     await publicationRoundTrip(sub, release, base, path.join(projects, 'media-project'), volume);
+  });
+});
+
+test('private AppleDouble proof on exFAT survives both published project readers', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Requires a macOS exFAT disk image' : false,
+}, async t => {
+  const volume = await projectWriteVolumeFixture(t, 'exFAT');
+  if (!volume) return;
+  const projectFile = path.join(volume.mount, 'Companion.mioon');
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const options = {projectFile, locate: () => ({
+    localDir: path.join(volume.root, 'local'), cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'publication-temp'),
+  })};
+  const store = openProjectStore(options), unregister = registerProjectMediaStore(store);
+  const stageFile = path.join(store.tempDir, 'companion.png');
+  const publicationId = randomUUID(), assetId = randomUUID();
+  const input: ProjectOutputInput = {assetId, publicationId, targetKind: 'generated', mimeType: 'image/png', stageFile,
+    sizeBytes: bytes.length, sha256: digest(bytes), owner: {kind: 'image', id: randomUUID(), requestId: randomUUID(), inputHash: digest(bytes)}};
+  let companion = '', output!: PublishedProjectOutput;
+  try {
+    ensureProjectRow(store, {name: 'Companion downgrade'});
+    writeFileSync(stageFile, bytes, {mode: 0o600});
+    const stop = currentPublications.setProjectOutputPublicationTestHooks(store, {fault(point, proof, workingFile) {
+      if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+      if (point === 'after_visible_create') companion = path.join(volume.mount, path.dirname(proof.relativePath), '._' + path.basename(proof.relativePath));
+    }});
+    try {output = await currentPublications.publishProjectOutput(store, input);} finally {stop();}
+  } finally {unregister();store.close();}
+  assert.ok(companion);
+  const temp = options.locate().tempDir, ledger = path.join(temp, 'publications');
+  const journal = path.join(temp, 'publication-companion-v1', publicationId + '.json');
+  const journalBytes = readFileSync(journal);
+  const proof = projectOutputCompanionSchema.parse(JSON.parse(journalBytes.toString()));
+  const {dev, ino, birthtimeNs} = lstatSync(companion, {bigint: true});
+  const companionBytes = readFileSync(companion);
+  assert.deepEqual(proof.companion, {
+    stamp: [dev, ino, birthtimeNs].join(':'),
+    size: companionBytes.length, sha256: digest(companionBytes),
+  });
+  const sourceBytes = readFileSync(path.join(ledger, publicationId + '.json'));
+  for (const tag of ['v0.5.0', 'v0.5.1'] as const) await t.test(tag, async () => {
+    const root = path.join(volume.root, tag);
+    mkdirSync(root);
+    const release = prepareDowngradeRelease(root, tag);
+    const {openProjectStore: openOld} = await release.load('packages/business/src/project-file/index.ts') as {openProjectStore: typeof openProjectStore};
+    const {registerProjectMediaStore: registerOld} = await release.load('packages/business/src/project-media-storage.ts') as
+      {registerProjectMediaStore: typeof registerProjectMediaStore};
+    const {projectOutputPublicationReceiptSchema: oldReceipt} = await release.load('packages/contracts/src/project-output-publication.ts') as
+      {projectOutputPublicationReceiptSchema: Schema};
+    const publisher = await release.load('packages/business/src/project-output-publication.ts') as PublicationApi;
+    const old = openOld(options), close = registerOld(old);
+    try {
+      assert.equal(old.projectId, projectId);
+      assert.ok(old.get('projects', projectId));
+      assert.deepEqual(readReleaseReceipt(ledger, publicationId, oldReceipt).proof, output.publication);
+      assert.deepEqual(await publisher.readPublishedProjectOutput(old, input, {maxBytes: bytes.length}), bytes);
+    } finally {close();old.close();}
+    assert.deepEqual(readFileSync(journal), journalBytes);
+    assert.deepEqual(readFileSync(path.join(ledger, publicationId + '.json')), sourceBytes);
+  });
+
+  rewriteAppleDoubleFixture(companion);
+  const changed = readFileSync(companion), file = path.join(volume.mount, output.relativePath);
+  const reopened = openProjectStore(options), release = registerProjectMediaStore(reopened);
+  try {
+    await assert.rejects(currentPublications.discardUnregisteredFatOutput(reopened, output.publication), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    await assert.rejects(currentPublications.publishProjectOutput(reopened, input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    assert.equal(reopened.get('assets', assetId), null);
+    assert.deepEqual(readFileSync(file), bytes);
+    assert.deepEqual(readFileSync(companion), changed);
+    assert.deepEqual(readFileSync(path.join(ledger, publicationId + '.json')), sourceBytes);
+    assert.equal(projectOutputCompanionSchema.parse(JSON.parse(readFileSync(journal, 'utf8'))).companion, 'blocked');
+  } finally {release();reopened.close();}
+});
+
+test('the last stable release reads failed publication records', {
+  timeout: 90_000, skip: process.platform === 'win32' ? 'Uses native publication fixtures' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-publication-failure-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  await publicationFailureRoundTrip(prepareDowngradeRelease(root), root);
+});
+
+test('the last stable release reads current hosted task records', {
+  timeout: 4 * 60_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-task-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const release = prepareDowngradeRelease(root);
+  t.diagnostic('Previous stable release ' + release.tag + ' ' + release.revision);
+  await hostRecordRoundTrip(t, release, root);
+});
+
+test('a ranged export with a black tail survives a round trip through the last stable release', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-range-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const release = prepareDowngradeRelease(root);
+  await rangeRecordRoundTrip(t, release, root);
+});
+
+test('format-5 render limits preserve released readers and recover historical oversized rows', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-render-limit-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  await format5RenderLimitRoundTrip(t, prepareDowngradeRelease(root), root);
+});
+
+test('ordinary APFS publications survive round trips through released v0.5.0 and v0.5.1', {
+  timeout: 3 * 60_000, skip: process.platform !== 'darwin' ? 'Requires the ordinary macOS APFS publication route' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-ordinary-release-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  for (const tag of ['v0.5.0', 'v0.5.1']) await t.test(tag, async sub => {
+    const base = path.join(root, tag);
+    mkdirSync(base);
+    const release = prepareDowngradeRelease(base, tag);
+    sub.diagnostic('Released source ' + release.tag + ' ' + release.revision);
+    await publicationRoundTrip(sub, release, base, path.join(base, 'media-project'), 'APFS');
   });
 });

@@ -17,7 +17,7 @@ export { IMAGE_FIXED_OPTIONS, IMAGE_MODELS };
 const PREFIX = 'mioon.image-intent.v1:';
 const ACTIVE: ReadonlySet<string> = new Set(['queued', 'dispatching', 'receiving', 'persisting']);
 const CANCELABLE: ReadonlySet<string> = new Set(['queued', 'interrupted_before_dispatch']);
-const REJECTION_CODES: ReadonlySet<string> = new Set(['IMAGE_LIVE_DISABLED', 'GENERATION_SERVICE_UNAVAILABLE', 'IMAGE_CAPACITY', 'IMAGE_QUEUE_FULL', 'IMAGE_GROUP_BUSY', 'IMAGE_REVISION_CONFLICT', 'IMAGE_STATE_CONFLICT', 'IMAGE_RESULT_INVALID', IMAGE_OUTPUT_RECOVERY_FAILED]);
+const REJECTION_CODES: ReadonlySet<string> = new Set(['IMAGE_LIVE_DISABLED', 'GENERATION_SERVICE_UNAVAILABLE', 'IMAGE_CAPACITY', 'IMAGE_QUEUE_FULL', 'IMAGE_GROUP_BUSY', 'IMAGE_REVISION_CONFLICT', 'IMAGE_STATE_CONFLICT', 'IMAGE_RESULT_INVALID', IMAGE_OUTPUT_RECOVERY_FAILED, 'OUTPUT_COMPANION_CONFLICT']);
 const record = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const failureCode = (error: unknown): string | undefined => record(error) && typeof error.code === 'string' ? error.code : undefined;
 const copy = <T>(value: T): T => structuredClone(value);
@@ -197,7 +197,7 @@ export function imageTaskConnectionMessage(task: ImageTaskView | null | undefine
   if (task?.providerId !== 'openai-compatible' || task.state !== 'failed' || task.dispatched !== false || !Object.hasOwn(customPreDispatchMessages, task.errorCode ?? '')) return '';
   return `${customPreDispatchMessages[task.errorCode ?? '']}本次未发送生成 POST；任何新请求都需要重新明确批准，不会自动重试。`;
 }
-const rejectionMessages: Record<string, string> = { [IMAGE_OUTPUT_RECOVERY_FAILED]: renderMessage('zh-Hans', localizedMessage('image.state.outputRecoveryFailed')), IMAGE_SOURCE_INVALID: '源图未通过后端核验，本次未被接受。支持当前项目的完整 PNG、JPEG 或 WebP，小于 50 MB，每边最多 4096 像素；PNG 须不透明、8 位、非交错。', IMAGE_LIVE_DISABLED: renderMessage('zh-Hans', localizedMessage('image.state.liveDisabled')), GENERATION_SERVICE_UNAVAILABLE: renderMessage('zh-Hans', localizedMessage('image.state.liveDisabled')), IMAGE_GROUP_BUSY: '此组有未结束或结果未知的任务，本次未被接受。请查看原任务。', IMAGE_REVISION_CONFLICT: '图像组或任务的状态已变化，本次未被接受。请重新读取并明确选择目标。', IMAGE_QUEUE_FULL: '本地图像队列已满，本次未被接受。草稿保留，可稍后明确提交。', IMAGE_CAPACITY: '本地图像记录容量已满，本次未被接受。草稿保留。', IMAGE_STATE_CONFLICT: '当前任务或图像组不允许此操作，本次未被接受。请重新读取。', IMAGE_RESULT_INVALID: '未找到可完整核验的本地结果，本次恢复未被接受。原任务保留，不会重新生成。' };
+const rejectionMessages: Record<string, string> = { OUTPUT_COMPANION_CONFLICT: renderMessage('zh-Hans', localizedMessage('image.state.outputCompanionConflict')), [IMAGE_OUTPUT_RECOVERY_FAILED]: renderMessage('zh-Hans', localizedMessage('image.state.outputRecoveryFailed')), IMAGE_SOURCE_INVALID: '源图未通过后端核验，本次未被接受。支持当前项目的完整 PNG、JPEG 或 WebP，小于 50 MB，每边最多 4096 像素；PNG 须不透明、8 位、非交错。', IMAGE_LIVE_DISABLED: renderMessage('zh-Hans', localizedMessage('image.state.liveDisabled')), GENERATION_SERVICE_UNAVAILABLE: renderMessage('zh-Hans', localizedMessage('image.state.liveDisabled')), IMAGE_GROUP_BUSY: '此组有未结束或结果未知的任务，本次未被接受。请查看原任务。', IMAGE_REVISION_CONFLICT: '图像组或任务的状态已变化，本次未被接受。请重新读取并明确选择目标。', IMAGE_QUEUE_FULL: '本地图像队列已满，本次未被接受。草稿保留，可稍后明确提交。', IMAGE_CAPACITY: '本地图像记录容量已满，本次未被接受。草稿保留。', IMAGE_STATE_CONFLICT: '当前任务或图像组不允许此操作，本次未被接受。请重新读取。', IMAGE_RESULT_INVALID: '未找到可完整核验的本地结果，本次恢复未被接受。原任务保留，不会重新生成。' };
 const rejectionMessage = (code: string): string => Object.hasOwn(rejectionMessages, code) ? rejectionMessages[code] : '请求未被接受，草稿保留。请重新读取并核对后再提交。';
 export function imageInputIssue(draft: ImageDraft): string {
   if (!draft.name.trim()) return '请填写图像名称。';
@@ -815,7 +815,9 @@ export const imageTaskLabelDescriptor = (state: string): DisplayMessage => Objec
 
 const taskMessageDescriptors: Record<string, DisplayMessage> = { interrupted_before_dispatch: localizedMessage('image.state.interruptedDisclosure'), outcome_unknown: localizedMessage('image.state.unknownDisclosure'), local_result_error: localizedMessage('image.state.localRecoveryDisclosure'), cancelled_before_dispatch: localizedMessage('image.state.cancellationConfirmed'), failed: localizedMessage('image.state.requestEnded') };
 export const imageTaskMessageDescriptor = (state: string, errorCode?: string | null): DisplayMessage | null =>
-  state === 'failed' && errorCode === IMAGE_OUTPUT_RECOVERY_FAILED
+  state === 'failed' && errorCode === 'OUTPUT_COMPANION_CONFLICT'
+    ? localizedMessage('image.state.outputCompanionConflict')
+    : state === 'failed' && errorCode === IMAGE_OUTPUT_RECOVERY_FAILED
     ? localizedMessage('image.state.outputRecoveryFailed')
     : Object.hasOwn(taskMessageDescriptors, state) ? taskMessageDescriptors[state] : null;
 
@@ -829,7 +831,7 @@ const customPreDispatchDescriptors: Record<string, DisplayMessage> = Object.free
   IMAGE_SETTINGS_DISABLED: localizedMessage('image.state.customDisabled'),
 } as Record<string, DisplayMessage>);
 
-const rejectionDescriptors: Record<string, DisplayMessage> = { [IMAGE_OUTPUT_RECOVERY_FAILED]: localizedMessage('image.state.outputRecoveryFailed'), IMAGE_SOURCE_INVALID: localizedMessage('image.state.sourceRejected'), IMAGE_LIVE_DISABLED: localizedMessage('image.state.liveDisabled'), GENERATION_SERVICE_UNAVAILABLE: localizedMessage('image.state.liveDisabled'), IMAGE_GROUP_BUSY: localizedMessage('image.state.groupBusy'), IMAGE_REVISION_CONFLICT: localizedMessage('image.state.revisionConflict'), IMAGE_QUEUE_FULL: localizedMessage('image.state.queueFull'), IMAGE_CAPACITY: localizedMessage('image.state.capacityReached'), IMAGE_STATE_CONFLICT: localizedMessage('image.state.stateConflict'), IMAGE_RESULT_INVALID: localizedMessage('image.state.invalidLocalResult') };
+const rejectionDescriptors: Record<string, DisplayMessage> = { OUTPUT_COMPANION_CONFLICT: localizedMessage('image.state.outputCompanionConflict'), [IMAGE_OUTPUT_RECOVERY_FAILED]: localizedMessage('image.state.outputRecoveryFailed'), IMAGE_SOURCE_INVALID: localizedMessage('image.state.sourceRejected'), IMAGE_LIVE_DISABLED: localizedMessage('image.state.liveDisabled'), GENERATION_SERVICE_UNAVAILABLE: localizedMessage('image.state.liveDisabled'), IMAGE_GROUP_BUSY: localizedMessage('image.state.groupBusy'), IMAGE_REVISION_CONFLICT: localizedMessage('image.state.revisionConflict'), IMAGE_QUEUE_FULL: localizedMessage('image.state.queueFull'), IMAGE_CAPACITY: localizedMessage('image.state.capacityReached'), IMAGE_STATE_CONFLICT: localizedMessage('image.state.stateConflict'), IMAGE_RESULT_INVALID: localizedMessage('image.state.invalidLocalResult') };
 const rejectionDescriptor = (code: string): DisplayMessage => Object.hasOwn(rejectionDescriptors, code) ? rejectionDescriptors[code] : localizedMessage('image.state.notAcceptedFallback');
 
 export function imageInputIssueDescriptor(draft: ImageDraft): DisplayMessage | null {
