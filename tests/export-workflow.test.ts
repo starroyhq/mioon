@@ -163,7 +163,13 @@ test('changed export source directs the desktop user to relink or import again',
   assert.equal(reason, '导出素材文件已更改。请重新链接或重新导入素材，再导出。');
 });
 test('failed and cancelled exports return to step one for an explicit new check and confirmation',()=>{
- for (const code of ['INVALID_MEDIA','EXPORT_CANCELLED']) {
+ const reasons = {
+  INVALID_MEDIA: /没有完成/,
+  EXPORT_CANCELLED: /已取消/,
+  EXPORT_OUTPUT_NAME_EXHAUSTED: /^多次尝试保存时文件名都被占用。$/,
+  OUTPUT_COMPANION_CONFLICT: /保存位置已有同名文件的附加信息/,
+ };
+ for (const [code, expected] of Object.entries(reasons)) {
   let record:ExportWorkflowRecord|null={id:'first-export',projectId:PROJECT,status:'failed',error:{code,retryable:code==='INVALID_MEDIA'}};
   let reviewVersion=0;
   const calls:string[]=[];
@@ -176,7 +182,7 @@ test('failed and cancelled exports return to step one for an explicit new check 
   let tree=h.render();
   assert.equal(find(tree,'export-workflow').props['data-step'],4);
   const reason=find(tree,'export-failure-reason').props.children as string;
-  assert.match(reason, code==='EXPORT_CANCELLED' ? /已取消/ : /没有完成/);
+  assert.match(reason, expected);
   assert.doesNotMatch(reason, new RegExp(code));
   const retry=find(tree,'export-workflow-reexport');
   assert.ok(retry,'a terminal failure must offer a direct way to start another export');

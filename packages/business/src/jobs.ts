@@ -48,7 +48,7 @@ import {isSeedance25Binding} from '../../contracts/src/seedance-video.ts';
 import {markGenerationPreflightFailure,isGenerationPreflightFailure,currentGenerationClaim,readGenerationLinkedJob} from './generation-inputs.ts';
 import {adoptFormat5GeneratedVersionInside} from './format5-sequence-sync.ts';
 import {assertMediaTerminated,awaitProvider,boundedShutdown,checkpoint} from './operation-lifecycle.ts';
-import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
 import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,discardCompletedExportArtifact,sealOutputArtifactStage,generationArtifactBinding,LOCAL_GENERATION_RECOVERY_PHASE} from './output-artifact-storage.ts';
 import type {OutputArtifact} from '../../contracts/src/output-artifact.ts';
 import {exportOutputArtifactIdentity} from '../../contracts/src/output-artifact.ts';
@@ -461,7 +461,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     }
     if(projectOwner&&!artifact)artifact=writeOutputArtifact(projectOwner,{owner,kind:'generation',sourceIdentity,stageFile:part,info},checkOutput);
     hasSealedArtifact=artifact!==null;
-    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput}):null;
+    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput,retryGenerationNames:localRecovery}):null;
     const publishedReference=published?(({relativePath:_path,...locator})=>locator)(published):null;
     const commit = () => tx(()=>{if(projectOwner){checkOutput();if(published)assertPublishedProjectOutput(projectOwner,published.publication);}const previous=list('versions',j!.projectId).map(value=>recordValue(value)).find(v=>v?.jobId===j!.id);if(previous){if(artifact&&(previous.id!==artifact.versionId||previous.assetId!==artifact.assetId||previous.sha256!==artifact.info.sha256))throw Object.assign(Error('Generation result conflicts with completed artifact'),{code:'INVALID_OUTPUT_ARTIFACT'});services.saveJob(j!,{status:'succeeded',phase:'complete',versionId:previous.id,progress:100,error:null});return;}
      const asset={id:artifact?.assetId??randomUUID(),projectId:j!.projectId,name:generatedVideoAssetName(store.db,j!,String(property(j!.snapshot,'title'))),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'generation',id:j!.id}}:{relativePath}),url:null as string|null,provenance:j!.providerId==='mock'?'synthetic-mock':'generated',createdAt:now()};asset.url=`/media/${asset.id}`;put('assets',asset);
@@ -485,7 +485,8 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
           return markProjectOutputRegistered(projectOwner, published.publication, {signal});
         });
       } catch (error) {
-        try {await discardUnregisteredFatOutput(projectOwner, published.publication);} catch {/* A lost owner cannot authorize cleanup. */}
+        try {await discardUnregisteredFatOutput(projectOwner, published.publication);}
+        catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
         throw error;
       }
     } else commit();
@@ -766,7 +767,11 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     if(isCancelledExport(latest)||latestStatus==='cancelled')return latest.assetId===null&&latest.url===null;
     if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return cancelled;}
     const audioCheck=floatExport&&!signal.aborted?(floatMeasurement?bindFloatTimelineMeasurement(e as never,floatMeasurement,now()):bindFloatTimelineFailure(e as never,error,now())):undefined;
-    const failure=safeError(error,'EXPORT_FAILED');
+    const {code,message,retryable}=safeError(error,'EXPORT_FAILED');
+    const failure={code,message,retryable};
+    const deliveryFailure=code==='EXPORT_OUTPUT_NAME_EXHAUSTED'?'redesign.export.failure.nameExhausted'
+     :code==='OUTPUT_COMPANION_CONFLICT'?'redesign.export.failure.companionConflict':null;
+    if(deliveryFailure){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans',deliveryFailure);failure.retryable=false;}
     const sourceChanged=e.mode==='timeline'&&e.purpose==='export'&&failure.code==='MANAGED_SOURCE_CHANGED'&&
      timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
     if(sourceChanged){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans','redesign.export.failure.sourceChanged');failure.retryable=false;}

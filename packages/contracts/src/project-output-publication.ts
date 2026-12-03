@@ -46,5 +46,18 @@ export const projectOutputRecoverySidecarSchema = z.object({
   records:z.array(z.object({digest:z.string().regex(/^[0-9a-f]{64}$/u),...publicationRecoveryFields}).strict()).max(2),
 }).strict().refine(({records}) => new Set(records.map(record => record.digest)).size === records.length, 'Duplicate publication receipt digest');
 export type ProjectOutputPublicationReceipt = z.infer<typeof projectOutputPublicationReceiptSchema>;
+
+/** Independent local record. Older readers require the original receipt and
+ * recovery sidecar to have their exact published shapes. */
+export const projectOutputCompanionSchema = z.object({
+  version: z.literal(1), attempt: z.number().int().min(1).max(16),
+  relativePath: z.string().min(1).max(1024), targetIdentity: identitySchema,
+  companion: z.union([z.literal('blocked'), z.object({
+    stamp: z.string().regex(/^-?\d+:-?\d+:-?\d+$/u).max(123),
+    size: z.number().int().min(8).max(64 * 1024),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  }).strict()]),
+}).strict();
+
 export const projectOutputPublicationIndexSchema=z.object({version:z.literal(1),projectId:projectIdSchema,assetId:projectIdSchema,owner:projectOutputOwnerSchema,publicationId:projectIdSchema}).strict();
 export type ProjectOutputPublicationIndex=z.infer<typeof projectOutputPublicationIndexSchema>;
