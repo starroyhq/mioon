@@ -10,10 +10,14 @@ import {timelineStorageFormat,timelineStorageSchema,readTimelineStorage} from '.
 import {isTimelineMutationResponseFor} from './timeline-record-format.ts';
 import {bumpFormat5ContentStampInside,deleteFormat5TimelineInside} from './project-file/format5-timeline.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {assertTimelineAudioRoleWorkspace as legacyAssertAudioRoleWorkspace,usesTimelineFrameTransaction} from './store-capabilities.ts';
 import {createTimelineLoudnessTransactions} from './timeline-loudness-transactions.ts';
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {freezeFormat5RenderSnapshot} from './format5-timeline-render.ts';
+import {assertFormat5RenderRecordReadable,timelineLimitError} from './timeline-format5-render-limits.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {sequenceExportBindingHash} from './timeline-preflight.ts';
 import {createAgentTimelineMoveBoundary, createAgentTimelineGainBoundary} from './agent/timeline-edit-domain.ts';
 import {createSubtitleMutations} from './timeline-subtitles.ts';
@@ -212,7 +216,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
  // The trusted host opens the actual project format. No RPC input can opt a
  // format-3 project into writing the new geometry.
  const format4=()=>usesTimelineFrameTransaction(db);
- const format5Store=()=>isProjectStore(store)&&timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+ const format5Store=()=>isProjectStore(store)&&isSequenceTimelineFormat(timelineRecordFormatOf(store.db));
  function find(projectId: string): TimelineRecord|null{
   const snapshot=readTimelineStorage(db,projectId);
   if(!snapshot)return null;
@@ -442,6 +446,8 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    if(previous){
     if(previous.requestHash!==requestHash)throw new AppError('IDEMPOTENCY_CONFLICT','同一时间线请求 ID 已用于不同内容',409,{requestId:input.requestId});
     const accepted=JSON.parse(String(previous.response));
+    const retainedLimit=retainedFormat5RenderLimit(db,accepted,{projectId:input.projectId,requestId:input.requestId,input});
+    if(retainedLimit)throw timelineLimitError(retainedLimit);
     // The admission receipt stays immutable for desktop intent recovery.
     // Exact replay can also surface this job's terminal source refusal.
     if(input.purpose==='export'&&input.preflightSnapshotHash!==undefined){
@@ -462,7 +468,8 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
     {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};
    let frozen: unknown;
-   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input);}
+   const proof={projectId:input.projectId,requestId:input.requestId};
+   try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input,{assertRenderLimits:true,proof});}
    catch(error) {
     state.callbackFailed=true;
     if(input.preflightSnapshotHash!==undefined&&error instanceof AppError&&
@@ -474,6 +481,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const result={id:randomUUID(),projectId:input.projectId,requestId:input.requestId,mode:'timeline',purpose:input.purpose,
      timelineRevision:(frozen as {timeline:{revision:number}}).timeline.revision,snapshot:frozen,status:'queued',
      assetId:null,url:null,error:null,createdAt,updatedAt:createdAt};
+   assertFormat5RenderRecordReadable(result,input,proof,timelineRecordFormatOf(db));
    state.writesStarted=true;
    put('exports',result);
    recordOutputLocale(db,result.id,requestHash,outputLocale);

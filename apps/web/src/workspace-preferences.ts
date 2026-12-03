@@ -1,5 +1,6 @@
 import { preferenceCacheIdentity } from './last-project-navigation.ts';
 import { defaultWorkspaceState, normalizeWorkspaceState, readStoredWorkspaceState, writeWorkspaceState } from './workspace-state.ts';
+import {LEGACY_TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
 import type { WorkspaceState, WorkspaceStorage } from './workspace-state.ts';
 
 export type WorkspacePreferencesError=Error&{code: string; transient?: boolean}
@@ -71,6 +72,8 @@ const errorMessage=(error: unknown): string|undefined=>typeof property(error,'me
 const uuid = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
 export function durableWorkspaceState(value: unknown): WorkspaceState {
   const state = normalizeWorkspaceState(value);
+  // The shared application database is also read by released versions.
+  state.editing.playhead = Math.min(state.editing.playhead, LEGACY_TIMELINE_LIMITS.maxFrames);
   for (const key of ['selectedId', 'selectedEdgeId', 'highlightedVersionId'] as const) {
     const canvas=state.canvas as unknown as Record<string,string|null>;
     if (!uuid.test(canvas[key] || '')) canvas[key] = null;

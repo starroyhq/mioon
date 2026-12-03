@@ -19,7 +19,7 @@ import {readTimelineLoudnessApplyEnvelope,TIMELINE_LOUDNESS_APPLY_CLIENT_MS} fro
 import {isAudioPreviewPlan} from '@mioon/contracts/timeline-audio-preview';
 import {isContinuousAudioPlan} from '@mioon/contracts/timeline-audio-continuous';
 import {isTimelineExportFloatReadResponse} from '@mioon/contracts/timeline-export-float';
-import {FORMAT5_TIMELINE_FORMAT, isTimelineRenderRecord} from '@mioon/contracts';
+import {FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT, isTimelineRenderRecord} from '@mioon/contracts';
 import {isImageReviewResponse,isImageReviewPreparationResponse,isImageReviewListResponse} from '@mioon/contracts';
 import {setTimeout as pause} from 'node:timers/promises';
 import {createHash} from 'node:crypto';
@@ -438,8 +438,10 @@ export function createClient(clientOptions: ClientOptions = {}): Client {
     const result = (envelope as {data?: unknown}).data;
     // The mounted project host supplies the format in the same response. The
     // frozen export payload is shared across formats and cannot identify it.
-    const renderFormat = (operation === 'timeline.render' || operation === 'export.get') &&
-      headers?.get('X-Mioon-Project-Format') === String(FORMAT5_TIMELINE_FORMAT) ? {format: FORMAT5_TIMELINE_FORMAT} : undefined;
+    const formatHeader = operation === 'timeline.render' || operation === 'export.get' ?
+      headers?.get('X-Mioon-Project-Format') : undefined;
+    const format = [FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT].find(value => String(value) === formatHeader);
+    const renderFormat = format === undefined ? undefined : {format};
     if (isCanvasEditingOperation(operation)) {
       const decoded = canvasEditingResponses[operation].safeParse(result);
       if (!decoded.success || 'projectId' in decoded.data && decoded.data.projectId !== parsed.projectId) {

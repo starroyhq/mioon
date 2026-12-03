@@ -43,10 +43,20 @@ function linkDependencies(source: string): void {
   visit('apps/server');
 }
 
+function previousStableTag(): string {
+  const gitTags = (args: string[]): string[] => execFileSync('git', ['-C', repository, 'tag', ...args],
+    {encoding: 'utf8', env: testEnv()}).trim().split('\n');
+  // Long-lived PR branches can receive releases through a merge's other
+  // parent. A build at the release tag itself must still test its predecessor.
+  const current = new Set(gitTags(['--points-at', 'HEAD']));
+  const previous = gitTags(['--merged', 'HEAD', '--sort=-version:refname'])
+    .find(tag => /^v\d+\.\d+\.\d+$/u.test(tag) && !current.has(tag));
+  assert.ok(previous, 'No previous stable tag is reachable from this checkout');
+  return previous;
+}
+
 export function prepareDowngradeRelease(root: string, releaseTag?: string) {
-  // A release-ref build must exercise its predecessor even if HEAD is tagged.
-  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
-    '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
+  const tag = releaseTag ?? previousStableTag();
   assert.match(tag, /^v\d+\.\d+\.\d+$/u);
   const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();
   const source = path.join(root, 'release'), archive = path.join(root, 'release.tar');

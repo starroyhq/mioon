@@ -1,11 +1,11 @@
-import {TIMELINE_LIMITS} from './timeline-limits.ts';
 import {z} from 'zod';
+import {FORMAT5_LIMITS, TIMELINE_LIMITS} from './timeline-limits.ts';
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value: object, key: PropertyKey): boolean => Object.hasOwn(value, key);
-const duration = (value: unknown): value is number =>
-  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= TIMELINE_LIMITS.maxFrames;
+const duration = (value: unknown, maximum: number = TIMELINE_LIMITS.maxFrames): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
 function invalid(): never {
   throw Object.assign(new Error('Invalid frozen timeline export range'), {code: 'INVALID_TIMELINE_SNAPSHOT'});
 }
@@ -33,9 +33,11 @@ export function timelineExportRangeFields(value: unknown): TimelineExportRangeIn
   return own(value, 'exportRange') ? {exportRange: timelineExportRangeSchema.parse(value.exportRange)} : {};
 }
 
-export function isTimelineExportRangeWithinDuration(value: unknown, durationFrames: unknown): boolean {
+export function isTimelineExportRangeWithinDuration(value: unknown, durationFrames: unknown, retainedFormat5Render = false): boolean {
   if (!isTimelineExportRangeInput(value)) return false;
-  return !own(value, 'exportRange') || duration(durationFrames) && value.exportRange!.endFrame <= durationFrames;
+  return !own(value, 'exportRange') ||
+    duration(durationFrames, retainedFormat5Render ? FORMAT5_LIMITS.durationFrames : TIMELINE_LIMITS.maxFrames)
+    && value.exportRange!.endFrame <= durationFrames;
 }
 
 /** A selected export can extend past the last retained clip with black and
@@ -48,13 +50,13 @@ export function isTimelineExportDuration(lastClipEnd: number, durationFrames: nu
 
 export function isTimelineExportRangeSnapshot(
   snapshot: unknown,
-  options: {purpose?: unknown; input?: unknown} = {},
+  options: {purpose?: unknown; input?: unknown; retainedFormat5Render?: boolean} = {},
 ): boolean {
   if (!isTimelineExportRangeInput(snapshot)) return false;
   if (own(snapshot, 'exportRange')) {
     if (own(options, 'purpose') && options.purpose !== 'export') return false;
     if (!object(snapshot) || !object(snapshot.timeline) || snapshot.timeline.fps !== 30 ||
-        !isTimelineExportRangeWithinDuration(snapshot, snapshot.timeline.durationFrames)) return false;
+        !isTimelineExportRangeWithinDuration(snapshot, snapshot.timeline.durationFrames, options.retainedFormat5Render)) return false;
   }
   if (!own(options, 'input')) return true;
   if (!isTimelineExportRangeInput(options.input)) return false;

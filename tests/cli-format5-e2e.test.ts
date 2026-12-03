@@ -12,7 +12,7 @@ import {startServer, type InspectProject} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {exportOutputSchema} from '../packages/contracts/src/export-controls.ts';
 import {sequenceHistoryViewResponseSchema} from '../packages/contracts/src/sequence-editing.ts';
-import {TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {FORMAT5_RENDER_LIMITS} from '@mioon/contracts/timeline-limits';
 import {createClient} from '@mioon/client';
 import {putFormat5TimelineInside, readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
 
@@ -173,7 +173,7 @@ test('real CLI format-5 flow: generate in editing, references, reorder, split, s
   assert.equal(createHash('sha256').update(bytes).digest('hex'), proof.sha256);
 });
 
-test('CLI and MCP acknowledge and read a native 30-minute export on the same project route', {
+test('CLI and MCP acknowledge and read a format-5 export at the released limits', {
   timeout: 90_000,
 }, async t => {
   const directory = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-cli-format5-limits-'));
@@ -187,7 +187,7 @@ test('CLI and MCP acknowledge and read a native 30-minute export on the same pro
     {projectId, kind: 'board-root-create', name: 'Film', position: {x: 0, y: 0}}));
   const {id: assetId} = await cli(env, 'asset', 'import', '--input', JSON.stringify({projectId,
     name: 'source.png', mimeType: 'image/png', dataBase64: PNG}));
-  const {maxClips, maxFrames} = TIMELINE_LIMITS;
+  const {clips: maxClips, durationFrames: maxFrames} = FORMAT5_RENDER_LIMITS;
   const revision = inspect(projectId, db => {
     const timeline = readFormat5TimelineRecord(db, 'project');
     assert.ok(timeline);
@@ -196,6 +196,7 @@ test('CLI and MCP acknowledge and read a native 30-minute export on the same pro
     const clips = Array.from({length: maxClips}, (_, index) => ({
       id: randomUUID(), assetId, trackId, name: `Frame source ${index}`, sourceState: 'ready', anchor: null,
       startFrame: durationFrames * index, durationFrames, sourceInFrame: 0, gain: 1,
+      ...(index === 0 ? {muted: true} : {}),
       rect: {x: 0, y: 0, width: timeline.width, height: timeline.height},
     }));
     const tracks = [...timeline.tracks, {id: trackId, kind: 'video', name: 'V2', orderIndex: timeline.tracks.length,

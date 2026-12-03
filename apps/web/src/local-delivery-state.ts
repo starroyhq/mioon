@@ -8,6 +8,7 @@ import { createLocalDeliveryClient, LocalDeliveryRequestError, localDeliveryFail
 import type { LocalDeliveryClient, LocalDeliveryFailure } from './local-delivery-client.ts';
 import type { EditorCloseOwnerSnapshot } from './editor-window-close.ts';
 import { readEditorRetentionIdentity } from './editor-window-close.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
 
 export interface LocalDeliveryContext {
   scope: string; projectId: string | null; timelineId: string | null; timelineRevision: number | null;
@@ -24,7 +25,7 @@ export interface LocalDeliveryState {
   deliveryName: string; dirty: boolean; baseline: { timelineId: string; baseRevision: number } | null; baselineConflict: boolean;
   candidate: LocalDeliveryDraftValue | null; savedAt: string | null; draftFailure: LocalDeliveryFailure | null; draftError: string; draftErrorDisplay?: MessageDescriptor;
   autosavePaused: boolean; leaveWithoutSaving: boolean; draftRetry: 'same' | 'current' | null; retainedDraftWrite: LocalDeliveryDraftPut | null;
-  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'error';
+  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'failed' | 'error';
   intentUncertain: boolean; intentFailure: LocalDeliveryFailure | null; intentError: string; intentErrorDisplay?: MessageDescriptor; busy: boolean; pending: boolean;
 }
 export interface LocalDeliveryAccepted {
@@ -77,7 +78,7 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     emit({ phase: 'error', autosavePaused: true, draftRetry: retry, draftFailure: state.draftFailure?.kind === 'unknown' ? state.draftFailure : observed, draftError: message(error), draftErrorDisplay: recoveryErrorMessage(error) });
   }
   function intentFailure(error: unknown, unknown = false) {
-    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: recoveryErrorMessage(error), intentUncertain: unknown });
+    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: timelineRenderLimitMessage(error) ?? recoveryErrorMessage(error), intentUncertain: unknown });
   }
   function validateEnvelope(value: LocalDeliveryEnvelope, projectId: string): LocalDeliverySupported {
     const parsed = schemas.envelope.safeParse(value);
@@ -385,6 +386,10 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
           receive(next, previous, 'intent'); previous = copy(next);
         }
         if (!previous.intent || retained && (previous.intent.intentId !== retained.intentId || !sameRenderRequest(previous.intent, retained))) throw localDeliveryProtocolError();
+        if (previous.intent.outcome.status === 'failed') {
+          emit({intentErrorDisplay:timelineRenderLimitMessage(previous.intent.outcome), intentError:'TIMELINE_LIMIT'});
+          return null;
+        }
         const accepted = previous.intent.outcome.status === 'accepted';
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId ||
             (!accepted && context.timelineRevision !== token.baseRevision)) return null;

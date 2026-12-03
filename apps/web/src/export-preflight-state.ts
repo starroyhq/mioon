@@ -1,4 +1,4 @@
-import { translate } from '../../../packages/i18n/src/index.ts';
+import { renderMessage, translate } from '../../../packages/i18n/src/index.ts';
 import type { Locale } from '../../../packages/i18n/src/index.ts';
 import { isExportPreflightResponse, isTimelineExportCapabilitiesResponse } from '@mioon/contracts';
 import { exportPreflightResponseSchema, timelineExportCapabilitiesResponseSchema } from '@mioon/contracts';
@@ -6,6 +6,8 @@ import { TIMELINE_LIMITS } from '@mioon/contracts/timeline-limits';
 import { exportRangeContextFields, sameExportRangeContext, rangeFields } from './export-range-state.ts';
 import { exportSettingsKey, freezeExportSettings } from './export-settings-state.ts';
 import { deliveryNameContextFields, sameDeliveryNameContext, deliveryNameRequestFields } from './export-delivery-state.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
+import { readTimelineLimitIssue, type TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
 
 export type ExportPreflightReport=ReturnType<typeof exportPreflightResponseSchema.parse>;
 export type ExportPreflightIssue=ExportPreflightReport['issues'][number];
@@ -42,6 +44,7 @@ export interface ExportPreflightState {
   uncheckedIntent: Record<string, unknown>|null;
   error: string;
   errorCode?: unknown;
+  limitIssue?: TimelineLimitIssue | null;
   attempted: boolean;
   deliveryNameKey?: unknown;
   deliveryNameVersion?: unknown;
@@ -90,6 +93,8 @@ const protocolError=(): Error&{code: string} => Object.assign(new Error('检查�
 // Never surface raw transport errors, ffprobe output, or server file locations.
 export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans'): string {
   const code=errorCode(error);
+  const limit = timelineRenderLimitMessage(error);
+  if (limit) return renderMessage(locale, limit);
   if (code === 'UNAUTHORIZED') return translate(locale, 'export.preflight.error.unauthorized');
   if (code!==undefined&&['CONFLICT', 'REVISION_CONFLICT', 'PREFLIGHT_STALE'].includes(code)) return translate(locale, 'export.preflight.error.changed');
   if (code === 'BACKEND_PROTOCOL_ERROR') return translate(locale, 'export.preflight.error.protocol');
@@ -222,7 +227,11 @@ export function createExportPreflightController({ read, readCapabilities, getCon
         return report;
       } catch (error) {
         if (!current(captured)) return null;
-        emit({ phase: 'error', capabilityPhase: state.checkingStep === 'capability' ? 'incomplete' : state.capabilityPhase, checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: errorCode(error) });
+        const code = errorCode(error);
+        const limitIssue = code === 'TIMELINE_LIMIT' ? readTimelineLimitIssue(property(error, 'details')) : null;
+        emit({ phase: limitIssue ? 'blocked' : 'error',
+          ...(limitIssue ? {capabilityPhase:'idle', capability:null, report:null} : {capabilityPhase:state.checkingStep === 'capability' ? 'incomplete' : state.capabilityPhase}),
+          checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: code, limitIssue });
         if (errorCode(error) === 'UNAUTHORIZED') onUnauthorized();
         return null;
       } finally { if (activeRead === abort) activeRead = null; }

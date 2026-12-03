@@ -6,6 +6,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {readFormat5AudioProjection} from '../packages/business/src/format5-timeline-render.ts';
+import {createInspectionServices} from '../packages/business/src/inspection.ts';
 import {validateManagedSource, verifiedManagedHash} from '../packages/business/src/managed-media.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createProjectStore} from '../packages/business/src/project-file/store.ts';
@@ -208,7 +209,7 @@ test('saved revision and exact source stat changes reject publication without st
   }
 });
 
-async function format5SnapshotFixture(t: TestContext) {
+async function format5SnapshotFixture(t: TestContext, longTimeline = false) {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-continuous-format5-'));
   const projectFile = path.join(root, 'audio.mioon');
   const store = createProjectStore({projectId: randomUUID(), projectFile, targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION,
@@ -234,15 +235,19 @@ async function format5SnapshotFixture(t: TestContext) {
   const timelineId = randomUUID(), clipId = randomUUID(), assetId = randomUUID(), rootId = randomUUID();
   const mainTrack = {id: randomUUID(), name: 'Main', kind: 'video', orderIndex: 0, hidden: false, muted: false};
   const track = {id: randomUUID(), name: 'Audio', kind: 'audio', orderIndex: 1, hidden: false, muted: false};
+  const timelineFrames = longTimeline ? TIMELINE_LIMITS.maxFrames : durationFrames;
+  const clipCount = longTimeline ? TIMELINE_LIMITS.maxClips : 1;
+  const clipFrames = timelineFrames / clipCount;
   store.tx(() => {
     store.put('projects', {id: projectId, name: 'Snapshot stamp', revision: 1, createdAt: at, updatedAt: at});
     store.put('nodes', {id: rootId, projectId, type: 'sequence_root', name: 'Sequence', position: {x: 0, y: 0}, createdAt: at});
     store.put('assets', {id: assetId, projectId, mimeType: 'audio/wav', name: 'Synthetic source', duration,
       hasAudio: true, hasVideo: false, createdAt: at, ...reference});
     store.put('timelines', {id: timelineId, projectId, revision: 1, fps: 30, width: 720, height: 1280,
-      mainTrack: {trackId: mainTrack.id, sequenceNodeId: rootId}, tracks: [mainTrack, track], durationFrames, createdAt: at, updatedAt: at,
-      clips: [{id: clipId, trackId: track.id, name: 'Audio', startFrame: 0, sourceInFrame: 0, durationFrames,
-        rect: {x: 0, y: 0, width: 720, height: 1280}, gain: 1, assetId, sourceState: 'ready', anchor: null}]});
+      mainTrack: {trackId: mainTrack.id, sequenceNodeId: rootId}, tracks: [mainTrack, track], durationFrames: timelineFrames, createdAt: at, updatedAt: at,
+      clips: Array.from({length: clipCount}, (_, index) => ({id: index === 0 ? clipId : randomUUID(), trackId: track.id,
+        name: 'Audio', startFrame: index * clipFrames, sourceInFrame: 0, durationFrames: clipFrames,
+        rect: {x: 0, y: 0, width: 720, height: 1280}, gain: 1, assetId, sourceState: 'ready', anchor: null}))});
     db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
       .run(timelineId, projectId, rootId, 1, JSON.stringify({version: 1, board: [], track: []}));
   });
@@ -270,13 +275,14 @@ async function format5SnapshotFixture(t: TestContext) {
     },
     boundedShutdown: async work => work,
   }});
-  const input = {projectId, timelineId, expectedRevision: 1, startFrame: 0};
+  const startFrame = longTimeline ? timelineFrames - 60 : 0;
+  const input = {projectId, timelineId, expectedRevision: 1, startFrame};
   const readPlan = () => owned.handlers['timeline.audioPreview.continuousPlan'](input);
   const plan = await readPlan();
   const sessionId = randomUUID();
   const consume = (sequence: number, publish?: () => void) => owned.consumeBlock({...input, planHash: plan.planHash,
-    generation: 1, sessionId, sequence, blockStartFrame: (sequence - 1) * 60}, {consume: async ({pcm}) => {publish?.(); return pcm;}});
-  return {db, projectFile, clipId, assetId, calls, readStamp, readPlan, plan, consume,
+    generation: 1, sessionId, sequence, blockStartFrame: startFrame + (sequence - 1) * 60}, {consume: async ({pcm}) => {publish?.(); return pcm;}});
+  return {db, projectId, projectFile, clipId, assetId, calls, readStamp, readPlan, plan, consume,
     onDecode: (callback: typeof beforeDecode) => {beforeDecode = callback;},
     async replaceSourceIdentity() {
       const previous = await lstat(file);
@@ -290,6 +296,22 @@ async function format5SnapshotFixture(t: TestContext) {
       assert.notEqual(next.ino, previous.ino);
     }};
 }
+
+test('continuous audio and Mio inspection can read a long format-5 timeline with SQLite writes disabled', async t => {
+  const f = await format5SnapshotFixture(t, true);
+  const changes = () => f.db.prepare('SELECT total_changes() AS n').get()!.n;
+  const before = changes();
+  f.db.exec('PRAGMA query_only=ON');
+  try {
+    assert.equal((await f.readPlan()).durationFrames, TIMELINE_LIMITS.maxFrames);
+    assert.equal((await f.consume(1)).length, 768_000);
+    const inspect = createInspectionServices({db: f.db}).handlers['timeline.inspect']!;
+    const read = inspect({projectId: f.projectId}) as {durationFrames: number; clips: unknown[]};
+    assert.equal(read.durationFrames, TIMELINE_LIMITS.maxFrames);
+    assert.equal(read.clips.length, TIMELINE_LIMITS.maxClips);
+    assert.equal(changes(), before);
+  } finally {f.db.exec('PRAGMA query_only=OFF');}
+});
 
 test('format-5 audio snapshot reuses the saved proof only when the attached DB is unchanged and in autocommit', async t => {
   const f = await format5SnapshotFixture(t);

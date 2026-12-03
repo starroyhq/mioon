@@ -9,7 +9,7 @@ import {AppError,EXPORT_PREFLIGHT_LIMITS,timelineOutputPreset} from '@mioon/cont
 import {createHash} from 'node:crypto';
 import {readTimelinePreflightSnapshot,readOwnedTimelineAsset,prepareTimelineInputs,probeTimelineSource} from './timeline-sources.ts';
 import {assertTransitionImageBudget} from './timeline-transition-filter.ts';
-import {validateTimeline,validateSavedTimeline,freezeTimelineSnapshot,assertTimelineExportPlan,assertTimelineProcessingSize,TIMELINE_PROCESSING_LIMIT_MESSAGE} from './timeline-inputs.ts';
+import {validateTimeline,validateSavedTimeline,freezeTimelineSnapshot,assertTimelineExportPlan,TIMELINE_PROCESSING_LIMIT_MESSAGE} from './timeline-inputs.ts';
 import {terminateMediaProcesses} from './media-processes.ts';
 import {checkpoint,assertMediaTerminated,awaitProvider,boundedShutdown} from './operation-lifecycle.ts';
 import {verifySubtitleFontResource,validateSubtitleSnapshotProfile} from './subtitle-resources.ts';
@@ -17,10 +17,12 @@ import {inspectSubtitleRenderer} from './subtitle-renderer-capability.ts';
 import {TIMELINE_COLOUR_PREFLIGHT_MESSAGES} from '../../contracts/src/timeline-colour.ts';
 import {createTimelineColourLutReader} from './timeline-colour-lut.ts';
 import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
-import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
-import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
-import {readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5RenderShapeLimits, readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5PreflightRecordReadable, assertFormat5RenderSnapshotLimits} from './timeline-format5-render-limits.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import type {TimelinePreflightSnapshot,TimelinePreflightSnapshotAsset} from './timeline-sources.ts';
 import type {TimelineRecord} from './timeline-inputs.ts';
@@ -108,12 +110,17 @@ function classify(error: unknown): [string,string]{
  */
 export function createTimelinePreflightServices(store: PreflightStore,{signal:ownerSignal,probe=probeTimelineSource,limits=EXPORT_PREFLIGHT_LIMITS,beforeEffect:hostBeforeEffect}: PreflightServiceOptions={}){
  const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null;rangeTailId?:string}=>{
-  if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
+  const format=timelineRecordFormatOf(store.db);
+  const nativeTimeline=isSequenceTimelineFormat(format);
+  if(nativeTimeline){
    const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
-   const projection=readFormat5RenderProjection(store as never,range);
+   const projection=readFormat5RenderProjection(store as never,range,{assertRenderLimits:true});
    if(!projection)return {timeline:null,snapshot:null};
-   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,
-    snapshot:freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot};
+   const extended=supportsProjectFormatCapability(format,'timeline.render.extendedLimits');
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,
+     extended?undefined:assertFormat5RenderSnapshotLimits) as TimelinePreflightSnapshot;
+   if(projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input,format);
+   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
@@ -121,7 +128,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   return read;
  };
  const bindingHash = (snapshot: unknown): string =>
-  timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION
+  isSequenceTimelineFormat(timelineRecordFormatOf(store.db))
    ? sequenceExportBindingHash(snapshot) : timelineSnapshotHash(snapshot);
  const active=new Set<PreflightAttempt>();let stopped=false,shutdownFailure: unknown;
  async function preflight(input: PreflightInput,{signal:callSignal}: PreflightCallOptions={}): Promise<TimelinePreflightReport>{
@@ -138,15 +145,19 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  const nativeTimeline=timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+  const format=timelineRecordFormatOf(store.db);
+  const nativeTimeline=isSequenceTimelineFormat(format);
   if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
     report.timelineId=format5Timeline.id;report.timelineRevision=format5Timeline.revision;
     if(format5Timeline.revision!==input.expectedRevision){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];return report;}
-    try{assertTimelineProcessingSize(format5Timeline);}
-    catch(error){if(!(error instanceof AppError)||error.code!=='TIMELINE_LIMIT')throw error;report.issues=[issue(error.code)];return report;}
     const requestedRange=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
+    try{assertFormat5RenderShapeLimits(format5Timeline,requestedRange,format);}
+    catch(error){
+     if(!(error instanceof AppError)||error.code!=='TIMELINE_LIMIT'||error.status!==400)throw error;
+     report.issues=[issue(error.code)];return report;
+    }
     const blockers=format5ExportBlockersFromTimeline(store.db,format5Timeline,requestedRange);
     if(blockers.length){
      report.status='blocked';
@@ -161,7 +172,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   }
   let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;
   try{if(!hasSampledTimelineReferences(store,input.projectId))initial=readSnapshot(input);}
-  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
+  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
   if(initial?.timeline){report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;}
   const referenceController=new AbortController(),referenceSignal=external?AbortSignal.any([external,referenceController.signal]):referenceController.signal;
   const referenceEntry: PreflightAttempt={controller:referenceController,task:null};active.add(referenceEntry);
@@ -174,7 +185,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   try{await awaitProvider(()=>referenceEntry.task!,referenceSignal);referenceFence();referencePreparation=await referenceWork;initial=readSnapshot(input);}
   catch(error){
    checkpoint(external);if(stopped)checkpoint(referenceController.signal);if(hostEffectFailure)throw hostEffectFailure;
-   const failure=error as {code?: string};if(failure.code==='NOT_FOUND')throw error;
+   const failure=error as {code?: string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;
    const [status,code]=referenceTimedOut?['incomplete','PREFLIGHT_TIMEOUT']:classify(error);
    report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];
    if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot,initial.rangeTailId);report.checks.totalAssets=initial.snapshot.assets.length;}

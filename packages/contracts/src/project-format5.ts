@@ -1,4 +1,3 @@
-import {TIMELINE_LIMITS} from './timeline-limits.ts';
 import {z} from 'zod';
 import {isVolumeEnvelope} from './timeline-volume-envelope-processing.ts';
 import {isClipAudioRole} from './timeline-audio-role.ts';
@@ -13,6 +12,8 @@ import type {TimelineClipRecord, TimelineRecord, TimelineTrackRecord} from './ti
 import type {BoardSequenceErrorCode} from './board-sequence.ts';
 import type {MainTrackErrorCode} from './chain-main-track.ts';
 import {PREVIS_LIMITS} from './previs.ts';
+import {FORMAT5_LIMITS} from './timeline-limits.ts';
+export {FORMAT5_LIMITS} from './timeline-limits.ts';
 
 /** One shot's generation-input capacity: material reference lines, subject
  * bindings and previs scene subjects. The read-only projection bound is their
@@ -22,14 +23,6 @@ export const FORMAT5_INPUT_LIMITS = Object.freeze({
   subjectBindingsPerShot: 8,
   previsSceneSubjects: PREVIS_LIMITS.figures + PREVIS_LIMITS.props,
 });
-/** Editing and persistence limits. Export admission retains its own limits. */
-export const FORMAT5_LIMITS = Object.freeze({
-  mainTrackClips:500, otherTrackClips:1000, subtitleCues:TIMELINE_LIMITS.maxRenderedSubtitleCues, tracks:TIMELINE_LIMITS.maxTracks,
-  durationFrames:300000, timelineBytes:8*1024*1024, baselineBytes:512*1024,
-  historyEntryBytes:4*1024*1024, historyEntries:200, historyBytes:128*1024*1024,
-  receiptRows:65536, receiptBytes:32*1024*1024, receiptResponseBytes:64*1024,
-});
-
 const id=z.string().uuid();
 const frame=z.number().int().safe().min(0).max(FORMAT5_LIMITS.durationFrames);
 const revision=z.number().int().safe().positive();

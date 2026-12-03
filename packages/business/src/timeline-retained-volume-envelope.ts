@@ -14,6 +14,10 @@ import {TIMELINE_CLIP_TRANSITION_OPERATION,createTimelineClipTransitionContracts
 import {WRAPPED_TIMELINE_OPERATIONS} from './timeline-retained-receipts.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {isTimelineRecord} from '../../contracts/src/timeline-replacement.ts';
+import {FORMAT5_LIMITS} from '../../contracts/src/project-format5.ts';
+import {FORMAT5_RENDER_LIMITS, TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 
 const JSON_BYTES=4*1024*1024, SNAPSHOT_BYTES=256*1024;
 const keys=['volumeEnvelope','volumeEnvelopeProfile','volumeEnvelopeProcessingProfile','volumeEnvelopeSha256'];
@@ -49,6 +53,7 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
  const runtime=timelineRetainedRuntime;
  // These rows serve released formats and format 5; state the file's own format.
  const recordFormat=timelineRecordFormatOf(db);
+ const extended=supportsProjectFormatCapability(recordFormat,'timeline.render.extendedLimits');
  const formatRecord=(value:unknown,options?:Parameters<typeof isTimelineRecord>[1])=>
   isTimelineRecord(value,{...(options??{}),format:recordFormat});
  const isTimelineLoudnessApplyResponse=(root:unknown,input:unknown)=>createTimelineLoudnessApplyContracts({isTimelineRecord:formatRecord}).isTimelineLoudnessApplyResponse(root,input);
@@ -76,7 +81,11 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
   if(!object(asset)||!['audio/wav','audio/mpeg','audio/mp4','video/mp4','video/webm'].includes(String(asset.mimeType)))invalid();
   if(frozen&&(!Number.isFinite(asset.duration)||Number(asset.duration)<=0||!Number.isSafeInteger(clip.sourceInFrame)||Number(clip.sourceInFrame)<0||Number(clip.sourceInFrame)+Number(clip.durationFrames)>Math.floor(Number(asset.duration)*30+1e-6)))invalid();
  }
- function inspect(root:unknown,owner:unknown,table:string,operation:unknown,request:unknown,bindings:{owner:boolean;operation:boolean;request:boolean}):void {
+ function inspect(root:unknown,owner:unknown,table:string,operation:unknown,request:unknown,rowId:unknown,bindings:{owner:boolean;operation:boolean;request:boolean}):void {
+  const retainedSnapshot=(table==='timeline_requests'||table==='exports')&&object(root)&&object(root.snapshot)&&
+   (table!=='timeline_requests'||root.status==='queued'&&root.error===null&&root.updatedAt===root.createdAt)&&
+   retainedFormat5RenderLimit(db,root,{projectId:owner,...(table==='exports'?{id:rowId}:{requestId:request})})
+   ? root.snapshot : null;
   const loudness=table==='timeline_requests'&&operation==='timeline.loudness.apply'||object(root)&&root.operation==='timeline.loudness.apply';
   if(loudness){
    // Discriminate the whole root before traversing any nested snapshot. A
@@ -171,12 +180,16 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
    if(object(value.timeline)&&hasTimelineVolumeEnvelopeEvidence(value.timeline)){
     if(value===root&&(loudness||wrapped)){ /* Exact complete ACK admitted above. */ }else{
      if(value.operation==='timeline.loudness.apply')invalid();
-     if(!Array.isArray(value.assets)||!isVolumeEnvelopeProcessingSnapshot(value))invalid();
+     if(!Array.isArray(value.assets)||!isVolumeEnvelopeProcessingSnapshot(value,value===retainedSnapshot,recordFormat))invalid();
      if(own(value,'volumeEnvelopeProfile'))mark(value,'volumeEnvelopeProfile');
     }
    }
    if(Array.isArray(value.clips)&&Array.isArray(value.tracks)&&hasTimelineVolumeEnvelopeEvidence(value.clips)){
-    if(value.clips.length>100||Buffer.byteLength(JSON.stringify(value))>SNAPSHOT_BYTES)invalid();
+    const retainedTimeline=retainedSnapshot?.timeline===value;
+    const maxClips=retainedTimeline?FORMAT5_LIMITS.mainTrackClips+FORMAT5_LIMITS.otherTrackClips:
+     extended?TIMELINE_LIMITS.maxClips:FORMAT5_RENDER_LIMITS.clips;
+    const maxBytes=retainedTimeline?FORMAT5_LIMITS.timelineBytes:SNAPSHOT_BYTES;
+    if(value.clips.length>maxClips||Buffer.byteLength(JSON.stringify(value))>maxBytes)invalid();
     for(const clip of value.clips){if(!object(clip))invalid();if(own(clip,'volumeEnvelope')){envelope(clip,false);source(clip,project,frozen);}}
    }
    if(own(value,'volumeEnvelopeProcessingProfile')){
@@ -201,9 +214,10 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
   const owner=columns.has('projectId')?"CASE WHEN typeof(projectId)='text' AND length(CAST(projectId AS BLOB))=36 THEN projectId END":'NULL';
   const operation=columns.has('operation')?"CASE WHEN typeof(operation)='text' AND length(CAST(operation AS BLOB))<=128 THEN operation END":'NULL';
   const request=columns.has('requestId')?"CASE WHEN typeof(requestId)='text' AND length(requestId) BETWEEN 8 AND 200 AND length(CAST(requestId AS BLOB))<=800 THEN requestId END":'NULL';
+  const rowId=table==='exports'&&columns.has('id')?"CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))=36 THEN id END":'NULL';
   for(const field of fields.filter(field=>columns.has(field))){const column=quote(field);
    const bounded=`typeof(${column})='text' AND length(CAST(${column} AS BLOB)) BETWEEN 1 AND ${JSON_BYTES}`;
-   const query=`SELECT ${owner} AS owner,${operation} AS operation,${request} AS request,CASE WHEN ${bounded} THEN json_valid(${column}) ELSE 0 END AS valid,CASE WHEN ${bounded} THEN ${column} END AS value,CASE WHEN ${bounded} THEN CASE WHEN json_valid(${column}) THEN EXISTS(SELECT 1 FROM json_tree(${column}) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1) ELSE 1 END ELSE 1 END AS duplicates,CASE WHEN length(CAST(${column} AS BLOB))>${JSON_BYTES} THEN 0 WHEN typeof(${column})!='text' THEN 1 ELSE 0 END AS opaque FROM ${quote(table)} WHERE CASE WHEN length(CAST(${column} AS BLOB))>${JSON_BYTES} THEN 1 WHEN typeof(${column})!='text' THEN 1 WHEN length(CAST(${column} AS BLOB))=0 THEN 0 WHEN json_valid(${column}) THEN EXISTS(SELECT 1 FROM json_tree(${column}) WHERE ${evidenceSql}) ELSE 1 END`;
+   const query=`SELECT ${owner} AS owner,${operation} AS operation,${request} AS request,${rowId} AS rowId,CASE WHEN ${bounded} THEN json_valid(${column}) ELSE 0 END AS valid,CASE WHEN ${bounded} THEN ${column} END AS value,CASE WHEN ${bounded} THEN CASE WHEN json_valid(${column}) THEN EXISTS(SELECT 1 FROM json_tree(${column}) WHERE typeof(key)='text' GROUP BY parent,key HAVING count(*)>1) ELSE 1 END ELSE 1 END AS duplicates,CASE WHEN length(CAST(${column} AS BLOB))>${JSON_BYTES} THEN 0 WHEN typeof(${column})!='text' THEN 1 ELSE 0 END AS opaque FROM ${quote(table)} WHERE CASE WHEN length(CAST(${column} AS BLOB))>${JSON_BYTES} THEN 1 WHEN typeof(${column})!='text' THEN 1 WHEN length(CAST(${column} AS BLOB))=0 THEN 0 WHEN json_valid(${column}) THEN EXISTS(SELECT 1 FROM json_tree(${column}) WHERE ${evidenceSql}) ELSE 1 END`;
    for(const row of db.prepare(query).iterate()){
     // Unrelated malformed JSON stays with its domain reader. Decode
     // member/string tokens, including escaped spellings, before JSON.parse can
@@ -220,7 +234,7 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
     if(typeof row.value!=='string'||row.duplicates!==0)invalid();
     let value:unknown;try{value=JSON.parse(projectCell(row.value));}catch{invalid();}
     // Bound the entire retained shape before any semantic traversal.
-    walk(value,()=>{});inspect(value,row.owner,table,row.operation,row.request,{owner:columns.has('projectId'),operation:columns.has('operation'),request:columns.has('requestId')});
+    walk(value,()=>{});inspect(value,row.owner,table,row.operation,row.request,row.rowId,{owner:columns.has('projectId'),operation:columns.has('operation'),request:columns.has('requestId')});
    }
   }
  }

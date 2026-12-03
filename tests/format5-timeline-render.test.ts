@@ -5,8 +5,9 @@ import {createChainWorld} from './helpers/sequence-edit-double.ts';
 import {freezeFormat5RenderSnapshot, readFormat5RenderProjection} from '../packages/business/src/format5-timeline-render.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
 import {hasRequestNotAppliedProof, isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowledgement.ts';
-import {FORMAT5_TIMELINE_FORMAT, TIMELINE_RESPONSE_BYTES} from '../packages/contracts/src/timeline-replacement.ts';
-import {TIMELINE_LIMITS} from '../packages/contracts/src/timeline-limits.ts';
+import {FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT, TIMELINE_RESPONSE_BYTES} from '../packages/contracts/src/timeline-replacement.ts';
+import {FORMAT5_RENDER_LIMITS} from '../packages/contracts/src/timeline-limits.ts';
+import {TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-subtitle-profile.ts';
 import {createFormat5SequenceEditService} from '../packages/business/src/format5-sequence-edit-service.ts';
 import {createTimelineServices} from '../packages/business/src/timeline.ts';
 import {createTimelinePreflightServices, timelineSnapshotHash} from '../packages/business/src/timeline-preflight.ts';
@@ -134,10 +135,10 @@ test('format-5 export blockers refuse to freeze instead of rendering a placehold
       error.code === 'EXPORT_BLOCKED' && error.details?.blockers?.[0]?.code === 'VERSION_TOO_SHORT');
 });
 
-test('native export freezes exactly 300 clips and 54,000 frames and refuses either excess before probing', async (t) => {
+test('format 5 freezes the released limits and refuses excess before probing or writing a receipt', async (t) => {
   const {world} = fixture(t);
   const {store, projectId, timeline} = world;
-  const {maxClips, maxFrames} = TIMELINE_LIMITS;
+  const {clips: maxClips, durationFrames: maxFrames, subtitleCues} = FORMAT5_RENDER_LIMITS;
   const trackId = randomUUID();
   const {rect} = timeline.clips[0]!;
   const framesPerClip = maxFrames / maxClips;
@@ -146,7 +147,9 @@ test('native export freezes exactly 300 clips and 54,000 frames and refuses eith
   const clips = [...timeline.clips, ...Array.from({length: maxClips - timeline.clips.length}, (_, index) => ({
     ...freeClip, id: randomUUID(), startFrame: (index + timeline.clips.length) * framesPerClip,
   }))];
-  const boundary = {...timeline, clips, durationFrames: maxFrames,
+  const cues = Array.from({length: subtitleCues}, (_, startFrame) =>
+    ({id: randomUUID(), startFrame, durationFrames: 1, text: 'Caption', anchor: null}));
+  const boundary = {...timeline, clips, durationFrames: maxFrames, subtitles: {profileId: TIMELINE_SUBTITLE_PROFILE_ID, cues},
     tracks: [...timeline.tracks, {id: trackId, name: 'V2', kind: 'video' as const, orderIndex: 1, hidden: false, muted: false}]};
   store.tx(() => {
     const asset = store.get('assets', assetA) as Record<string, unknown>;
@@ -154,37 +157,38 @@ test('native export freezes exactly 300 clips and 54,000 frames and refuses eith
     store.put('timelines', boundary);
   });
   const request = {projectId, expectedRevision: timeline.revision, requestId: 'render-exact-limit-0001', purpose: 'export' as const};
-  const frozen = freezeFormat5RenderSnapshot(store, request) as {timeline: {durationFrames: number; clips: unknown[]}};
+  const frozen = freezeFormat5RenderSnapshot(store, request, {assertRenderLimits: true}) as
+    {timeline: {durationFrames: number; clips: unknown[]; subtitles: {cues: unknown[]}}};
   assert.equal(frozen.timeline.durationFrames, maxFrames);
   assert.equal(frozen.timeline.clips.length, maxClips);
-  assert.ok(Buffer.byteLength(JSON.stringify(frozen.timeline)) > TIMELINE_RESPONSE_BYTES);
+  assert.equal(frozen.timeline.subtitles.cues.length, subtitleCues);
+  assert.ok(Buffer.byteLength(JSON.stringify(frozen.timeline)) <= TIMELINE_RESPONSE_BYTES);
   const receipt = {id: randomUUID(), projectId, requestId: request.requestId, mode: 'timeline', purpose: request.purpose,
     timelineRevision: timeline.revision, snapshot: frozen, status: 'queued', assetId: null, url: null, error: null,
     createdAt: timeline.createdAt, updatedAt: timeline.updatedAt};
   assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT5_TIMELINE_FORMAT}), true);
-  assert.equal(isTimelineRenderRecord(receipt, request), false);
+  assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT6_TIMELINE_FORMAT}), true);
 
   const {handlers} = createTimelinePreflightServices(store, {probe: async () => assert.fail('over-limit export probed a source')});
   const render = timelineServices(world).handlers['timeline.render']!;
   const selected = {...request, exportRange: {startFrame: 0, endFrame: 30}};
   const overBoundaries = [
-    {...boundary, durationFrames: maxFrames + 1, clips: [...clips.slice(0, -1), {...clips.at(-1)!, durationFrames: framesPerClip + 1}]},
-    {...boundary, clips: [...clips, {...freeClip, id: randomUUID(), startFrame: 120, durationFrames: 10}]},
-  ];
-  for (const overBoundary of overBoundaries) {
+    ['durationFrames', {...boundary, durationFrames: maxFrames + 1,
+      clips: [...clips.slice(0, -1), {...clips.at(-1)!, durationFrames: framesPerClip + 1}]}],
+    ['clips', {...boundary, clips: [...clips, {...freeClip, id: randomUUID(), startFrame: 120, durationFrames: 10}]}],
+    ['subtitleCues', {...boundary, subtitles: {...boundary.subtitles,
+      cues: [...cues, {...cues[0]!, id: randomUUID(), startFrame: subtitleCues}]}}],
+  ] as const;
+  for (const [limit, overBoundary] of overBoundaries) {
     store.tx(() => store.put('timelines', overBoundary));
-    assert.throws(() => freezeFormat5RenderSnapshot(store, selected), {
-      code: 'TIMELINE_LIMIT', message: '时间线最多支持 300 个片段和 30 分钟（54000 帧）。',
-    });
-    const report = await handlers['timeline.export.preflight'](selected);
-    assert.equal(report.status, 'blocked');
-    assert.deepEqual(report.issues.map(({code, message}) => [code, message]), [
-      ['TIMELINE_LIMIT', '时间线最多支持 300 个片段和 30 分钟（54000 帧）。'],
-    ]);
-    assert.equal(report.checks.bytesHashed, 0);
+    const expected = {code: 'TIMELINE_LIMIT', status: 409};
+    await assert.rejects(handlers['timeline.export.preflight'](selected), expected);
     for (const renderInput of [selected, {...request, purpose: 'preview' as const}]) {
       assert.throws(() => render(renderInput as never, {}), error => {
         assert.ok(error instanceof AppError && error.code === 'TIMELINE_LIMIT');
+        const details = error.details as {limit?: unknown; requiredCapability?: unknown};
+        assert.equal(details.limit, limit);
+        assert.equal(details.requiredCapability, 'timeline.render.extendedLimits');
         assert.equal(hasRequestNotAppliedProof(error, renderInput, {operation: 'timeline.render'}), true);
         assert.equal(hasRequestNotAppliedProof(error, {...renderInput, projectId: randomUUID()}, {operation: 'timeline.render'}), false);
         return true;

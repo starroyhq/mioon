@@ -18,6 +18,9 @@ import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
+import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, type Format5RenderProof} from './timeline-format5-render-limits.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import type {ProjectStore} from './project-file/store.ts';
 
 type Row = Record<string, unknown>;
@@ -71,10 +74,7 @@ function deriveRangeTailId(timeline: Format5Timeline, endFrame: number, omittedC
   }
 }
 
-/** Pure projection read; no file/probe work and no write. */
-export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null): Format5RenderProjection | null {
-  const timeline = readFormat5TimelineRecord(store.db, 'project');
-  if (!timeline) return null;
+function format5RenderShape(timeline: Format5Timeline, range: Format5ExportRange | null) {
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
   const selected = range ? clips.filter(clip => clip.sourceState !== 'placeholder'
     || clip.startFrame < range.endFrame && clip.startFrame + clip.durationFrames > range.startFrame) : clips;
@@ -106,8 +106,41 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
   const legacy: TimelineRecord = {...header, durationFrames, clips: legacyClips,
     ...(subtitles && cues.length ? {subtitles: {profileId: subtitles.profileId,
       ...(subtitles.basisPresetId !== undefined ? {basisPresetId: subtitles.basisPresetId} : {}), cues}} : {})} as TimelineRecord;
+  return {legacy, rangeTailId};
+}
+
+function assertShapeLimits(legacy: TimelineRecord, proof?: Format5RenderProof, rangeEnd?: number): void {
+  const assets = new Set(legacy.clips.map(clip => clip.assetId).filter(id => typeof id === 'string'));
+  assertFormat5RenderProjectionLimits(legacy, assets.size, proof, rangeEnd);
+}
+
+/** This part of export checking runs even when sources still need hashing. */
+export function assertFormat5RenderShapeLimits(timeline: Format5Timeline, range: Format5ExportRange | null, format: number,
+  proof?: Format5RenderProof): void {
+  if (supportsProjectFormatCapability(format, 'timeline.render.extendedLimits')) {
+    assertTimelineProcessingSize(timeline);
+    return;
+  }
+  assertShapeLimits(format5RenderShape(timeline, null).legacy, proof, range?.endFrame);
+}
+
+/** Pure projection read; no file/probe work and no write. */
+export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null,
+  options?: {assertRenderLimits?: true; proof?: Format5RenderProof; expectedRevision?: number}): Format5RenderProjection | null {
+  const timeline = readFormat5TimelineRecord(store.db, 'project');
+  if (!timeline) return null;
+  if (options?.expectedRevision !== undefined && options.expectedRevision !== timeline.revision) {
+    throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
+      {expectedRevision: options.expectedRevision, currentRevision: timeline.revision});
+  }
+  const format = timelineRecordFormatOf(store.db);
+  if (options?.assertRenderLimits) assertFormat5RenderShapeLimits(timeline, range, format, options.proof);
+  const {legacy, rangeTailId} = format5RenderShape(timeline, range);
+  if (options?.assertRenderLimits && range && !supportsProjectFormatCapability(format, 'timeline.render.extendedLimits')) {
+    assertShapeLimits(legacy, options.proof);
+  }
   const assets = new Map<string, ManagedAssetRecord>();
-  for (const clip of legacyClips) {
+  for (const clip of legacy.clips) {
     // A format-5 placeholder has no source yet. The render/export admission
     // boundary reports it as a named blocker before this projection is frozen;
     // the projection itself must not turn every whole-timeline read into 404.
@@ -162,16 +195,11 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   readonly exportRange?: unknown;
   readonly deliveryName?: string;
   readonly preflightSnapshotHash?: string;
-} = {}): unknown {
+} = {}, options?: {assertRenderLimits: true; proof?: Format5RenderProof}): unknown {
   const range = exportRange(input);
-  const projection = readFormat5RenderProjection(store, range);
+  const projection = readFormat5RenderProjection(store, range, {...options, expectedRevision: input.expectedRevision});
   if (!projection) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
   const timeline = projection.format5;
-  if (input.expectedRevision !== undefined && input.expectedRevision !== timeline.revision) {
-    throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
-      {expectedRevision: input.expectedRevision, currentRevision: timeline.revision});
-  }
-  assertTimelineProcessingSize(timeline);
   const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
@@ -182,7 +210,9 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
       : '时间线还有未生成片段或待选版本的片段，不能导出。', 409, {blockers});
   }
   if (!projection.legacy.clips.length) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
-  const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input) as Row;
+  const extended = supportsProjectFormatCapability(timelineRecordFormatOf(store.db), 'timeline.render.extendedLimits');
+  const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input,
+    options?.assertRenderLimits && !extended ? snapshot => assertFormat5RenderSnapshotLimits(snapshot, options.proof) : undefined);
   assertTimelineExportPlan(frozen as never,projection.assets);
   return frozen;
 }

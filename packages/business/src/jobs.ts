@@ -21,6 +21,7 @@ import {timelineRenderDeliveryFields,hasTimelineDeliveryIdentity,TIMELINE_DELIVE
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {isTimelineExportSnapshot} from '@mioon/contracts';
 import {isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {lstatSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
@@ -140,6 +141,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const value=record as ExportRecord;
   if(value.id!==row.id||value.projectId!==row.projectId)return invalidExport();
   if(value.mode==='timeline'&&property(property(value.snapshot,'timeline'),'projectId')!==row.projectId)return invalidExport();
+  if(retainedFormat5RenderLimit(store.db,record,{id:row.id,projectId:row.projectId}))return null;
   try{assertFloatTimelineExportRead(store.db,record,{isTimelineRenderRecord:(value,input)=>isTimelineRenderRecordFor(store.db,value,input),readOwnedAsset:(projectId: string,assetId: string)=>readOwnedTimelineAsset(store.db,projectId,assetId)});}catch(error){if(!invalidTimeline(error))throw error;return invalidExport();}
   return value;
  }
