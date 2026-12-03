@@ -69,6 +69,7 @@ export interface ExportPreflightController {
   check(): Promise<ExportPreflightReport|null>;
   takeExportBinding(binding: Record<string, unknown>|null|undefined): Record<string, unknown>|null;
   takeUncheckedExportIntent(intent: Record<string, unknown>|null|undefined): Record<string, unknown>|null;
+  finishSubmission(input: Record<string, unknown>): void;
   rejectSubmission(input: Record<string, unknown>, error: unknown): boolean;
   dispose(): void;
 }
@@ -99,6 +100,7 @@ export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans')
   if (code === 'UNAUTHORIZED') return translate(locale, 'export.preflight.error.unauthorized');
   if (code!==undefined&&['CONFLICT', 'REVISION_CONFLICT', 'PREFLIGHT_STALE'].includes(code)) return translate(locale, 'export.preflight.error.changed');
   if (code === 'LOCAL_DELIVERY_CONFLICT' || code === 'LOCAL_DELIVERY_SCOPE_MISMATCH' || code === 'LOCAL_DELIVERY_STALE_INSTANCE') return translate(locale, 'recovery.notice.conflict');
+  if (code === 'LOCAL_DELIVERY_VALIDATION') return translate(locale, 'recovery.delivery.intentRefused');
   if (code === 'LOCAL_DELIVERY_CAPACITY') return translate(locale, 'recovery.notice.capacity');
   if (code === 'BACKEND_PROTOCOL_ERROR') return translate(locale, 'export.preflight.error.protocol');
   if (code!==undefined&&knownIssueCodes.has(code)) return preflightIssueMessage({ code, severity: 'error' }, locale);
@@ -254,6 +256,11 @@ export function createExportPreflightController({ read, readCapabilities, getCon
       submission = intent;
       emit({ uncheckedIntent: null, attempted: true });
       return intent;
+    },
+    finishSubmission(input): void {
+      if (input !== submission) return;
+      submission = null;
+      emit({attempted: false});
     },
     rejectSubmission(input, error): boolean {
       if (getContext) controller.setContext(getContext());

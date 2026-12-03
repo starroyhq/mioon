@@ -55,45 +55,74 @@ test('a shared sample-export lock blocks admission without becoming a formal exp
  }
  tree=h.render({exportBusy:false,pendingExport:false});assert.equal(find(tree,'export-workflow-next').props.disabled,false);
  find(tree,'export-workflow-next').props.onClick();assert.equal(find(h.render(),'export-workflow').props['data-step'],3);
- assert.equal(find(h.render({attempted:true,exportBusy:true}),'export-workflow').props['data-step'],4);assert.deepEqual(h.calls,[]);
+ assert.equal(find(h.render({submitting:true,exportBusy:true}),'export-workflow').props['data-step'],3);assert.deepEqual(h.calls,[]);
 });
-test('pending and completed exports show their bound result without automatically checking or resubmitting',()=>{
- const h=harness({phase:'ready',attempted:true,pendingExport:true});let tree=h.render();assert.equal(find(tree,'export-workflow').props['data-step'],4);assert.deepEqual(h.calls,[]);find(tree,'export-workflow-tasks').props.onClick();assert.deepEqual(h.calls,['tasks']);
+test('reopened unresolved and completed exports use their own views without resubmitting',()=>{
+ const h=harness({phase:'ready',pendingRecovery:'original request controls',pendingExport:true});let tree=h.render();assert.equal(find(tree,'export-workflow').props['data-step'],4);assert.deepEqual(h.calls,[]);find(tree,'export-workflow-tasks').props.onClick();assert.deepEqual(h.calls,['tasks']);
  tree=h.render({pendingExport:false,record:{id:'export-1',projectId:PROJECT,status:'succeeded',assetId:ASSET,url:`/media/${ASSET}`}});assert.equal(find(tree,'export-workflow').props['data-step'],5);assert.equal(find(tree,'export-workflow-download').props.href,mediaUrl(PROJECT,ASSET));assert.equal(find(tree,'export-workflow-result').props.hidden,false);
  assert.equal(find(h.render({downloadEnabled:false}),'export-workflow-download'),undefined,'held and candidate output cannot acquire a new download authority');
  assert.deepEqual(h.calls,['tasks']);
 });
 
-test('a refused submission returns to Check and a lost response stays on the unknown result', () => {
- const checkAction={type:'button',props:{'data-testid':'retry-check'}};
- const h=harness({phase:'ready',checkAction});
+test('held submission stays on confirmation until the matching export receipt arrives', () => {
+ const h=harness({phase:'ready'});
  let tree=h.render();
  for (const step of [2,3]) {
   find(tree,'export-workflow-next').props.onClick();
   tree=h.render();
   assert.equal(find(tree,'export-workflow').props['data-step'],step);
  }
- tree=h.render({attempted:true,pendingExport:true,exportBusy:false});
+ tree=h.render({submitting:true,exportBusy:true,pendingExport:true,pendingRecovery:'original request'});
+ assert.equal(find(tree,'export-workflow').props['data-step'],3);
+ assert.equal(find(tree,'export-workflow-result').props.hidden,true);
+ tree=h.render({submitting:false,exportBusy:false,pendingExport:false,record:{id:'accepted-export',status:'queued'}});
  assert.equal(find(tree,'export-workflow').props['data-step'],4);
- assert.equal(nodes(find(tree,'export-workflow-result')).find(node=>node.type==='h2')?.props.children,'导出结果待确认');
+ assert.ok(find(tree,'export-workflow-activity'));
+});
+
+test('a definite refusal returns to check with navigation reopened', () => {
  for (const phase of ['blocked','error']) {
-  h.render({phase:'ready',attempted:true,pendingExport:true,submissionRejected:false});
-  tree=h.render({phase,attempted:false,pendingExport:false,submissionRejected:true});
+  const checkAction={type:'button',props:{'data-testid':'retry-check'}};
+  const h=harness({phase:'ready',checkAction});
+  let tree=h.render();
+  for (const step of [2,3]) {
+   find(tree,'export-workflow-next').props.onClick();
+   tree=h.render();
+   assert.equal(find(tree,'export-workflow').props['data-step'],step);
+  }
+  tree=h.render({submitting:true,pendingExport:true,pendingRecovery:'original request'});
+  assert.equal(find(tree,'export-workflow').props['data-step'],3);
+  tree=h.render({phase,submitting:false,pendingExport:false,pendingRecovery:null,submissionRejected:true});
   assert.equal(find(tree,'export-workflow').props['data-step'],1);
   assert.equal(find(tree,'export-workflow-result').props.hidden,true);
   assert.equal(find(tree,'retry-check').props.disabled,undefined);
  }
 });
 
+test('settled uncertainty displays recovery in the current step without encoding progress', () => {
+ const recovery={type:'button',props:{'data-testid':'recover-original'}};
+ const h=harness({phase:'ready',pendingExport:true,pendingRecovery:recovery});
+ for (const exportBusy of [false,true]) {
+  const tree=h.render({exportBusy});
+  assert.equal(find(tree,'export-workflow').props['data-step'],4);
+  const result=find(tree,'export-workflow-result');
+  assert.equal(nodes(result).find(node=>node.type==='h2')?.props.children,'导出结果待确认');
+  assert.ok(find(result,'recover-original'));
+  assert.equal(find(result,'export-workflow-activity'),undefined);
+ }
+ const checked=h.render({exportBusy:false,pendingExport:false,pendingRecovery:null});
+ assert.equal(find(checked,'export-workflow').props['data-step'],1);
+});
+
 test('a failed receipt maps its bounded code to plain language without exposing the code',()=>{
   const record={id:'blocked-export',projectId:PROJECT,status:'failed',error:{code:'EXPORT_BLOCKED',message:'PRIVATE path /Users/private',retryable:true}};
-  const h=harness({projectId:PROJECT,record,attempted:true,phase:'ready'});const tree=h.render();
+  const h=harness({projectId:PROJECT,record,submitting:true,phase:'ready'});const tree=h.render();
   const reason=find(tree,'export-failure-reason').props.children as string;
   assert.match(reason,/素材或范围/);assert.doesNotMatch(reason,/EXPORT_BLOCKED|PRIVATE|\/Users\//);
 });
 test('changed export source directs the desktop user to relink or import again', () => {
   const h = harness({projectId: PROJECT, record: {id: 'changed-source', projectId: PROJECT, status: 'failed',
-    error: {code: 'MANAGED_SOURCE_CHANGED'}}, attempted: true, phase: 'ready'});
+    error: {code: 'MANAGED_SOURCE_CHANGED'}}, submitting: true, phase: 'ready'});
   const reason = find(h.render(), 'export-failure-reason').props.children;
   assert.equal(reason, '导出素材文件已更改。请重新链接或重新导入素材，再导出。');
 });
@@ -103,7 +132,7 @@ test('failed and cancelled exports return to step one for an explicit new check 
   let reviewVersion=0;
   const calls:string[]=[];
   const checkAction={type:'button',props:{'data-testid':'retry-check',onClick:()=>calls.push('check')}};
-  const h=harness({projectId:PROJECT,record,attempted:true,phase:'ready',checkAction,onReexport:()=>{
+  const h=harness({projectId:PROJECT,record,submitting:true,phase:'ready',checkAction,onReexport:()=>{
    record=null;
    reviewVersion++;
    calls.push('review');
@@ -123,7 +152,7 @@ test('failed and cancelled exports return to step one for an explicit new check 
   assert.equal(find(tree,'export-workflow').props['data-step'],1);
   assert.equal(find(tree,'export-workflow-next').props.disabled,true);
   find(tree,'retry-check').props.onClick();
-  h.render({attempted:false,phase:'checking'});
+  h.render({submitting:false,phase:'checking'});
   tree=h.render({phase:'ready'});
   assert.equal(find(tree,'export-workflow-next').props.disabled,false);
   find(tree,'export-workflow-next').props.onClick();
@@ -146,7 +175,7 @@ test('a failed result cannot start another export while a request is busy or unk
  const h=harness({projectId:PROJECT,record,onReexport:()=>assert.fail('stale retry')});
  const previous=find(h.render(),'export-workflow-reexport');
  for (const next of [{...record,status:'queued'},{...record,status:'running'},null]) {
-  assert.equal(find(h.render({record:next,attempted:true,pendingExport:next===null}),'export-workflow-reexport'),undefined);
+  assert.equal(find(h.render({record:next,submitting:true,pendingExport:next===null}),'export-workflow-reexport'),undefined);
   previous.props.onClick();
  }
  h.render({record:{...record,id:'new-failed-export'},pendingExport:false});
@@ -177,7 +206,7 @@ test('a completed output can open another review, and stale or blocked success c
 });
 
 test('unmeasurable activity stays indeterminate and observations cannot cross export identities',()=>{
- const h=harness({projectId:'p',attempted:true,record:{id:'e',status:'running'},activity:{projectId:'p',exportId:'e',status:'running',stage:'encoding',progress:null,elapsedSeconds:4,cancelled:false}});
+ const h=harness({projectId:'p',submitting:true,record:{id:'e',status:'running'},activity:{projectId:'p',exportId:'e',status:'running',stage:'encoding',progress:null,elapsedSeconds:4,cancelled:false}});
  let tree=h.render();assert.ok(find(tree,'export-workflow-indeterminate'));assert.equal(nodes(tree).some(node=>node.type==='Progress'),false);assert.equal(find(tree,'export-workflow-progress').props.children,'进度暂不可测');
  tree=h.render({activity:{projectId:'p',exportId:'e',status:'running',stage:'encoding',progress:42,elapsedSeconds:4,cancelled:false}});assert.equal(nodes(tree).find(node=>node.type==='Progress')?.props.value,42);
  tree=h.render({activity:{projectId:'other',exportId:'e',status:'running',stage:'encoding',progress:99,elapsedSeconds:4,cancelled:false}});assert.ok(find(tree,'export-workflow-indeterminate'));
@@ -211,7 +240,7 @@ test('confirmation follows the latest cancellation callback when the same export
 test('an old cancel button cannot target a replacement export and project changes reset the workflow',async()=>{
  const calls:string[]=[],h=harness({projectId:'p',record:{id:'e',status:'running'},onCancel:()=>{calls.push('old');}});const old=find(h.render(),'export-workflow-cancel').props.onClick;
  h.render({record:{id:'replacement',status:'running'},onCancel:()=>{calls.push('new');}});old();await flush();assert.deepEqual(calls,[]);
- assert.equal(find(h.render({projectId:'new',record:null,attempted:false,phase:'idle'}),'export-workflow').props['data-step'],1);
+ assert.equal(find(h.render({projectId:'new',record:null,submitting:false,phase:'idle'}),'export-workflow').props['data-step'],1);
 });
 
 

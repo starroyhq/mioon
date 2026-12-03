@@ -78,7 +78,9 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     emit({ phase: 'error', autosavePaused: true, draftRetry: retry, draftFailure: state.draftFailure?.kind === 'unknown' ? state.draftFailure : observed, draftError: message(error), draftErrorDisplay: recoveryErrorMessage(error) });
   }
   function intentFailure(error: unknown, unknown = false) {
-    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: timelineRenderLimitMessage(error) ?? recoveryErrorMessage(error), intentUncertain: unknown });
+    const failure = localDeliveryFailure(error);
+    const limit = failure.kind === 'unknown' ? null : timelineRenderLimitMessage(error);
+    emit({ intentPhase: 'error', intentFailure: failure, intentError: message(error), intentErrorDisplay: limit ?? recoveryErrorMessage(error), intentUncertain: unknown });
   }
   function validateEnvelope(value: LocalDeliveryEnvelope, projectId: string): LocalDeliverySupported {
     const parsed = schemas.envelope.safeParse(value);
@@ -312,7 +314,7 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     /** Read-only status check for the retained intent. It never renders, and
      * the caller decides how to present `accepted`/`not_executed`/`unavailable`. */
     async checkIntent(token = capture()): Promise<LocalDeliveryCheckResult | null> {
-      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || !transport.check) return null;
+      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || preparationUnconfirmed() || !transport.check) return null;
       const intent = copy(envelope.intent);
       try {
         const result = await transport.check({ ...authority(envelope), projectId: envelope.projectId, intentId: intent.intentId });
@@ -323,7 +325,7 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     /** Clear the retained intent with its CAS revision. Drafts, receipts,
      * exports and files remain untouched; only the companion slot changes. */
     async discardIntent(token = capture()): Promise<boolean> {
-      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || !transport.discardIntent) return false;
+      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || preparationUnconfirmed() || !transport.discardIntent) return false;
       const previous = copy(envelope), retained = envelope.intent;
       const owner = generation;
       operation = {}; readSerial++; emit({ busy: true, intentError: '', intentErrorDisplay: undefined });
@@ -333,7 +335,11 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         sync(); if (!belongs(owner)) return false;
         const next = validateEnvelope(result, previous.projectId);
         if (next.intent !== null || next.intentRevision <= previous.intentRevision) throw localDeliveryProtocolError();
-        receive(next, previous); emit({ intent: null, intentPhase: 'idle', intentUncertain: false, intentFailure: null,
+        receive(next, previous);
+        // A successful discard closes the CAS for this exact intent. An empty
+        // read alone cannot release an unacknowledged preparation.
+        if (uncertain.get(previous.projectId)?.intentId === retained.intentId) uncertain.delete(previous.projectId);
+        emit({ intent: null, intentPhase: 'idle', intentUncertain: false, intentFailure: null,
           intentError: '', intentErrorDisplay: undefined }); return true;
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, false); return false; }
       finally { operation = null; if (belongs(owner)) { emit({ busy: false }); schedule(); } }

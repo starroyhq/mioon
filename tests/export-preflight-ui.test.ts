@@ -321,6 +321,29 @@ test('definite prepare refusals consume only the old confirmation and show their
   }
 });
 
+test('confirmation consumes its binding before prepare settles and shows the disabled submitting control', async () => {
+  const f = fixture(), binding = (await f.ready()).binding;
+  assert.equal(f.controller.takeExportBinding(binding), binding);
+  const panel = renderPanel({state:f.state(), pendingRecovery:'retained original'});
+  assert.equal(panel.props.submitting, true);
+  const button = findNode(panel, 'preflight-export');
+  assert.equal(button.props.disabled, true);
+  assert.match(textOf(button), /正在提交/u);
+  assert.equal(f.controller.takeExportBinding(binding), null);
+});
+
+test('unconfirmed preparation exposes read-only check and explicit recovery in the result panel', () => {
+  const actions: string[] = [];
+  const panel = renderPanel({pendingExport:true, pendingRecovery:'retained original',
+    onRetryPending: () => actions.push('check'), onContinuePending: () => actions.push('resume')});
+  assert.deepEqual(actions, []);
+  (findNode(panel.props.pendingRecovery, 'reload-local-delivery').props.onClick as () => void)();
+  assert.deepEqual(actions, ['check']);
+  (findNode(panel.props.pendingRecovery, 'recover-original-delivery').props.onClick as () => void)();
+  assert.deepEqual(actions, ['check','resume']);
+  assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+});
+
 test('primary settings precede optional recovery while recovery needing attention remains open',()=>{
   const normal=renderPanel({recovery:'local recovery controls',recoveryRequired:false,loudness:'real loudness controls'});
   assert.equal(findNode(normal,'export-recovery-details').props.open,false);

@@ -3146,8 +3146,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     onRestore: (draft: {raw: {deliveryName: string}}, captured: {scope: string; nameVersion: number}) => deliveryNameRef.current?.controller.choose(draft.raw.deliveryName, captured.scope, captured.nameVersion) === true,
     onAccepted: async ({ intent }: {intent: {input: {projectId: string}}}) => { if (currentProject.current === intent.input.projectId) await refresh(intent.input.projectId); } } as unknown as Parameters<typeof useLocalDelivery>[0]) as unknown as LocalDeliveryRuntime;
   localDeliveryRef.current = localDelivery;
-  async function runPendingExportCheck(intentId: string, force = false): Promise<void> {
-    if (!force && pendingExportCheckFlight.current === intentId) return;
+  async function runPendingExportCheck(intentId: string): Promise<void> {
+    if (pendingExportCheckFlight.current === intentId) return;
     pendingExportCheckFlight.current = intentId;
     const projectId = currentProject.current;
     if (!projectId) return;
@@ -3161,7 +3161,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
         // The current window is already running this export. Poll the read-only
         // check rather than starting another execution.
         setPendingExportCheck(null);
-        window.setTimeout(() => { if (currentProject.current === projectId && localDeliveryRef.current?.state.intent?.intentId === intentId) void runPendingExportCheck(intentId, true); }, 800);
+        window.setTimeout(() => { if (currentProject.current === projectId && localDeliveryRef.current?.state.intent?.intentId === intentId) void runPendingExportCheck(intentId); }, 800);
         return;
       }
       if (result.status === 'accepted') {
@@ -3190,22 +3190,38 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       if (pendingExportCheckFlight.current === intentId) pendingExportCheckFlight.current = null;
     }
   }
+  async function recheckPendingExport(): Promise<void> {
+    const projectId = currentProject.current, controller = localDeliveryRef.current!.controller;
+    const before = controller.getState();
+    const intentId = before.retainedPreparation?.intentId ?? before.intent?.intentId;
+    if (!projectId || !intentId) return;
+    await controller.load();
+    if (currentProject.current === projectId && controller.getState().intent?.intentId === intentId) {
+      await runPendingExportCheck(intentId);
+    }
+  }
   async function continuePendingExport(): Promise<void> {
-    const state = localDeliveryRef.current!.controller.getState(), intent = state.intent;
-    if (!intent || intent.outcome.status !== 'pending') return;
-    if (dataRef.current.timeline?.revision !== intent.baseRevision) { setPendingExportCheck({kind: 'timeline_changed'}); return; }
+    const controller = localDeliveryRef.current!.controller;
+    const state = controller.getState(), intent = state.intent, retained = state.retainedPreparation;
+    const original = retained ?? intent;
+    if (!original || !retained && intent?.outcome.status !== 'pending') return;
     const projectId = currentProject.current; if (!projectId) return;
-    const token = localDeliveryRef.current!.controller.capture();
-    const result = await localDeliveryRef.current!.controller.recover(token) as {id?: string} | null;
-    const after = localDeliveryRef.current!.controller.getState();
+    if (dataRef.current.timeline?.revision !== original.baseRevision) {
+      await recheckPendingExport();
+      return;
+    }
+    const token = controller.capture();
+    const result = await controller.recover(token);
+    const after = controller.getState();
     if (currentProject.current !== projectId) return;
-    if (result && after.intent?.outcome.status === 'accepted') {
+    if (result && after.intent?.intentId === original.intentId && after.intent.outcome.status === 'accepted') {
       await refresh(projectId);
+      if (currentProject.current !== projectId) return;
       setDeliveryAttempt({projectId, id: after.intent.outcome.exportId});
       setShowExports(false); setPendingExportCheck(null);
       return;
     }
-    if (after.intent?.outcome.status === 'not_applied') { setPendingExportCheck({kind: 'not_executed_reason', errorCode: after.intent.outcome.code}); return; }
+    if (after.intent?.intentId === original.intentId && after.intent.outcome.status === 'not_applied') { setPendingExportCheck({kind: 'not_executed_reason', errorCode: after.intent.outcome.code}); return; }
     setPendingExportCheck({kind: 'unavailable'});
   }
   async function discardPendingExport(): Promise<void> {
@@ -3226,8 +3242,10 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
   const canOpenExport = Boolean(data.project && timeline?.id && !loading);
   const canCheckExport = Boolean(canOpenExport && Number.isSafeInteger(timeline!.revision) && timeline!.revision > 0 && online && auth === true && !deliveryName.error && !exportRange.error && (!localDelivery.state.baselineConflict && !localDelivery.state.candidate));
   const pendingTimelineExport = activePending.some(entry => entry.key === 'timeline:render:export') || (localDelivery.state.pending);
+  const originalPreparation = localDelivery.state.retainedPreparation;
+  const unconfirmedPreparation = Boolean(originalPreparation && localDelivery.state.intent?.intentId !== originalPreparation.intentId);
   const retainedExportOutcome = localDelivery.state.intent?.outcome;
-  const exportRecoveryView: PendingExportCheckView | null = retainedExportOutcome?.status === 'failed'
+  const exportRecoveryView: PendingExportCheckView | null = unconfirmedPreparation ? null : retainedExportOutcome?.status === 'failed'
     ? {kind: 'retained_limit', limitIssue: retainedExportOutcome.details} : pendingExportCheck;
   // Opening export checks a retained intent exactly once. The read-only check
   // never renders; only an accepted receipt is adopted through the original
@@ -3242,6 +3260,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     // intent; the previous result stays in export history. Only a pending intent
     // resolved by this open's check adopts its result once.
     if (intent?.outcome.status === 'accepted') return;
+    if (state?.retainedPreparation && state.retainedPreparation.intentId !== intent?.intentId) return;
     if (!intent || intent.outcome.status !== 'pending') {
       if (!intent) { pendingExportCheckFlight.current = null; setPendingExportCheck(null); }
       return;
@@ -3250,7 +3269,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     void runPendingExportCheck(intent.intentId);
   }, [showDelivery, showExports, workbenchReady, online, auth, loading,
     localDelivery.state.busy, localDelivery.state.phase, localDelivery.state.intent?.intentId,
-    localDelivery.state.intent?.outcome.status]);
+    localDelivery.state.intent?.outcome.status, localDelivery.state.retainedPreparation?.intentId]);
   // Closing the export dialog does not cancel an accepted export. A queued or
   // running attempt keeps its result view so reopening shows the live progress;
   // only a terminal success/failure/cancellation starts the next visit at step 1.
@@ -4517,23 +4536,32 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     const sampleContextKey = sample ? sampleExportContextKey() : null;
     if (sample) setExportPreviewAttempt({ scope: exportCheckContext().scope, timelineId: dataRef.current!.timeline.id, contextKey: sampleContextKey, input: structuredClone(input), submitting: true, exportId: null, receipt: null });
     let presentedRefusal = false;
-    const result = (purpose === 'export'
-      ? await localDeliveryRef.current!.controller.submit(input as never, {
-        canExecute: () => isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey()),
-        nameCapture: deliveryCapture, outputLocale: locale,
-        onPrepareRejected: error => {
-          if (!exportInput || !isCurrent(captured) || deliveryPanelChoice !== panelIntent.current ||
-              sample && sampleContextKey !== sampleExportContextKey()) return;
-          presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, error) && !sample;
-        },
-      })
-      : await run(`timeline:render:${purpose}`, 'timeline.render', input)) as {id?: string; [key: string]: unknown} | null | undefined;
-    if (sample) setExportPreviewAttempt(previous => (previous?.input.requestId === input.requestId ? { ...previous, submitting: false, ...(result && isTimelineRenderRecord(result, input) ? { exportId: result.id as string, receipt: result } : {}) } : previous) as typeof previous);
-    if (!result && !presentedRefusal && purpose === 'export' && isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey())) {
-      const state = localDeliveryRef.current?.controller.getState?.();
-      notify(state?.intentErrorDisplay ?? state?.draftErrorDisplay ?? msg('recovery.notice.unconfirmed'), 'error');
+    try {
+      const result = (purpose === 'export'
+        ? await localDeliveryRef.current!.controller.submit(input as never, {
+          canExecute: () => isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey()),
+          nameCapture: deliveryCapture, outputLocale: locale,
+          onPrepareRejected: error => {
+            if (!exportInput || !isCurrent(captured) || deliveryPanelChoice !== panelIntent.current ||
+                sample && sampleContextKey !== sampleExportContextKey()) return;
+            presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, error) && !sample;
+          },
+        })
+        : await run(`timeline:render:${purpose}`, 'timeline.render', input)) as {id?: string; [key: string]: unknown} | null | undefined;
+      if (sample) setExportPreviewAttempt(previous => (previous?.input.requestId === input.requestId ? { ...previous, submitting: false, ...(result && isTimelineRenderRecord(result, input) ? { exportId: result.id as string, receipt: result } : {}) } : previous) as typeof previous);
+      if (!result && !presentedRefusal && purpose === 'export' && isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey())) {
+        const state = localDeliveryRef.current?.controller.getState?.();
+        if (!sample && !state?.pending && exportInput && deliveryPanelChoice === panelIntent.current) {
+          const outcome = state?.intent?.input.requestId === input.requestId ? state.intent.outcome : null;
+          const code = outcome?.status === 'not_applied' ? outcome.code : state?.draftFailure?.code ?? state?.intentFailure?.code;
+          presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, {code});
+        }
+        if (!presentedRefusal) notify(state?.intentErrorDisplay ?? state?.draftErrorDisplay ?? msg('recovery.notice.unconfirmed'), 'error');
+      }
+      if (result) { const matchingDelivery = !deliveryCapture || deliveryNameRef.current?.controller.acknowledge(deliveryCapture, result); if (purpose === 'preview') { updateView('activeMode', 'editing'); setPreviewKind('timeline'); } else if (!sample && matchingDelivery && deliveryPanelChoice === panelIntent.current && deliveryProjectId === currentProject.current && deliveryRangeVersion === exportCheckContext().rangeVersion) { setDeliveryAttempt({ projectId: deliveryProjectId as string, id: result.id as string }); setShowExports(false); return; } if (purpose !== 'preview' && !sample) notify(msg('shell.timelineExportStarted')); }
+    } finally {
+      if (exportInput) selectedPreflight.controller.finishSubmission(exportInput);
     }
-    if (result) { const matchingDelivery = !deliveryCapture || deliveryNameRef.current?.controller.acknowledge(deliveryCapture, result); if (purpose === 'preview') { updateView('activeMode', 'editing'); setPreviewKind('timeline'); } else if (!sample && matchingDelivery && deliveryPanelChoice === panelIntent.current && deliveryProjectId === currentProject.current && deliveryRangeVersion === exportCheckContext().rangeVersion) { setDeliveryAttempt({ projectId: deliveryProjectId as string, id: result.id as string }); setShowExports(false); return; } if (purpose !== 'preview' && !sample) notify(msg('shell.timelineExportStarted')); }
   }
   async function previewSource(asset: AppAsset): Promise<void> {
     if(asset.sha256===null&&['video/mp4','video/webm'].includes(asset.mimeType)){const prepared=await prepareStrongAsset(asset,'frame');if(!prepared)return;asset=prepared;}
@@ -6166,7 +6194,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       preflightState={sampleExportPreflight.state as never}
       onGenerate={generateSampleExport}
       onRegisterMediaPause={registerExportPreviewPause} onBeforePlay={beforeExportPreviewPlay}
-    />} recoveryRequired={Boolean(localDelivery.state.candidate || localDelivery.state.baselineConflict || localDelivery.state.autosavePaused || localDelivery.state.draftFailure || localDelivery.state.draftError || localDelivery.state.intentUncertain || localDelivery.state.intentFailure || localDelivery.state.intentError || localDelivery.state.phase === 'error' || localDelivery.state.retainedPreparation && localDelivery.state.intent?.intentId !== localDelivery.state.retainedPreparation.intentId || localDelivery.state.intent && localDelivery.state.intent.outcome.status !== 'accepted')} loudness={<><TimelineDialogueLoudness loudness={dialogueLoudness} /><TimelineMixLoudness loudness={timelineMixLoudness} onRevokeApply={() => timelineLoudnessApply.controller!.revoke()} apply={<TimelineLoudnessApply apply={timelineLoudnessApply} observation={timelineMixLoudness.state} onOpenTasks={() => openTasks()} />} /></>} recovery={<DeliveryDraftRecovery state={localDelivery.state} controller={localDelivery.controller} disabled={!online || auth !== true || loading} onReexport={() => { void checkTimelineExport(exportCheckView); }} />} state={exportPreflight.state as never} timeline={timeline} deliveryName={deliveryName.value} deliveryNameError={deliveryName.error} deliveryNameDisabled={!deliveryNameContext().enabled} onDeliveryNameChange={(value: string) => { if (deliveryName.controller!.choose(value, deliveryName.scope, deliveryName.version)) exportPreflight.controller!.setContext(exportCheckContext()); }} rangeDraft={exportRange.draft} exportRange={exportRange.value} rangeError={exportRange.error} rangeDisabled={!exportRangeContext().enabled} onRangeChange={((draft: ExportRangeDraft) => { if (exportRange.controller!.chooseRange(draft, exportRange.scope, exportRange.version)) exportPreflight.controller!.setContext(exportCheckContext()); }) as never} exportSettings={exportSettings.value as never} settingsDisabled={!exportSettingsContext().enabled} onSettingsChange={(value: unknown) => { if (exportSettings.controller!.choose(value, exportSettings.scope, exportSettings.version)) exportPreflight.controller!.setContext(exportCheckContext()); }} projectName={data.project?.name} canCheck={canCheckExport} exportBusy={Boolean(busy['timeline:render:export']) || localDelivery.state.busy} pendingExport={pendingTimelineExport} dirty={inspectorDirty || formatDirty} onCheck={() => checkTimelineExport(exportCheckView)} onExport={(binding: unknown) => renderTimeline('export', binding)} onUncheckedExport={renderUncheckedTimeline} pendingExportCheck={exportRecoveryView} onContinuePending={() => { void continuePendingExport(); }} onDiscardPending={() => { void discardPendingExport(); }} onRetryPending={() => { const intent = localDelivery.state.intent; if (intent) void runPendingExportCheck(intent.intentId, true); }} reviewVersion={deliveryReviewVersion} downloadEnabled={true} renderRecord={formalExportRecord as never} onTasks={() => openTasks()} /></AgentDockPane><AgentDockPane id="delivery-history-pane" labelledBy="delivery-history-tab" visible={showExports} fallbackFocus="[data-testid=delivery-page-compose]"><ExportHistoryList outputAssets={data.assets} onClose={() => {markPanelIntent();setShowDelivery(false);exportPreviewPause.current?.();}} fileRecoveryEnabled={true} onReexport={exportId => reviewNewTimelineExport(exportId, true)} reexportDisabled={!timeline?.clips.length || pendingTimelineExport || Boolean(busy['timeline:render:export']) || localDelivery.state.busy} projectId={data.project?.id} samplePeak={exportSamplePeak as never} loudness={exportLoudness as never} orderedExports={orderedExports} projectName={data.project?.name} timelineRevision={timeline?.revision} /></AgentDockPane></DeliveryWorkspace></AgentDockPane></WorkbenchDialogContent></Dialog>
+    />} recoveryRequired={Boolean(localDelivery.state.candidate || localDelivery.state.baselineConflict || localDelivery.state.autosavePaused || localDelivery.state.draftFailure || localDelivery.state.draftError || localDelivery.state.intentUncertain || localDelivery.state.intentFailure || localDelivery.state.intentError || localDelivery.state.phase === 'error' || localDelivery.state.retainedPreparation && localDelivery.state.intent?.intentId !== localDelivery.state.retainedPreparation.intentId || localDelivery.state.intent && localDelivery.state.intent.outcome.status !== 'accepted')} loudness={<><TimelineDialogueLoudness loudness={dialogueLoudness} /><TimelineMixLoudness loudness={timelineMixLoudness} onRevokeApply={() => timelineLoudnessApply.controller!.revoke()} apply={<TimelineLoudnessApply apply={timelineLoudnessApply} observation={timelineMixLoudness.state} onOpenTasks={() => openTasks()} />} /></>} recovery={<DeliveryDraftRecovery state={localDelivery.state} controller={localDelivery.controller} disabled={!online || auth !== true || loading} onReexport={() => { void checkTimelineExport(exportCheckView); }} />} state={exportPreflight.state as never} timeline={timeline} deliveryName={deliveryName.value} deliveryNameError={deliveryName.error} deliveryNameDisabled={!deliveryNameContext().enabled} onDeliveryNameChange={(value: string) => { if (deliveryName.controller!.choose(value, deliveryName.scope, deliveryName.version)) exportPreflight.controller!.setContext(exportCheckContext()); }} rangeDraft={exportRange.draft} exportRange={exportRange.value} rangeError={exportRange.error} rangeDisabled={!exportRangeContext().enabled} onRangeChange={((draft: ExportRangeDraft) => { if (exportRange.controller!.chooseRange(draft, exportRange.scope, exportRange.version)) exportPreflight.controller!.setContext(exportCheckContext()); }) as never} exportSettings={exportSettings.value as never} settingsDisabled={!exportSettingsContext().enabled} onSettingsChange={(value: unknown) => { if (exportSettings.controller!.choose(value, exportSettings.scope, exportSettings.version)) exportPreflight.controller!.setContext(exportCheckContext()); }} projectName={data.project?.name} canCheck={canCheckExport} exportBusy={Boolean(busy['timeline:render:export']) || localDelivery.state.busy} pendingExport={pendingTimelineExport} dirty={inspectorDirty || formatDirty} onCheck={() => checkTimelineExport(exportCheckView)} onExport={(binding: unknown) => renderTimeline('export', binding)} onUncheckedExport={renderUncheckedTimeline} pendingExportCheck={exportRecoveryView} pendingRecovery={localDelivery.state.pending && (unconfirmedPreparation || retainedExportOutcome?.status === 'pending') ? <DeliveryDraftRecovery state={localDelivery.state} controller={localDelivery.controller} originalOnly /> : null} recoveryDisabled={!online || auth !== true || loading || localDelivery.state.phase === 'loading'} onContinuePending={() => { void continuePendingExport(); }} onDiscardPending={() => { void discardPendingExport(); }} onRetryPending={() => { void recheckPendingExport(); }} reviewVersion={deliveryReviewVersion} downloadEnabled={true} renderRecord={formalExportRecord as never} onTasks={() => openTasks()} /></AgentDockPane><AgentDockPane id="delivery-history-pane" labelledBy="delivery-history-tab" visible={showExports} fallbackFocus="[data-testid=delivery-page-compose]"><ExportHistoryList outputAssets={data.assets} onClose={() => {markPanelIntent();setShowDelivery(false);exportPreviewPause.current?.();}} fileRecoveryEnabled={true} onReexport={exportId => reviewNewTimelineExport(exportId, true)} reexportDisabled={!timeline?.clips.length || pendingTimelineExport || Boolean(busy['timeline:render:export']) || localDelivery.state.busy} projectId={data.project?.id} samplePeak={exportSamplePeak as never} loudness={exportLoudness as never} orderedExports={orderedExports} projectName={data.project?.name} timelineRevision={timeline?.revision} /></AgentDockPane></DeliveryWorkspace></AgentDockPane></WorkbenchDialogContent></Dialog>
     <Dialog open={showTasks} onOpenChange={open => { if (!open) { markPanelIntent(); setShowTasks(false); } }}><WorkbenchDialogContent title={t('shell.tasks')} size="large" keepMounted hidden={!showTasks} inert={!showTasks} data-testid="task-center-dialog"><AgentDockPane id="right-dock-tasks" labelledBy="right-dock-tasks-tab" visible={showTasks} fallbackFocus="[data-testid=right-dock-tab-properties]"><TaskCenter scenes={sceneTaskCenterEntries(sceneTasks, { ...sceneTaskContext, busy: scenes.state.phase !== 'idle' })} dispositions={taskDispositions} selectedTaskId={selectedTaskId} taskViewScope={taskViewScope} fcpExports={fcpExportTaskCenterEntries(projectFcpTasks, fcpTaskHandlers)} onOpenExportHistory={openExportHistory} captureView={captureTaskView} activeCount={activeCount + activeRenderCount + activeClipAudioCount + activeFcpExportCount + sceneTasks.filter(sceneTaskActive).length} pending={pending as never} busy={busy} jobs={jobs} data={data as never} reconcileIds={reconcileIds as never} setReconcileIds={setReconcileIds as never} run={run as never} retryGeneration={retryGeneration as never} mockGenerationAvailable={mockGenerationAvailable} onInspectJob={inspectTaskJob as never} context={context} confirm={confirm as never} isCurrent={isCurrent as never} tasks={taskState as never} onRecover={recoverTask as never} onReload={(() => tasksRef.current!.load(currentProject.current as string)) as never} onAdopt={adoptLegacyTask as never} /></AgentDockPane></WorkbenchDialogContent></Dialog>
     {showProjectChooser && <Modal title={t('projects.openWorkspace')} onClose={() => setShowProjectChooser(false)}><div className="project-chooser-list">{projects.map(project => <Button variant="ghost" key={project.id} onClick={async () => { if (await selectProject(project.id)) setShowProjectChooser(false); }}><Icon name="folder" size={16} />{project.name}</Button>)}</div></Modal>}
     {toast && <div className={`workbench-toast ${toast.type}`} data-testid="global-toast" data-text-selectable role={toast.type === 'error' ? 'alert' : 'status'}><Icon name={toast.type === 'success' ? 'check' : 'info'} size={17} /><span>{renderImportFeedback(locale, toast.message)}</span>{toast.action && <Button type="button" variant="ghost" size="sm" className="workbench-toast-action" data-testid="global-toast-action" onClick={() => { toast.action?.onClick(); }}>{renderImportFeedback(locale, toast.action.label)}</Button>}<Button variant="ghost" className="icon-button small" aria-label={t('shell.dismissNotice')} onClick={() => setToast(null)}><Icon name="close" size={15} /></Button></div>}

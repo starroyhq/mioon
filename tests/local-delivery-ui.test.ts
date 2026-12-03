@@ -253,6 +253,46 @@ test('explicit recovery retries only the retained unacknowledged preparation the
   assert.equal(f.state().deliveryName, 'New title'); assert.equal(f.state().dirty, true); assert.equal(f.accepted[0].recovered, true);
 });
 
+test('an explicit unknown prepare remains recoverable after a read-only check and reuses the original identity', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new LocalDeliveryRequestError('unknown', 'TIMELINE_LIMIT', 409,
+    {limit:'clips',actual:101,maximum:100}, 'unknown'); };
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: () => assert.fail('explicit unknown is not a refusal')}), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  assert.equal(f.state().busy, false);
+  assert.equal(f.state().pending, true);
+  assert.equal(f.state().intentErrorDisplay?.key, 'recovery.notice.unconfirmed');
+  await f.controller.load();
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','get']);
+  assert.deepEqual(f.state().retainedPreparation, original);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.recover());
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','get','prepare','recover']);
+  assert.deepEqual(f.calls[3].input, original);
+});
+
+test('checking and discarding must target the original unknown preparation', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new Error('lost prepare acknowledgement'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write(pendingSupport());
+  await f.controller.load();
+  assert.equal(await f.controller.checkIntent(), null);
+  assert.equal(await f.controller.discardIntent(), false);
+  assert.equal(f.calls.some(call => call.method === 'check' || call.method === 'discardIntent'), false);
+  assert.equal(f.state().retainedPreparation?.intentId, original.intentId);
+  f.write({...pendingSupport(), intentRevision: 2, intent: {...pendingSupport().intent!, intentId: original.intentId, input: original.input}});
+  await f.controller.load();
+  assert.equal((await f.controller.checkIntent())?.status, 'not_executed');
+  assert.equal(await f.controller.discardIntent(), true);
+  assert.equal(f.state().retainedPreparation, null);
+  assert.equal(f.state().pending, false);
+  assert.equal(f.controller.canPrepare(), true);
+});
+
 test('a prepared intent with a different locale cannot authorize export dispatch', async t => {
   const f=fixture(t);
   await f.controller.load();
@@ -296,6 +336,34 @@ test('accepted fresh title remains clean through parent refresh and later name a
   f.edit('New keystroke'); assert.equal(f.controller.hasUnsaved(), true); await f.controller.flush(); assert.equal(f.controller.hasUnsaved(), false);
 });
 
+
+test('lost execution reply recovers the committed export without preparing or executing again', async t => {
+  const f = fixture(t); await f.controller.load();
+  const committed: {envelope: LocalDeliverySupported; response: ReturnType<typeof receipt>}[] = [];
+  f.overrides.execute = () => {
+    const prepared = f.stored();
+    assert.ok(prepared.intent);
+    const response = receipt(prepared.intent.input);
+    const envelope: LocalDeliverySupported = {...prepared, intentRevision: prepared.intentRevision + 1, intent: {
+      ...prepared.intent, outcome: {status:'accepted',exportId:response.id,responseSha256:'d'.repeat(64),resolvedAt:stamp},
+    }};
+    committed.push({envelope,response});
+    f.write(envelope);
+    throw new Error('lost reply after commit');
+  };
+  assert.equal(await f.controller.submit(f.input()), null);
+  assert.equal(committed.length, 1);
+  const [saved] = committed;
+  assert.equal(f.state().pending, true);
+  assert.equal(f.state().busy, false);
+  f.overrides.check = input => ({status:'accepted',projectId,intentId:input.intentId,exportId:saved.response.id,exportStatus:'queued'});
+  assert.equal((await f.controller.checkIntent())?.status, 'accepted');
+  f.overrides.recover = () => saved;
+  assert.deepEqual(await f.controller.recover(), saved.response);
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','execute','check','recover']);
+  assert.deepEqual(f.calls[4].input, f.calls[2].input);
+  assert.equal(f.state().pending, false);
+});
 
 test('explicit recovery accepts terminal outcome revealed at the masked pending revision', async t => {
   const f = fixture(t); await f.controller.load(); await f.controller.submit(f.input(), { canExecute: () => false }); const original = f.stored();
