@@ -8,6 +8,7 @@ import { createLocalDeliveryClient, LocalDeliveryRequestError, localDeliveryFail
 import type { LocalDeliveryClient, LocalDeliveryFailure } from './local-delivery-client.ts';
 import type { EditorCloseOwnerSnapshot } from './editor-window-close.ts';
 import { readEditorRetentionIdentity } from './editor-window-close.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
 
 export interface LocalDeliveryContext {
   scope: string; projectId: string | null; timelineId: string | null; timelineRevision: number | null;
@@ -24,7 +25,7 @@ export interface LocalDeliveryState {
   deliveryName: string; dirty: boolean; baseline: { timelineId: string; baseRevision: number } | null; baselineConflict: boolean;
   candidate: LocalDeliveryDraftValue | null; savedAt: string | null; draftFailure: LocalDeliveryFailure | null; draftError: string; draftErrorDisplay?: MessageDescriptor;
   autosavePaused: boolean; leaveWithoutSaving: boolean; draftRetry: 'same' | 'current' | null; retainedDraftWrite: LocalDeliveryDraftPut | null;
-  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'error';
+  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'failed' | 'error';
   intentUncertain: boolean; intentFailure: LocalDeliveryFailure | null; intentError: string; intentErrorDisplay?: MessageDescriptor; busy: boolean; pending: boolean;
 }
 export interface LocalDeliveryAccepted {
@@ -77,7 +78,9 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     emit({ phase: 'error', autosavePaused: true, draftRetry: retry, draftFailure: state.draftFailure?.kind === 'unknown' ? state.draftFailure : observed, draftError: message(error), draftErrorDisplay: recoveryErrorMessage(error) });
   }
   function intentFailure(error: unknown, unknown = false) {
-    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: recoveryErrorMessage(error), intentUncertain: unknown });
+    const failure = localDeliveryFailure(error);
+    const limit = failure.kind === 'unknown' ? null : timelineRenderLimitMessage(error);
+    emit({ intentPhase: 'error', intentFailure: failure, intentError: message(error), intentErrorDisplay: limit ?? recoveryErrorMessage(error), intentUncertain: unknown });
   }
   function validateEnvelope(value: LocalDeliveryEnvelope, projectId: string): LocalDeliverySupported {
     const parsed = schemas.envelope.safeParse(value);
@@ -311,18 +314,34 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     /** Read-only status check for the retained intent. It never renders, and
      * the caller decides how to present `accepted`/`not_executed`/`unavailable`. */
     async checkIntent(token = capture()): Promise<LocalDeliveryCheckResult | null> {
-      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || !transport.check) return null;
-      const intent = copy(envelope.intent);
+      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope || !transport.check) return null;
+      const previous = envelope, retained = uncertain.get(previous.projectId);
+      const intentId = retained?.intentId ?? previous.intent?.intentId;
+      if (!intentId) return null;
       try {
-        const result = await transport.check({ ...authority(envelope), projectId: envelope.projectId, intentId: intent.intentId });
-        if (!isCurrent(token) || result.projectId !== envelope?.projectId || result.intentId !== intent.intentId) return null;
+        const result = await transport.check({ ...authority(previous), projectId: previous.projectId, intentId });
+        if (!isCurrent(token) || envelope !== previous || result.projectId !== previous.projectId || result.intentId !== intentId) return null;
+        // Use the server's check of the exact tombstone and receipt. If the
+        // local GET is stale, reconcile the real slot before releasing the
+        // old fence. An absent or newer slot by itself is insufficient.
+        const discarded = result.status === 'discarded' || (result.status === 'accepted' && result.discarded === true);
+        if (discarded && previous.intent?.intentId === intentId) await load();
+        if (!isCurrent(token)) return null;
+        const current = envelope;
+        if (discarded && loaded && retained && current && current.workspaceScope === retained.workspaceScope &&
+            uncertain.get(previous.projectId) === retained && current.intent?.intentId !== intentId &&
+            current.intentRevision > retained.expectedIntentRevision + 1) {
+          uncertain.delete(previous.projectId);
+          emit({intentUncertain: false, intentFailure: null, intentError: '', intentErrorDisplay: undefined});
+          schedule();
+        }
         return result;
-      } catch { return { status: 'unavailable', projectId: envelope?.projectId ?? context.projectId ?? '', intentId: intent.intentId }; }
+      } catch { return { status: 'unavailable', projectId: previous.projectId, intentId }; }
     },
     /** Clear the retained intent with its CAS revision. Drafts, receipts,
      * exports and files remain untouched; only the companion slot changes. */
     async discardIntent(token = capture()): Promise<boolean> {
-      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || !transport.discardIntent) return false;
+      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || preparationUnconfirmed() || !transport.discardIntent) return false;
       const previous = copy(envelope), retained = envelope.intent;
       const owner = generation;
       operation = {}; readSerial++; emit({ busy: true, intentError: '', intentErrorDisplay: undefined });
@@ -332,12 +351,18 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         sync(); if (!belongs(owner)) return false;
         const next = validateEnvelope(result, previous.projectId);
         if (next.intent !== null || next.intentRevision <= previous.intentRevision) throw localDeliveryProtocolError();
-        receive(next, previous); emit({ intent: null, intentPhase: 'idle', intentUncertain: false, intentFailure: null,
+        receive(next, previous);
+        // A successful discard closes the CAS for this exact intent. An empty
+        // read alone cannot release an unacknowledged preparation.
+        if (uncertain.get(previous.projectId)?.intentId === retained.intentId) uncertain.delete(previous.projectId);
+        emit({ intent: null, intentPhase: 'idle', intentUncertain: false, intentFailure: null,
           intentError: '', intentErrorDisplay: undefined }); return true;
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, false); return false; }
       finally { operation = null; if (belongs(owner)) { emit({ busy: false }); schedule(); } }
     },
-    async submit(input: LocalDeliveryRenderInput, {canExecute, nameCapture, outputLocale}: {canExecute?: () => boolean; nameCapture?: unknown; outputLocale?: Locale} = {}): Promise<unknown | null> {
+    async submit(input: LocalDeliveryRenderInput, {canExecute, nameCapture, outputLocale, onPrepareRejected}: {
+      canExecute?: () => boolean; nameCapture?: unknown; outputLocale?: Locale; onPrepareRejected?: (error: unknown) => void;
+    } = {}): Promise<unknown | null> {
       if (!canPrepare() || !context.projectId || !context.timelineId || !context.timelineRevision || !isRenderInput(input) || input.projectId !== context.projectId || input.expectedRevision !== context.timelineRevision || input.purpose !== 'export' ||
           (context.deliveryName === '' ? Object.hasOwn(input, 'deliveryName') : input.deliveryName !== context.deliveryName)) return null;
       const token = capture(), owner = generation;
@@ -348,21 +373,41 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         timelineId: context.timelineId!, baseRevision: context.timelineRevision!, draft, input: exact, ...(outputLocale ? {outputLocale} : {}) };
       if (!schemas.prepare.safeParse(preparedInput).success) { intentFailure(localDeliveryProtocolError()); return null; }
       const lock = {}; operation = lock; readSerial++; uncertain.set(previous.projectId, copy(preparedInput)); emit({ busy: true, intentPhase: 'preparing', intentUncertain: true, intentError: '', intentErrorDisplay: undefined, intentFailure: null });
+      let rereadConflict = false;
       try {
         let result: LocalDeliveryEnvelope;
         try { result = await transport.prepare(preparedInput); }
         catch (error) {
-          sync(); if (belongs(owner) && localDeliveryFailure(error).kind === 'refused') uncertain.delete(previous.projectId);
-          if (belongs(owner)) intentFailure(error, uncertain.has(previous.projectId)); return null;
+          sync();
+          if (!belongs(owner)) return null;
+          const {kind} = localDeliveryFailure(error);
+          // This is the first prepare for a fresh intent ID. A confirmed
+          // refusal releases only its fence, never one from a retry.
+          if (kind !== 'unknown') {
+            uncertain.delete(previous.projectId);
+            rereadConflict = kind === 'conflict';
+            if (rereadConflict) loaded = false;
+            onPrepareRejected?.(error);
+          }
+          intentFailure(error, uncertain.has(previous.projectId));
+          return null;
         }
         sync(); if (!belongs(owner)) return null;
         const next = validateEnvelope(result, previous.projectId);
         if (!next.intent || next.intent.intentId !== intentId || !sameRenderRequest(next.intent, preparedInput) || next.intent.timelineId !== preparedInput.timelineId || next.intent.baseRevision !== preparedInput.baseRevision || !sameLocalDeliveryValue(next.intent.draft, preparedInput.draft)) throw localDeliveryProtocolError();
-        receive(next, previous, 'intent'); uncertain.delete(previous.projectId); emit({ intentUncertain: false });
+        // Keep the original prepare through the execution ACK. A later read
+        // can hide the intent after a peer discards it while the ACK was lost.
+        receive(next, previous, 'intent');
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId || context.timelineRevision !== token.baseRevision || canExecute?.() === false) return null;
         return await executeOriginal(next, token, false, nameCapture ?? null);
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, uncertain.has(previous.projectId)); return null; }
-      finally { if (operation === lock) operation = null; if (belongs(owner)) { emit({ busy: false }); schedule(); } }
+      finally {
+        if (operation === lock) operation = null;
+        if (belongs(owner)) {
+          if (rereadConflict) await load();
+          if (belongs(owner)) { emit({ busy: false }); schedule(); }
+        }
+      }
     },
     async recover(token = capture()): Promise<unknown | null> {
       if (!isCurrent(token) || !context.visible || !context.connected || context.busy || !loaded || !envelope || operation || saving || draftRetryFlight) return null;
@@ -385,6 +430,10 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
           receive(next, previous, 'intent'); previous = copy(next);
         }
         if (!previous.intent || retained && (previous.intent.intentId !== retained.intentId || !sameRenderRequest(previous.intent, retained))) throw localDeliveryProtocolError();
+        if (previous.intent.outcome.status === 'failed') {
+          emit({intentErrorDisplay:timelineRenderLimitMessage(previous.intent.outcome), intentError:'TIMELINE_LIMIT'});
+          return null;
+        }
         const accepted = previous.intent.outcome.status === 'accepted';
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId ||
             (!accepted && context.timelineRevision !== token.baseRevision)) return null;

@@ -82,7 +82,8 @@ export function validateTimeline(timeline: TimelineRecord,assets: ReadonlyMap<st
 
 // Keep this projection and source order identical for both new exports and
 // preflight digests. Omitted legacy fields stay omitted in frozen responses.
-export function freezeTimelineSnapshot(timeline: TimelineRecord,assets: ReadonlyMap<string, ManagedAssetRecord>,exportSettings: unknown,deliveryInput: {deliveryName?: string;exportRange?: unknown}={}){
+export function freezeTimelineSnapshot(timeline: TimelineRecord,assets: ReadonlyMap<string, ManagedAssetRecord>,exportSettings: unknown,deliveryInput: {deliveryName?: string;exportRange?: unknown}={},
+ assertLimits?: (snapshot: unknown)=>void){
  const snapshot=JSON.parse(JSON.stringify({timeline,...volumeEnvelopeSnapshotFields(timeline),...timelineAudioRoleSnapshotFields(timeline),...timelineDeliveryNameFields(deliveryInput),...timelineExportRangeFields(deliveryInput),...(exportSettings===undefined?{}:{delivery:resolveTimelineExportDelivery(timeline,exportSettings)}),...timelineSubtitleSnapshotFields(timeline.subtitles),assets:[...new Set(timeline.clips.map(item=>item.assetId))].map(id=>{
   const source=assets.get(id);
   if(!source)throw Object.assign(Error('Timeline snapshot does not match managed asset'),{code:'TIMELINE_SOURCE_UNAVAILABLE'});
@@ -94,6 +95,7 @@ export function freezeTimelineSnapshot(timeline: TimelineRecord,assets: Readonly
  })}));
  const colourPlan=projectTimelineColourPlan(snapshot);
  if(colourPlan!==undefined)snapshot.colourPlan=colourPlan;
+ assertLimits?.(snapshot);
  if(!isVolumeEnvelopeProcessingSnapshot(snapshot))invalid('Invalid volume envelope processing snapshot or byte budget');
  return snapshot;
 }

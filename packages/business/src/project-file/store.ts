@@ -26,7 +26,7 @@ export interface ProjectStore extends Store, ProjectStoreContract<DatabaseSync> 
 // Only the exact store returned by this kernel has this capability. Copying
 // its public fields (even the native connection) must not manufacture a store
 // identity for the workspace compatibility boundary.
-const verifiedStores = new WeakMap<object, {readonly connection: ReturnType<typeof openProjectConnection>; readonly isClosed: () => boolean}>();
+const verifiedStores = new WeakMap<object, {readonly connection: ReturnType<typeof openProjectConnection>; readonly isClosed: () => boolean; readonly closing: AbortSignal}>();
 export function isProjectStore(value: unknown): value is ProjectStore {
   if (value === null || typeof value !== 'object') return false;
   const verified = verifiedStores.get(value);
@@ -35,6 +35,11 @@ export function isProjectStore(value: unknown): value is ProjectStore {
   return isProjectDatabase(connection.db) && store.db === connection.db && store.root === connection.projectDir
     && store.projectId === connection.projectId && store.projectFile === connection.projectFile && store.projectDir === connection.projectDir
     && store.localDir === connection.localDir && store.cacheDir === connection.cacheDir && store.tempDir === connection.tempDir;
+}
+
+export function projectStoreClosingSignal(store: ProjectStore): AbortSignal {
+  if (!isProjectStore(store)) throw new TypeError('A live project store is required');
+  return verifiedStores.get(store)!.closing;
 }
 
 /** Narrow metadata assertion over this exact kernel capability. A copied
@@ -276,8 +281,10 @@ function storeFromConnection(connection: ProjectConnection): ProjectStore {
     return result;
   };
   let closed = false;
+  const closing = new AbortController();
   const close = (): void => {
     if (closed) return;
+    closing.abort();
     connection.close();
     closeBackgroundTaskEvents(database);
     closed = true;
@@ -288,7 +295,7 @@ function storeFromConnection(connection: ProjectConnection): ProjectStore {
     localDir: connection.localDir, cacheDir: connection.cacheDir, tempDir: connection.tempDir, historyState: connection.historyState, historyAdmission: connection.historyAdmission,
     get, list, put, tx, close,
   };
-  verifiedStores.set(store, {connection, isClosed: () => closed});
+  verifiedStores.set(store, {connection, isClosed: () => closed, closing: closing.signal});
   return store;
 }
 

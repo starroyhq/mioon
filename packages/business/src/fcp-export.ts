@@ -1,6 +1,6 @@
 import {AsyncResource} from 'node:async_hooks';
 import {createHash, randomUUID} from 'node:crypto';
-import {constants, lstatSync, mkdirSync, openSync, closeSync, realpathSync, rmSync, statfsSync, writeFileSync} from 'node:fs';
+import {constants, lstatSync, mkdirSync, openSync, closeSync, fstatSync, ftruncateSync, fsyncSync, realpathSync, statfsSync, writeSync} from 'node:fs';
 import {open} from 'node:fs/promises';
 import type {FileHandle} from 'node:fs/promises';
 import path from 'node:path';
@@ -8,6 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {fcpExportGetOutputSchema, fcpExportResultSchema} from '../../contracts/src/fcp-export.ts';
 import type {FcpExportError, FcpExportStartInput, FcpExportGetInput, FcpExportGetOutput, FcpExportPreviewInput, FcpExportCancelOutput, FcpExportCancelInput, FcpExportProgress, FcpExportResult} from '../../contracts/src/fcp-export.ts';
+import type {Allocation, FcpCleanupJournal, FcpContentProof, FcpCopySourceProof, FcpFileProof, FileIdentity} from '../../contracts/src/fcp-export-recovery.ts';
 import {FCPXML_EXPORT_TASK_KIND} from '../../contracts/src/project-registry.ts';
 import type {FcpExportTask} from '../../contracts/src/project-registry.ts';
 import type {AppOperationReceiptStore, OutsidePathConfirmationStore} from './app-db/stores.ts';
@@ -22,12 +23,11 @@ import {createPreparedMediaFileFence} from './prepared-media-file.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {isFormat5Project} from './sequence-edit.ts';
+import {captureFcpCompanion, clearFcpPackage, createFcpCleanupJournals, hasFcpCompanion} from './fcp-export-cleanup.ts';
 
 type Row = FcpExportTask & Pick<FcpExportGetOutput, 'result' | 'error'> & {cleanupPending?: true};
-type FileIdentity = {path: string; device: string; inode: string; stamp: string};
 type Destination = {directory: FileIdentity; expires: number};
 const zeroProgress = (): FcpExportProgress => ({files: 0, totalFiles: 0, bytes: 0, totalBytes: 0});
-type Allocation = {parent: FileIdentity; bundle: FileIdentity};
 type Publication = Allocation & {xml: FileIdentity; result: FcpExportResult};
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 function fileIdentity(value: unknown): value is FileIdentity {
@@ -71,20 +71,22 @@ function assertDirectory(expected: FileIdentity): void {
 function ensureProjectDestination(projectRoot: FileIdentity): FileIdentity {
   assertDirectory(projectRoot);
   const directory = path.join(projectRoot.path, '导出');
+  if (!lstatSync(directory, {throwIfNoEntry: false}) && hasFcpCompanion(directory)) throw failed('NOT_WRITABLE');
   try {mkdirSync(directory, {mode: 0o755});} catch (error) {if (errno(error) !== 'EEXIST') throw error;}
   assertDirectory(projectRoot);
   return inspect(directory, 'directory');
 }
 
-function reserveBundle(parent: FileIdentity, title: string): Allocation {
+function reserveBundle(parent: FileIdentity, title: string): {allocation: Allocation; companion: FcpContentProof | null} {
   for (let suffix = 1; suffix <= 10_000; suffix++) {
     assertDirectory(parent);
     const bundle = path.join(parent.path, title + (suffix === 1 ? '' : ' ' + suffix) + '.fcpxmld');
+    if (hasFcpCompanion(bundle)) continue;
     try {mkdirSync(bundle, {mode: 0o700});} catch (error) {
       if (errno(error) === 'EEXIST') continue;
       throw error;
     }
-    return {parent, bundle: inspect(bundle, 'directory')};
+    return {allocation: {parent, bundle: inspect(bundle, 'directory')}, companion: captureFcpCompanion(bundle)};
   }
   throw failed('NOT_WRITABLE');
 }
@@ -112,10 +114,52 @@ function errorView(error: unknown, parent: FileIdentity | undefined, remaining: 
 const sourceFailure = (source: FcpSource): FcpExportFailure =>
   new FcpExportFailure({code: 'MEDIA_UNREADABLE', values: {file: path.basename(source.name.replaceAll('\\', '/'))}});
 
-async function copyFcpMedia(copy: FcpMediaCopy, destination: FileIdentity, buffer: Buffer, fence: () => void, sourceFence: () => void, written: (bytes: number) => void): Promise<void> {
+type FcpExportBoundary = 'allocated' | 'media-chunk' | 'missing.md' | 'manifest.json' | 'Info.fcpxml' | 'before-published';
+const checkpointBytes = 16 * 1024 * 1024;
+
+function openFcpOutput(file: string, relative: string, prove: (proof: FcpFileProof) => void, source?: FcpCopySourceProof) {
+  if (hasFcpCompanion(file)) throw failed('NOT_WRITABLE');
+  const fd = openSync(file, 'wx', 0o644);
+  const companion = captureFcpCompanion(file);
+  const hash = createHash('sha256');
+  let size = 0;
+  let recorded = -1;
+  const record = () => {
+    const current = fstatSync(fd, {bigint: true});
+    if (current.nlink !== 1n || current.size !== BigInt(size)) return;
+    const stamp = fcpFileIdentity(current);
+    prove({file: relative, stamp, size, sha256: hash.copy().digest('hex'), companion, ...(source && {source})});
+    recorded = size;
+  };
+  return {
+    write(bytes: Buffer) {
+      // Bind the allocated inode, including on FAT where the empty inode
+      // can change on first allocation. The write replaces all allocated bytes.
+      if (size === 0 && bytes.length) ftruncateSync(fd, 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset, size);
+        if (written === 0) throw failed('NOT_WRITABLE');
+        hash.update(bytes.subarray(offset, offset + written));
+        offset += written;
+        size += written;
+      }
+      if (recorded < 0 || size - recorded >= checkpointBytes) record();
+    },
+    digest() {return hash.copy().digest('hex');},
+    close() {
+      try {if (recorded !== size) record();}
+      finally {closeSync(fd);}
+    },
+    sync() {fsyncSync(fd);},
+  };
+}
+
+async function copyFcpMedia(copy: FcpMediaCopy, destination: FileIdentity, buffer: Buffer, fence: () => void,
+  sourceFence: () => void, prove: (proof: FcpFileProof) => void, written: (bytes: number) => void): Promise<void> {
   const {source} = copy;
   let input: FileHandle | undefined;
-  let output: number | undefined;
+  let output: ReturnType<typeof openFcpOutput> | undefined;
   try {
     fence();
     sourceFence();
@@ -127,9 +171,10 @@ async function copyFcpMedia(copy: FcpMediaCopy, destination: FileIdentity, buffe
     fence();
     sourceFence();
     assertDirectory(destination);
-    output = openSync(path.join(destination.path, copy.fileName), 'wx', 0o644);
-    const hash = createHash('sha256');
-    let left = source.reference.reference.sizeBytes;
+    const {assetId, referenceRevision, reference: {sizeBytes}} = source.reference;
+    output = openFcpOutput(path.join(destination.path, copy.fileName), 'Media/' + copy.fileName, prove,
+      {assetId, referenceRevision, size: sizeBytes, stamp: source.identity, sha256: copy.sha256});
+    let left = sizeBytes;
     while (left > 0) {
       fence();
       sourceFence();
@@ -139,15 +184,15 @@ async function copyFcpMedia(copy: FcpMediaCopy, destination: FileIdentity, buffe
       sourceFence();
       assertDirectory(destination);
       const bytes = buffer.subarray(0, read.bytesRead);
-      hash.update(bytes);
-      writeFileSync(output, bytes);
+      output.write(bytes);
       written(read.bytesRead);
       left -= read.bytesRead;
     }
     const last = await input.stat({bigint: true}).catch(() => {throw sourceFailure(source);});
-    if (fcpSourceIdentity(last) !== source.identity || hash.digest('hex') !== copy.sha256) throw sourceFailure(source);
+    if (fcpSourceIdentity(last) !== source.identity || output.digest() !== copy.sha256) throw sourceFailure(source);
+    output.sync();
   } finally {
-    try {if (output !== undefined) closeSync(output);} finally {await input?.close();}
+    try {output?.close();} finally {await input?.close();}
   }
 }
 
@@ -157,19 +202,31 @@ export function createFcpExportServices(store: ProjectStore, options: {
   assertMutationAllowed(): void;
   signal?: AbortSignal;
   freeSpaceShortfall?: typeof fileRoom;
+  onOutputBoundary?: (point: FcpExportBoundary) => void;
 }) {
   const references = createProjectAssetReferenceServices(store, {outsidePaths: options.outsidePaths});
   const active = new Map<string, {controller: AbortController; done: Promise<void>}>();
   const destinations = new Map<string, Destination>();
   const {db, projectId} = store;
+  const journals = createFcpCleanupJournals(store.localDir, projectId);
   const owner = new AsyncResource('MioonFcpExport');
   let closing = false;
+  let recovering: Promise<void> | undefined;
   const now = (): string => new Date().toISOString();
   const receiptKey = (id: string): string => projectId + ':' + id;
   const receiptDigest = (id: string): string => digest([store.projectFile, projectId, id]);
   const readAsset = (id: string): Record<string, unknown> | undefined => {
     const asset = store.get('assets', id) as Record<string, unknown> | null;
     return asset?.id === id && asset.projectId === projectId ? asset : undefined;
+  };
+  const permitRecoverySource = async (source: FcpCopySourceProof, beforeEffect: () => void) => {
+    const {assetId, referenceRevision} = source;
+    const {file} = await references.resolve(assetId, {expectedReferenceRevision: referenceRevision, beforeEffect});
+    const fence = createPreparedMediaFileFence(store, file, {assetId, outsidePaths: options.outsidePaths, beforeEffect});
+    return {file, check: () => {
+      fence();
+      if (readAsset(assetId)?.referenceRevision !== referenceRevision) throw failed('MEDIA_UNREADABLE');
+    }};
   };
   function scope(id: string): void {
     if (id !== projectId) throw missing();
@@ -210,29 +267,22 @@ export function createFcpExportServices(store: ProjectStore, options: {
     if (!receipt || receipt.digest !== receiptDigest(id)) return;
     return shape(receipt.response) ? receipt.response : undefined;
   }
-  function removeIncomplete(allocation: Allocation): boolean {
-    try {
-      assertDirectory(allocation.parent);
-      if (!lstatSync(allocation.bundle.path, {throwIfNoEntry: false})) return true;
-      assertDirectory(allocation.bundle);
-      rmSync(allocation.bundle.path, {recursive: true, force: true});
-      return true;
-    } catch {
-      // The original volume may have disappeared. Retain the app-owned
-      // receipt and try again when the exact directory becomes visible.
-      return false;
-    }
+  function forgetJournal(id: string): void {
+    try {journals.remove(id);} catch { /* Recovery can retry removing a private journal. */ }
   }
   function finish(row: Row, terminal: {result: FcpExportResult} | {error: FcpExportError} | {cancelled: true}): void {
     row.status = 'result' in terminal ? 'done' : 'error' in terminal ? 'failed' : 'cancelled';
     if ('result' in terminal) row.result = terminal.result;
+    else delete row.result;
     if ('error' in terminal) row.error = terminal.error;
+    else delete row.error;
     progressUpdate(row);
   }
 
   async function run(row: Row, basis: ReturnType<typeof timelineBasis>, copyMedia: boolean, selected: FileIdentity | undefined, signal: AbortSignal): Promise<void> {
     let parent: FileIdentity | undefined;
     let allocation: Allocation | undefined;
+    let journal: FcpCleanupJournal | null = null;
     let retainedPublication = false;
     const fence = (): void => {
       signal.throwIfAborted();
@@ -250,8 +300,21 @@ export function createFcpExportServices(store: ProjectStore, options: {
       assertDirectory(parent);
       const shortBytes = (options.freeSpaceShortfall ?? fileRoom)(parent.path, row.progress.totalBytes);
       if (shortBytes > 0) throw new FcpExportFailure({code: 'DISK_FULL', values: {shortBytes}});
-      allocation = reserveBundle(parent, row.title);
-      remember(allocated, row.id, allocation);
+      const reserved = reserveBundle(parent, row.title);
+      allocation = reserved.allocation;
+      const tracking: FcpCleanupJournal = {version: 1, projectId, exportId: row.id, allocation, bundleCompanion: reserved.companion,
+        media: null, mediaCompanion: null, files: []};
+      journals.write(tracking);
+      journal = tracking;
+      // The released host uses its allocation receipt to recursively delete
+      // the public bundle. A new in-flight export must never grant that authority.
+      options.onOutputBoundary?.('allocated');
+      const prove = (proof: FcpFileProof) => {
+        const previous = tracking.files.findIndex(item => item.file === proof.file);
+        if (previous < 0) tracking.files.push(proof);
+        else tracking.files[previous] = proof;
+        journals.write(tracking);
+      };
       const {bundle} = allocation;
       const bundleFence = (): void => {fence(); assertDirectory(parent!); assertDirectory(bundle);};
       const assets = new Map<string, FcpXmlAsset>();
@@ -277,12 +340,17 @@ export function createFcpExportServices(store: ProjectStore, options: {
       if (copyMedia) {
         bundleFence();
         const media = path.join(bundle.path, 'Media');
+        if (hasFcpCompanion(media)) throw failed('NOT_WRITABLE');
         mkdirSync(media, {mode: 0o755});
         const destination = inspect(media, 'directory');
+        tracking.media = destination;
+        tracking.mediaCompanion = captureFcpCompanion(media);
+        journals.write(tracking);
         let lastProgress = Date.now();
         for (const copy of plan.copies) {
-          await copyFcpMedia(copy, destination, buffer, bundleFence, sourceFences.get(copy.source.reference.assetId)!, bytes => {
+          await copyFcpMedia(copy, destination, buffer, bundleFence, sourceFences.get(copy.source.reference.assetId)!, prove, bytes => {
             row.progress.bytes += bytes;
+            options.onOutputBoundary?.('media-chunk');
             if (Date.now() - lastProgress >= 250) {lastProgress = Date.now(); progressUpdate(row);}
           });
           row.progress.files++;
@@ -300,10 +368,13 @@ export function createFcpExportServices(store: ProjectStore, options: {
         media: plan.copies.map(copy => ({file: 'Media/' + copy.fileName, sha256: copy.sha256, bytes: copy.source.reference.reference.sizeBytes})),
         missing: plan.preview.missing, approximations: plan.preview.approximations,
       };
-      const write = (name: string, text: string): number => {
+      const write = (name: 'missing.md' | 'manifest.json' | 'Info.fcpxml', text: string): number => {
         bundleFence();
-        writeFileSync(path.join(bundle.path, name), text, {flag: 'wx', mode: 0o644});
-        return Buffer.byteLength(text);
+        const bytes = Buffer.from(text);
+        const file = openFcpOutput(path.join(bundle.path, name), name, prove);
+        try {file.write(bytes); file.sync();} finally {file.close();}
+        options.onOutputBoundary?.(name);
+        return bytes.length;
       };
       const written = write('missing.md', fcpMissingMarkdown(plan.preview))
         + write('manifest.json', JSON.stringify(manifest, null, 2) + '\n')
@@ -311,39 +382,72 @@ export function createFcpExportServices(store: ProjectStore, options: {
       const result = {bundleName: path.basename(bundle.path), displayPath: fcpDisplayPath(bundle.path),
         bytes: written + row.progress.totalBytes, missingCount: plan.preview.missing.length};
       const xml = inspect(path.join(bundle.path, 'Info.fcpxml'), 'file');
+      options.onOutputBoundary?.('before-published');
       remember(published, row.id, {...allocation, xml, result});
       retainedPublication = true;
       finish(row, {result});
+      forgetJournal(row.id);
     } catch (error) {
       // A terminal receipt protects a completed package even if the project
       // database failed to acknowledge its final status.
       if (retainedPublication) throw error;
-      if (allocation && !removeIncomplete(allocation)) {
+      const cleanup = allocation ? await clearFcpPackage(allocation, journal, permitRecoverySource) : 'cleared';
+      if (cleanup === 'pending') {
         row.cleanupPending = true;
         finish(row, {error: {code: 'NOT_WRITABLE'}});
         return;
       }
-      if (signal.aborted) finish(row, {cancelled: true});
+      if (cleanup === 'retained') finish(row, {error: {code: 'EXPORT_FAILED'}});
+      else if (signal.aborted) finish(row, {cancelled: true});
       else finish(row, {error: errorView(error, parent, row.progress.totalBytes - row.progress.bytes)});
+      forgetJournal(row.id);
     }
   }
 
-  function recover(): void {
+  async function recoverPending(): Promise<void> {
     if (!isFormat5Project(store)) return;
-    for (const record of db.prepare(`SELECT id FROM exports WHERE projectId=? AND (${FCPXML_EXPORT_TASK_SQL})
-        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status')='running' OR json_extract(data,'$.cleanupPending')=1 END`).all(projectId)) {
-      const id = String(record.id);
+    const interrupted = db.prepare(`SELECT id FROM exports WHERE projectId=? AND (${FCPXML_EXPORT_TASK_SQL})
+        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status')='running' OR json_extract(data,'$.cleanupPending')=1 END`).all(projectId);
+    let tracked: string[] = [];
+    try {tracked = journals.list();} catch { /* A missing or unsafe proof grants no cleanup authority. */ }
+    for (const id of new Set([...interrupted.map(record => String(record.id)), ...tracked])) {
+      if (options.signal?.aborted) return;
       if (active.has(id)) continue;
+      if (!discloseFcpExportTask(store.get('exports', id), {id, projectId})) continue;
       const row = readRow(id);
       const complete = retained(published, id, publicationShape);
-      if (complete) {finish(row, {result: complete.result}); continue;}
-      const partial = retained(allocated, id, allocationShape);
-      const cleaned = !partial || removeIncomplete(partial);
-      if (cleaned) delete row.cleanupPending;
-      else row.cleanupPending = true;
-      if (row.status === 'running') finish(row, {error: {code: cleaned ? 'EXPORT_FAILED' : 'NOT_WRITABLE'}});
-      else if (cleaned) progressUpdate(row);
+      if (complete) {
+        if (row.status !== 'done' || row.cleanupPending) {
+          delete row.cleanupPending;
+          finish(row, {result: complete.result});
+        }
+        forgetJournal(id);
+        continue;
+      }
+      let journal: FcpCleanupJournal | null = null;
+      try {journal = journals.read(id);} catch { /* Fall back to an empty legacy package only. */ }
+      const partial = journal?.allocation ?? retained(allocated, id, allocationShape);
+      const cleanup = partial ? await clearFcpPackage(partial, journal, permitRecoverySource, options.signal) : 'retained';
+      if (options.signal?.aborted) return;
+      const wasPending = row.cleanupPending;
+      if (cleanup === 'pending') row.cleanupPending = true;
+      else delete row.cleanupPending;
+      if (row.status === 'running') finish(row, {error: {code: cleanup === 'pending' ? 'NOT_WRITABLE' : 'EXPORT_FAILED'}});
+      else if (wasPending !== row.cleanupPending) {
+        if (cleanup === 'retained' && row.status === 'failed') row.error = {code: 'EXPORT_FAILED'};
+        progressUpdate(row);
+      }
+      if (cleanup !== 'pending') forgetJournal(id);
     }
+  }
+
+  function recover(): Promise<void> {
+    if (closing) return Promise.resolve();
+    if (!recovering) {
+      recovering = recoverPending().finally(() => {recovering = undefined;});
+      void recovering.catch(() => {});
+    }
+    return recovering;
   }
 
   function chooseDestination(input: {projectId: string; token: string; directory: string; device: string; inode: string}) {
@@ -444,7 +548,7 @@ export function createFcpExportServices(store: ProjectStore, options: {
       closing = true;
       const pending = [...active.values()];
       for (const task of pending) task.controller.abort();
-      const results = await Promise.allSettled(pending.map(task => task.done));
+      const results = await Promise.allSettled([...pending.map(task => task.done), recovering]);
       owner.emitDestroy();
       for (const outcome of results) if (outcome.status === 'rejected') throw outcome.reason;
     },

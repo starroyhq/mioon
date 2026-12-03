@@ -3,31 +3,36 @@ import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {closeSync,existsSync,fsyncSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,unlinkSync,writeFileSync,writeSync} from 'node:fs';
+import {closeSync,existsSync,fsyncSync,linkSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,realpathSync,rmSync,statSync,unlinkSync,writeFileSync,writeSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createProjectFile,openProjectStore} from '../packages/business/src/project-file/index.ts';
 import {registerProjectMediaStore} from '../packages/business/src/project-media-storage.ts';
 import {ensurePrivateDirectory} from '../packages/contracts/src/private-storage.ts';
-import {PROJECT_OUTPUT_FOLDERS} from '../packages/contracts/src/project-output-publication.ts';
-import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication,readPublishedProjectOutput,needsProjectOutputPreparationReplay} from '../packages/business/src/project-output-publication.ts';
+import {PROJECT_OUTPUT_FOLDERS,projectOutputRecoverySidecarSchema} from '../packages/contracts/src/project-output-publication.ts';
+import {publishProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,setProjectOutputPublicationTestHooks,reconcileInterruptedExportPublication,discardUnregisteredFatOutput,readPublishedProjectOutput,needsProjectOutputPreparationReplay} from '../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput,PublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
 import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
-import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {appleDoubleFixture,rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {outputFileIdentity} from '../packages/business/src/project-output-owner.ts';
 
-const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true}[]=[
+const cases: {point: string; forceCopy: boolean; atomicExport?: true; unknownMount?: true; unknownAfterCrash?: true; legacyLink?: true}[]=[
  {point:'after_intent',forceCopy:false},{point:'after_final',forceCopy:false},
  {point:'after_target_create',forceCopy:true},{point:'after_target_identity',forceCopy:true},{point:'after_copy_chunk',forceCopy:true},
  {point:'after_database_commit',forceCopy:false},{point:'after_registered',forceCopy:false},
  {point:'after_copy_chunk',forceCopy:false,atomicExport:true},{point:'after_final',forceCopy:false,atomicExport:true},
  {point:'after_install',forceCopy:false,atomicExport:true},
  {point:'after_install',forceCopy:false,unknownMount:true},
+ {point:'after_intent',forceCopy:false,unknownMount:true},
+ {point:'after_intent',forceCopy:false,unknownAfterCrash:true},
+ {point:'after_ordinary_choice',forceCopy:false,unknownAfterCrash:true},
+ {point:'after_intent',forceCopy:false,unknownAfterCrash:true,legacyLink:true},
 ];
-for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':scenario.unknownMount?'with an unknown mount table on APFS ':''}preserves project files and locally registers its exact output once`,{
- skip: scenario.unknownMount && process.platform!=='darwin' ? 'Requires an APFS host and a macOS mount-table failure' : false,
+for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExport?'during an atomic export ':scenario.unknownMount?'with an unknown mount table on APFS ':scenario.legacyLink?'after a legacy APFS upload link ':scenario.unknownAfterCrash?'then an unknown mount table on APFS ':''}preserves project files and locally registers its exact output once`,{
+ skip: (scenario.unknownMount || scenario.unknownAfterCrash) && process.platform!=='darwin' ? 'Requires an APFS host and a macOS mount-table failure' : false,
 },async t=>{
  const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-crash-'));let dispose=()=>{};t.after(()=>{try{dispose();}finally{rmSync(root,{recursive:true,force:true});}});
  const projectDir=path.join(root,'project');mkdirSync(projectDir,{mode:0o755});const projectFile=path.join(projectDir,'movie.mioon'),projectId=createProjectFile(projectFile);
@@ -41,7 +46,7 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  assert.equal(child.error,undefined);assert.equal(child.status,null, child.stderr);assert.equal(child.signal,'SIGKILL');
  const targetDir=path.join(projectDir,PROJECT_OUTPUT_FOLDERS[targetKind]),prior=readdirSync(targetDir).map(name=>({file:path.join(targetDir,name),bytes:readFileSync(path.join(targetDir,name)),ino:statSync(path.join(targetDir,name),{bigint:true}).ino}));
  const candidateDir=path.join(projectDir,'.mioon-export-staging');
- if(scenario.unknownMount){
+ if(scenario.unknownMount&&scenario.point==='after_install'){
   assert.equal(prior.length,1);
   assert.equal(statSync(prior[0]!.file).nlink,2);
   assert.equal(readdirSync(candidateDir).length,1);
@@ -51,6 +56,32 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
   assert.deepEqual(readFileSync(stageFile),bytes);
  }
  const store=openProjectStore({projectFile,locate}),release=registerProjectMediaStore(store);dispose=()=>{release();store.close();};
+ const lateProbe=scenario.unknownAfterCrash?failProjectMountRead(t):undefined;
+ if (scenario.point === 'after_intent' && (scenario.unknownMount || scenario.unknownAfterCrash)) {
+  const directory = path.join(store.tempDir, 'publications');
+  const [receipt] = readdirSync(directory).filter(name => !name.startsWith('key-'));
+  assert.ok(receipt);
+  const raw = readFileSync(path.join(directory, receipt));
+  const payload = JSON.parse(raw.toString('utf8'));
+  assert.equal(Object.hasOwn(payload, 'privateCopy'), false);
+  const sidecar = path.join(store.tempDir, 'publication-recovery-v1', receipt);
+  if (scenario.unknownMount) {
+   const saved = projectOutputRecoverySidecarSchema.parse(JSON.parse(readFileSync(sidecar, 'utf8')));
+   const digest = createHash('sha256').update(raw).digest('hex');
+   assert.equal(saved.records.find(record => record.digest === digest)?.privateCopy, true);
+  } else assert.equal(existsSync(sidecar), false);
+  if (scenario.legacyLink) {
+   rmSync(path.join(store.tempDir, 'publication-ordinary-v1'), {recursive: true});
+   linkSync(stageFile, path.join(projectDir, payload.proof.relativePath));
+  }
+ }
+ const reserved = scenario.point === 'after_ordinary_choice' ? (() => {
+  const directory = path.join(store.tempDir, 'publications');
+  const [key, ...others] = readdirSync(directory);
+  assert.match(key!, /^key-/u);
+  assert.deepEqual(others, [], 'the choice was durable before the receipt');
+  return JSON.parse(readFileSync(path.join(directory, key!), 'utf8')).publicationId;
+ })() : undefined;
  const committed=['after_database_commit','after_registered'].includes(scenario.point);assert.equal(store.list('assets',projectId).length,committed?1:0);
  const register=(output:PublishedProjectOutput):void=>{const {relativePath:_relative,...stored}=output;store.put('assets',{id:publication.assetId,projectId,name:'Crash output.png',mimeType:'image/png',width:64,height:64,...stored,provenance:scenario.atomicExport?'export':'generated',createdAt:'2026-11-03T00:00:00.000Z'});};
  if(scenario.atomicExport&&scenario.point==='after_install'){
@@ -63,6 +94,7 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  }
  setProjectOutputPublicationTestHooks(store,{forceCopy:scenario.forceCopy});
  const output=await publishProjectOutput(store,publication,{},scenario.atomicExport?register:undefined);
+ if (reserved) assert.equal(output.publication.publicationId, reserved);
  if(scenario.atomicExport){
   if(existsSync(candidateDir))assert.deepEqual(readdirSync(candidateDir),[]);
   assert.deepEqual(readdirSync(targetDir),[path.basename(output.relativePath)]);
@@ -74,6 +106,13 @@ for(const scenario of cases)test(`SIGKILL ${scenario.point} ${scenario.atomicExp
  if(scenario.unknownMount){
   assert.deepEqual(readdirSync(candidateDir),[]);
   assert.equal(statSync(path.join(projectDir,output.relativePath)).nlink,1);
+ }
+ if(lateProbe){
+  if (!scenario.legacyLink) assert.equal(lateProbe.calls,0);
+  assert.equal(existsSync(candidateDir),false);
+  assert.equal(statSync(path.join(projectDir,output.relativePath)).nlink,2);
+  const saved = path.join(store.tempDir, 'publications', output.publication.publicationId + '.json');
+  assert.equal(JSON.parse(readFileSync(saved, 'utf8')).privateCopy, undefined);
  }
  assert.equal(store.list('assets',projectId).length,1);const asset=store.list('assets',projectId)[0];assert.ok(asset&&typeof asset==='object'&&'id' in asset);assert.equal(asset.id,publication.assetId);
  await markProjectOutputRegistered(store,output.publication);assert.equal(existsSync(stageFile),false);
@@ -237,4 +276,72 @@ for(const format of ['APFS','exFAT','FAT32'] as const)test(`same-inode rewrite a
   verifyInterruptedRewrite(sub,scenario,path.join(base,`data-${index}`),path.join(volume?.mount??base,`project-${index}`)));
  if(format==='APFS')await t.test('modified private hard link cannot supply the original upload',sub=>
   verifyInterruptedRewrite(sub,rewrites[4],path.join(base,'link-data'),path.join(base,'link-project'),true));
+});
+
+for (const format of ['APFS', 'exFAT', 'FAT32'] as const) test(`AppleDouble after an interrupted visible installation on ${format}`, {
+  timeout: 120_000,
+}, async t => {
+  const volume = await projectWriteVolumeFixture(t, format);
+  if (!volume) return;
+  const cases = [
+    {name: 'unchanged companion', point: 'after_install', kind: 'export', rewrite: false},
+    {name: 'rewritten companion', point: 'after_install', kind: 'export', rewrite: true},
+    {name: 'crash before companion proof', point: 'after_visible_create', kind: 'export', rewrite: false},
+    {name: 'prepared media rollback', point: 'before_database_commit', kind: 'image', rewrite: true},
+  ] as const;
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    const root = path.join(volume.root, scenario.name), projectDir = path.join(volume.mount, scenario.name);
+    mkdirSync(projectDir);
+    const projectFile = path.join(projectDir, 'movie.mioon'), projectId = createProjectFile(projectFile);
+    const locate = () => ({localDir: path.join(root, 'local'), cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'tmp')});
+    const initial = openProjectStore({projectFile, locate});
+    try {initial.put('projects', {id: projectId, name: 'AppleDouble fixture'});} finally {initial.close();}
+    const stages = path.join(locate().tempDir, 'artifacts');
+    ensurePrivateDirectory(stages, {create: true});
+    const bytes = png(), stageFile = path.join(stages, 'complete.png');
+    writeFileSync(stageFile, bytes, {mode: 0o600});
+    const publication: ProjectOutputInput = {
+      owner: {kind: scenario.kind, id: randomUUID(), requestId: randomUUID(), inputHash: 'a'.repeat(64)},
+      assetId: randomUUID(), publicationId: randomUUID(), stageFile, targetKind: scenario.kind === 'export' ? 'exports' : 'generated',
+      mimeType: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length,
+    };
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts', import.meta.url)),
+      JSON.stringify({root, projectFile, publication, point: scenario.point, companion: format === 'APFS' ? 'manual' : 'native'})],
+    {env: testEnv(), stdio: 'pipe', encoding: 'utf8', timeout: 30_000});
+    assert.equal(child.error, undefined);
+    assert.equal(child.signal, 'SIGKILL', child.stderr);
+    const primary = path.join(locate().tempDir, 'publications', publication.publicationId + '.json');
+    const {proof} = JSON.parse(readFileSync(primary, 'utf8'));
+    const file = path.join(projectDir, proof.relativePath);
+    const companion = appleDoubleFixture(file);
+    if (scenario.rewrite) rewriteAppleDoubleFixture(companion);
+    const saved = [file, companion].map(file => ({
+      file, bytes: readFileSync(file), identity: outputFileIdentity(statSync(file, {bigint: true})),
+    }));
+    const store = openProjectStore({projectFile, locate}), release = registerProjectMediaStore(store);
+    try {
+      const rollback = () => scenario.kind === 'export'
+        ? reconcileInterruptedExportPublication(store, publication.owner, publication.assetId)
+        : discardUnregisteredFatOutput(store, proof);
+      if (format !== 'APFS' && (scenario.rewrite || scenario.point === 'after_visible_create')) {
+        await assert.rejects(rollback(), {code: 'OUTPUT_COMPANION_CONFLICT'});
+        await assert.rejects(publishProjectOutput(store, publication), {code: 'OUTPUT_COMPANION_CONFLICT'});
+        for (const item of saved) {
+          assert.deepEqual(readFileSync(item.file), item.bytes);
+          assert.deepEqual(outputFileIdentity(statSync(item.file, {bigint: true})), item.identity);
+        }
+      } else if (scenario.kind === 'export') {
+        await rollback();
+        assert.equal(existsSync(file), false);
+        if (format === 'APFS') assert.deepEqual(readFileSync(companion), saved[1]!.bytes);
+        else assert.equal(existsSync(companion), false);
+      } else {
+        await rollback();
+        assert.deepEqual(readFileSync(file), saved[0]!.bytes);
+        assert.deepEqual(readFileSync(companion), saved[1]!.bytes);
+      }
+      assert.equal(store.get('assets', publication.assetId), null);
+      assert.deepEqual(readFileSync(stageFile), bytes);
+    } finally {release();store.close();}
+  });
 });

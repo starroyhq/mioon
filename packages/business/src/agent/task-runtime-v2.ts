@@ -6,6 +6,8 @@ import {AppError,deriveAgentEndpoint} from '@mioon/contracts';
 import {agentTaskControlSchema,agentTaskConversationPolicySetSchema,agentTaskDiagnosticSchema,agentTaskLocaleSchema,agentTaskQuestionSchema,agentTaskSendSchema,agentTaskTargetSchema,DEFAULT_AGENT_TASK_LOCALE,DEFAULT_AGENT_TASK_POLICY} from '@mioon/contracts/agent-tasks-v2';
 import type {AgentTaskJson,AgentTaskLocale,AgentTaskSnapshot,AgentTaskStep,AgentTaskTarget,AgentTaskRun} from '@mioon/contracts/agent-tasks-v2';
 import {sequenceEditDialogueConflictSchema} from '../../../contracts/src/sequence-edit.ts';
+import {FORMAT5_RENDER_LIMITS,readTimelineLimitIssue} from '../../../contracts/src/timeline-limits.ts';
+import type {TimelineLimitIssue} from '../../../contracts/src/timeline-limits.ts';
 import type { Store } from '../store-contract.ts';
 import {GENERATION_SERVICE_UNAVAILABLE} from '../provider-registry.ts';
 import {mioTable} from './mio-table-layout.ts';
@@ -408,7 +410,8 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
   }
   /** Persist the proven lack of a mutation and its model-facing result in the
    * same transaction. A satisfied sequence edit can complete the tool step. */
-  function settleNotApplied(runId:string,stepId:string,outcome:{code:string;message:string;ids?:readonly string[];reason?:string;mutationOutcome?:'not_applied'}):AgentTaskStep {
+  function settleNotApplied(runId:string,stepId:string,outcome:{code:string;message:string;ids?:readonly string[];reason?:string;mutationOutcome?:'not_applied';
+    status?:409;details?:TimelineLimitIssue&{maxClips?:number;maxDurationFrames?:number}}):AgentTaskStep {
     const apply=():AgentTaskStep=>{
       if(journal.step(stepId).status==='dispatch_started')journal.dispatchPrevented(runId,stepId,'intent');
       if(outcome.code==='SEQUENCE_EDIT_NOOP')
@@ -646,6 +649,18 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
       }
       if(failure==='AGENT_TASK_CONSENT_REQUIRED'||failure==='AGENT_TASK_STORAGE_UNAVAILABLE')throw error;
       const current=journal.step(step.id);if(current.status==='completed')throw error;
+      if(failure==='TIMELINE_LIMIT'&&error instanceof AppError&&error.status===409&&record(error.details)&&
+        (current.status==='intent'||current.status==='dispatch_started')){
+        const operation=prepared?.operation??(call.name==='mioon_timeline_render'?'timeline.render':undefined);
+        const issue=readTimelineLimitIssue(error.details);
+        if(issue&&(
+          operation==='timeline.render'&&error.details.mutationOutcome==='not_applied'&&error.details.operation===operation&&
+            error.details.projectId===run.projectId&&error.details.requestId===step.id||
+          operation==='timeline.export.preflight'||operation==='timeline.export.capabilities'||operation==='export.get'||operation==='task.wait'
+        ))return settleNotApplied(runId,step.id,{code:failure,status:409,message:error.message,mutationOutcome:'not_applied',details:{...issue,
+          ...(error.details.maxClips===FORMAT5_RENDER_LIMITS.clips?{maxClips:FORMAT5_RENDER_LIMITS.clips}:{}),
+          ...(error.details.maxDurationFrames===FORMAT5_RENDER_LIMITS.durationFrames?{maxDurationFrames:FORMAT5_RENDER_LIMITS.durationFrames}:{})}});
+      }
       if((prepared?.operation==='generation.submit'||prepared?.operation==='image.generate')&&(failure===GENERATION_SERVICE_UNAVAILABLE||failure==='IMAGE_SETTINGS_SELECTION_REQUIRED')&&error instanceof AppError&&record(error.details)&&error.details.mutationOutcome==='not_applied')
         return recordGenerationServiceDenial(run,current,source,failure);
       if(current.status==='intent'&&failure==='VALIDATION_ERROR'){

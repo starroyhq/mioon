@@ -5,7 +5,7 @@ import path from 'node:path';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {assetImportSchema, assetMediaRecordSchema, toAssetMediaDto} from '../../contracts/src/asset-media.ts';
 import {projectOutputPublicationProofSchema} from '../../contracts/src/project-output-publication.ts';
-import {publishProjectOutput,inspectProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,registerVerifiedProjectOutputs,discardUnregisteredFatOutput,needsProjectOutputPreparationReplay} from './project-output-publication.ts';
+import {publishProjectOutput,inspectProjectOutput,assertPublishedProjectOutput,markProjectOutputRegistered,registerVerifiedProjectOutputs,discardUnregisteredFatOutput,needsProjectOutputPreparationReplay,isProjectOutputCompanionConflict} from './project-output-publication.ts';
 import type {PublishedProjectOutput,ProjectOutputOwner,ProjectOutputPublicationProof} from './project-output-publication.ts';
 import {projectMediaPath} from '../../contracts/src/project-file.ts';
 import {ensurePrivateDirectory, readPrivateFile, writePrivateFileAtomic} from '../../contracts/src/private-storage.ts';
@@ -95,7 +95,8 @@ export function createReferencedAssetImportHandler(store: ProjectStore, options:
     let effectFailure: unknown;
     let discardUpload: (() => Promise<void>) | undefined;
     const normalize = async (error: unknown): Promise<never> => {
-      try {await discardUpload?.();} catch {/* Keep a result whose ownership cannot be proved. */}
+      try {await discardUpload?.();}
+      catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
       if (error === effectFailure && effectFailure !== undefined) throw error;
       if (error instanceof AppError) {
         if (activeAssetId && ['MEDIA_MISSING', 'MEDIA_CHANGED', 'MEDIA_NOT_MEDIA', 'MEDIA_OUTSIDE_NOT_CONFIRMED', 'MEDIA_CHANGED_DURING_READ'].includes(error.code)) {

@@ -6,6 +6,7 @@
  * refuses placeholders / pending too-short versions through the TSb export
  * ticket rules before any media metadata is frozen.
  */
+import {createHash} from 'node:crypto';
 import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-render.ts';
 import {AppError} from '../../contracts/src/app-error.ts';
 import type {Format5Cue, Format5Timeline} from '../../contracts/src/project-format5.ts';
@@ -14,10 +15,12 @@ import type {TimelineRecord, TimelineClipRecord, TimelineSubtitleCueRecord} from
 import {freezeTimelineSnapshot} from './timeline-inputs.ts';
 import type {ManagedAssetRecord} from './timeline-inputs.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
+import {timelineStorageFormat} from './project-file/timeline-storage.ts';
 import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
+import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, type Format5RenderProof} from './timeline-format5-render-limits.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
 type Row = Record<string, unknown>;
@@ -42,6 +45,7 @@ export interface Format5RenderProjection {
   readonly format5: Format5Timeline;
   readonly legacy: TimelineRecord;
   readonly assets: ReadonlyMap<string, ManagedAssetRecord>;
+  readonly rangeTailId?: string;
 }
 function stripClip(clip: Format5Timeline['clips'][number]): TimelineClipRecord {
   const {sourceState: _state, sequenceSource: _sequence, anchor: _anchor, timing: _timing, sourceSpanFrames: _span, ...legacy} = clip as TimelineClipRecord & Row;
@@ -56,28 +60,79 @@ function exportRange(input: {exportRange?: unknown}): {startFrame: number; endFr
   return input.exportRange as {startFrame: number; endFrame: number};
 }
 
-/** Pure projection read; no file/probe work and no write. */
-export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null): Format5RenderProjection | null {
-  const timeline = readFormat5TimelineRecord(store.db, 'project');
-  if (!timeline) return null;
-  assertTimelineSpeedRenderable(timeline);
+function deriveRangeTailId(timeline: Format5Timeline, endFrame: number, omittedClipId: string): string {
+  // The frozen clips are a subset of the saved clips before this frame is added.
+  const usedIds = new Set(timeline.clips.map(clip => clip.id.toLowerCase()));
+  for (let attempt = 0; ; attempt++) {
+    const identity = ['format5-export-range-tail', timeline.id, timeline.revision, endFrame, omittedClipId, attempt];
+    const bytes = createHash('sha256').update(JSON.stringify(identity)).digest().subarray(0, 16);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const id = [bytes.subarray(0, 4), bytes.subarray(4, 6), bytes.subarray(6, 8), bytes.subarray(8, 10), bytes.subarray(10)]
+      .map(part => part.toString('hex')).join('-');
+    if (!usedIds.has(id)) return id;
+  }
+}
+
+function format5RenderShape(timeline: Format5Timeline, range: Format5ExportRange | null) {
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
   const selected = range ? clips.filter(clip => clip.sourceState !== 'placeholder'
     || clip.startFrame < range.endFrame && clip.startFrame + clip.durationFrames > range.startFrame) : clips;
-  // Selected exports may omit a placeholder completely outside the range.
-  // Keep any selected silence/black frames beyond the last retained clip.
-  // The caller validates the request against the saved aggregate duration.
   const selectedEnd = range && !timelineExportRangeBoundsIssue({exportRange: range}, timeline.durationFrames) ? range.endFrame : 0;
-  const durationFrames = selected.length === clips.length ? timeline.durationFrames
-    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), selectedEnd);
   const legacyClips = selected.map(stripClip);
-  const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < durationFrames).map(cue =>
-    stripCue({...cue, durationFrames: Math.min(cue.durationFrames, durationFrames - cue.startFrame)}));
+  const lastClipEnd = selected.length === clips.length ? timeline.durationFrames
+    : selected.reduce((end, clip) => Math.max(end, clip.startFrame + clip.durationFrames), 0);
+  const cueEnd = Math.max(lastClipEnd, selectedEnd);
+  let rangeTailId: string | undefined;
+  if (selectedEnd > lastClipEnd) {
+    const omitted = clips.find(clip => clip.sourceState === 'placeholder' && clip.startFrame >= selectedEnd);
+    const donor = legacyClips.find(clip => typeof clip.assetId === 'string');
+    if (omitted && donor) {
+      // Released readers require a real source on each clip and the duration
+      // to equal the last clip end. Add one frame only for those readers.
+      // exportRange determines the rendered content and excludes this frame.
+      const {trackId, assetId, name, sourceInFrame, rect, layout, colour, soundOnly, versionId, shotId, jobId} = donor;
+      rangeTailId = deriveRangeTailId(timeline, selectedEnd, omitted.id);
+      legacyClips.push({id: rangeTailId, trackId, assetId, name, startFrame: selectedEnd, durationFrames: 1,
+        sourceInFrame, rect, gain: 0,
+        ...(layout === undefined ? {} : {layout}), ...(colour === undefined ? {} : {colour}),
+        ...(soundOnly === undefined ? {} : {soundOnly}), ...(versionId === undefined ? {} : {versionId}),
+        ...(shotId === undefined ? {} : {shotId}), ...(jobId === undefined ? {} : {jobId})});
+    }
+  }
+  const durationFrames = rangeTailId === undefined ? cueEnd : cueEnd + 1;
+  const cues = (subtitles?.cues ?? []).filter(cue => cue.startFrame < cueEnd).map(cue =>
+    stripCue({...cue, durationFrames: Math.min(cue.durationFrames, cueEnd - cue.startFrame)}));
   const legacy: TimelineRecord = {...header, durationFrames, clips: legacyClips,
     ...(subtitles && cues.length ? {subtitles: {profileId: subtitles.profileId,
       ...(subtitles.basisPresetId !== undefined ? {basisPresetId: subtitles.basisPresetId} : {}), cues}} : {})} as TimelineRecord;
+  return {legacy, rangeTailId};
+}
+
+function assertShapeLimits(legacy: TimelineRecord, proof?: Format5RenderProof): void {
+  const assets = new Set(legacy.clips.map(clip => clip.assetId).filter(id => typeof id === 'string'));
+  assertFormat5RenderProjectionLimits(legacy, assets.size, proof);
+}
+
+/** This part of export checking runs even when sources still need hashing. */
+export function assertFormat5RenderShapeLimits(timeline: Format5Timeline, range: Format5ExportRange | null): void {
+  assertShapeLimits(format5RenderShape(timeline, range).legacy);
+}
+
+/** Pure projection read; no file/probe work and no write. */
+export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null,
+  options?: {assertRenderLimits?: true; proof?: Format5RenderProof; expectedRevision?: number}): Format5RenderProjection | null {
+  const timeline = readFormat5TimelineRecord(store.db, 'project');
+  if (!timeline) return null;
+  if (options?.expectedRevision !== undefined && options.expectedRevision !== timeline.revision) {
+    throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
+      {expectedRevision: options.expectedRevision, currentRevision: timeline.revision});
+  }
+  assertTimelineSpeedRenderable(timeline);
+  const {legacy, rangeTailId} = format5RenderShape(timeline, range);
+  if (options?.assertRenderLimits) assertShapeLimits(legacy, options.proof);
   const assets = new Map<string, ManagedAssetRecord>();
-  for (const clip of legacyClips) {
+  for (const clip of legacy.clips) {
     // A format-5 placeholder has no source yet. The render/export admission
     // boundary reports it as a named blocker before this projection is frozen;
     // the projection itself must not turn every whole-timeline read into 404.
@@ -89,7 +144,7 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
       assets.set(clip.assetId, asset as unknown as ManagedAssetRecord);
     }
   }
-  return {format5: timeline, legacy, assets};
+  return {format5: timeline, legacy, assets, rangeTailId};
 }
 
 /** Audio-only projection. It validates the whole format-5 aggregate, then omits
@@ -100,7 +155,7 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
 export function readFormat5AudioProjection(store: ProjectStore): {legacy: TimelineRecord; assets: ReadonlyMap<string, ManagedAssetRecord>} | null {
   const timeline = readFormat5TimelineRecord(store.db, 'project');
   if (!timeline) return null;
-  const issue = getFormat5TimelineIssue(timeline, {projectId: store.projectId});
+  const issue = getFormat5TimelineIssue(timeline, {projectId: store.projectId, formatVersion: timelineStorageFormat(store.db, 'project')});
   if (issue) throw new AppError('TIMELINE_SOURCE_UNAVAILABLE', '时间线数据不可用。', 409, {clipIds: issue.ids ?? []});
   assertTimelineSpeedRenderable(timeline);
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
@@ -133,15 +188,11 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   readonly exportRange?: unknown;
   readonly deliveryName?: string;
   readonly preflightSnapshotHash?: string;
-} = {}): unknown {
+} = {}, options?: {assertRenderLimits: true; proof?: Format5RenderProof}): unknown {
   const range = exportRange(input);
-  const projection = readFormat5RenderProjection(store, range);
+  const projection = readFormat5RenderProjection(store, range, {...options, expectedRevision: input.expectedRevision});
   if (!projection) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
   const timeline = projection.format5;
-  if (input.expectedRevision !== undefined && input.expectedRevision !== timeline.revision) {
-    throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
-      {expectedRevision: input.expectedRevision, currentRevision: timeline.revision});
-  }
   const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
@@ -152,6 +203,7 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
       : '时间线还有未生成片段或待选版本的片段，不能导出。', 409, {blockers});
   }
   if (!projection.legacy.clips.length) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
-  const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input) as Row;
+  const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input,
+    options?.assertRenderLimits ? snapshot => assertFormat5RenderSnapshotLimits(snapshot, options.proof) : undefined);
   return frozen;
 }

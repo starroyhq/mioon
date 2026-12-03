@@ -43,10 +43,10 @@ function linkDependencies(source: string): void {
   visit('apps/server');
 }
 
-export function prepareDowngradeRelease(root: string) {
-  // Start at HEAD^ to exclude a tag on the candidate itself. A feature branch
-  // can have reached the preceding release through a merge on its parent.
-  const tag = execFileSync('git', ['-C', repository, 'describe', '--tags', '--abbrev=0',
+export function prepareDowngradeRelease(root: string, releaseTag?: string) {
+  // A release-ref build must exercise its predecessor even if HEAD is tagged.
+  // A stacked branch can reach that predecessor through a merge on its parent.
+  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'describe', '--tags', '--abbrev=0',
     '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
   assert.match(tag, /^v\d+\.\d+\.\d+$/u);
   const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();

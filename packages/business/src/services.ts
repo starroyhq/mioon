@@ -95,6 +95,7 @@ import {createTimelineMixLoudnessDecoder} from './timeline-mix-loudness-decoder.
 import {ownsStoreLock,assertProjectStore} from './store-runtime.ts';
 import type {Store} from './store-contract.ts';
 import {isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderFailure,retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {readOwnedTimelineAsset,readTimelinePreflightSnapshot,readTimelineSourceGraph} from './timeline-sources.ts';
 import {validateManagedSource,verifiedManagedHash} from './managed-media.ts';
 import {run,runStreaming,runStreamingWithBackpressure,checkMediaEffect} from './media-runtime.ts';
@@ -809,8 +810,10 @@ export function createServices(inputStore: ServiceStore,providers: ReadonlyMap<s
  const previs=createPrevisServices(store,{now});
  // Read disclosure verifies only retained subject ownership/provenance. It
  // never evaluates current provider lifecycle, quota, enabled state or POST policy.
- function subjectDisclosure(table: string,value: ServiceRow,projectId?: string,exportId?: string): ServiceRow {
-  if(table==='exports')assertFloatTimelineExportRead(db,value,{...(exportId===undefined?{}:{rowIdentity:{id:exportId,...(projectId===undefined?{}:{projectId})}}),isTimelineRenderRecord:(value: unknown, input: Readonly<Record<string, unknown>>) => isTimelineRenderRecordFor(db,value,input),readOwnedAsset:(owner: string,id: string)=>readOwnedTimelineAsset(db,owner,id)});
+ function subjectDisclosure(table: string,value: ServiceRow,projectId?: string,exportId?: string,retainedLimit=false): ServiceRow {
+  if(table==='exports')assertFloatTimelineExportRead(db,value,{...(exportId===undefined?{}:{rowIdentity:{id:exportId,...(projectId===undefined?{}:{projectId})}}),isTimelineRenderRecord:(value: unknown, input: Readonly<Record<string, unknown>>) =>
+   isTimelineRenderRecordFor(db,value,input)||retainedLimit&&retainedFormat5RenderLimit(db,value,{input})!==null,
+   readOwnedAsset:(owner: string,id: string)=>readOwnedTimelineAsset(db,owner,id)});
   if(table==='jobs'&&hasSubjectGeneration(value.snapshot)){
    if(projectId!==undefined&&value.projectId!==projectId)throw new AppError('INVALID_GENERATION_OWNERSHIP','任务的项目归属已改变',409);
    validateSubjectGenerationOwnership(db,value as unknown as GenerationJob);
@@ -828,8 +831,11 @@ export function createServices(inputStore: ServiceStore,providers: ReadonlyMap<s
  }
  // Retain the source row identity when disclosing exports; a decoded body
  // must not borrow another export's valid request receipt. No write/normalization.
- const discloseExport=(row:ServiceRow,id:string,projectId?:string):ServiceRow=>
-  discloseFcpExportTask(row,{id,projectId})??subjectDisclosure('exports',row,projectId,id);
+ const discloseExport=(row:ServiceRow,id:string,projectId?:string):ServiceRow=>{
+  const limit=retainedFormat5RenderLimit(db,row,{id,projectId});
+  return limit?retainedFormat5RenderFailure(subjectDisclosure('exports',row,projectId,id,true),limit)
+   :discloseFcpExportTask(row,{id,projectId})??subjectDisclosure('exports',row,projectId,id);
+ };
  const exportValues=(projectId: string): ServiceRow[]=>db.prepare('SELECT id,projectId,data FROM exports WHERE projectId=?').all(projectId)
   .map(row=>discloseExport(JSON.parse(String(row.data)) as ServiceRow,String(row.id),String(row.projectId)));
  const handlers: ServiceHandlers={

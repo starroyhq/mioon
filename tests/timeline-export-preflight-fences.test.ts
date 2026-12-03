@@ -14,8 +14,8 @@ import {readProjectContentStamp} from '../packages/business/src/project-file/con
 import {applyFormat5ConversionInside} from '../packages/business/src/project-file/format5-conversion-store.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
 import {prepareTrustedFormat5Conversion} from '../packages/business/src/project-file/format5-upgrade.ts';
-import {FORMAT4_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {upgradeProject5To6Inside} from '../packages/business/src/project-file/schema/format6-upgrade.ts';
+import {FORMAT4_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createProjectStore, registerProjectTransactionFence} from '../packages/business/src/project-file/store.ts';
 import {createProjectServiceApplication} from '../packages/business/src/project-service-application.ts';
 import {createServices} from '../packages/business/src/services.ts';
@@ -116,7 +116,8 @@ test('a format-6 range preflight binds the same snapshot as submission after a d
   assert.ok(report.snapshotHash);
   const submit = {...input, requestId: randomUUID(), purpose: 'export', deliveryName: 'Renamed'};
   await assert.rejects(() => services.call('timeline.render', {...submit, preflightSnapshotHash: '0'.repeat(64)}),
-    {code: 'PREFLIGHT_STALE'});
+    {code: 'PREFLIGHT_STALE', status: 409, details: {operation: 'timeline.render', projectId: store.projectId,
+      requestId: submit.requestId, mutationOutcome: 'not_applied'}});
   const accepted = await services.call('timeline.render', {...submit, preflightSnapshotHash: report.snapshotHash}) as {status: string};
   assert.equal(accepted.status, 'queued');
 });

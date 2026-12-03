@@ -18,6 +18,7 @@ import type {Format4Options, Format4UpgradePreview, OpenProjectConnectionOptions
 import {previewClosedProjectFormatUpgrade} from '../../../../packages/business/src/project-file/closed-copy.ts';
 import {assertProjectReaderRequirementsReadOnly} from '../../../../packages/business/src/project-file/connection.ts';
 import {assertHeldProjectReaderRequirements} from '../../../../packages/business/src/project-file/reader-requirements.ts';
+import {stopProjectOutputVolumeProbe} from '../../../../packages/business/src/project-output-volume.ts';
 import type {ProjectFormatUpgradePreview} from '../../../../packages/contracts/src/project-format-upgrade.ts';
 import {projectLocation} from './directories.ts';
 import type {AppDirectories} from './directories.ts';
@@ -694,6 +695,7 @@ export function createProjectHostManager<Runtime extends ProjectHostRuntime = Pr
   async function finishClose(entry: HostEntry<Runtime>, reason: ProjectCloseReason, finish: () => void): Promise<readonly unknown[]> {
     const errors: unknown[] = [];
     const runtime = entry.runtime;
+    stopProjectOutputVolumeProbe(entry.store);
     entry.controller.abort();
     try { runtime?.interrupt(); } catch (error) { errors.push(error); }
     if (!(await waitForRequests(entry, drainTimeoutMs))) revoke(entry, 'request');
