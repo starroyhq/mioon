@@ -466,9 +466,9 @@ export async function rangeRecordRoundTrip(t: TestContext, release: Release, roo
     finished = await settled(() => call<Render>('export.get', {exportId}),
       value => ['succeeded', 'failed'].includes(value.status), 'ranged export with a black tail');
     assert.equal(finished.status, 'succeeded', finished.error?.code);
-    const raw = inspect(projectId, db => db.prepare(`SELECT json_extract(data,'$.snapshot.timeline.durationFrames') AS durationFrames,
-      json_array_length(data,'$.snapshot.timeline.clips') AS clips FROM main.exports WHERE id=?`).get(exportId));
-    assert.ok(raw?.durationFrames);
+    const range = inspect(projectId, db => db.prepare(`SELECT json_extract(data,'$.snapshot.exportRange.startFrame') AS startFrame,
+      json_extract(data,'$.snapshot.exportRange.endFrame') AS endFrame FROM main.exports WHERE id=?`).get(exportId));
+    assert.deepEqual({...range}, fields.exportRange, 'the saved export keeps the full range including the black tail');
   });
   assert.ok(accepted && request && finished);
   const exportId = accepted.id;
@@ -476,17 +476,21 @@ export async function rangeRecordRoundTrip(t: TestContext, release: Release, roo
     await withHost(start, options, async ({server, open, inspect}) => {
       assert.equal((await open(projectFile)).project.projectId, projectId);
       const row = inspect(projectId, db => db.prepare(`SELECT json_extract(data,'$.snapshot.timeline.durationFrames') AS duration,
-        json_extract(data,'$.snapshot.timeline.clips[0].durationFrames') AS clipDuration FROM main.exports WHERE id=?`).get(exportId));
+        (SELECT max(json_extract(value,'$.startFrame') + json_extract(value,'$.durationFrames'))
+          FROM json_each(data,'$.snapshot.timeline.clips')) AS lastClipEnd FROM main.exports WHERE id=?`).get(exportId));
       const read = rpc(server, projectId);
       for (const [operation, input, expected] of [
         ['export.get', {exportId}, finished], ['timeline.render', request, accepted], ['project.get', {projectId}, undefined],
       ] as const) await t.test(label + ' ' + operation, async () => {
         try {
-          const response = await read<{exports: RecordIdentity[]}>(operation, input);
-          if (operation === 'project.get') includes(response.exports, exportId, 'ranged export list');
+          const response = await read<{exports: RecordIdentity[]; timeline: {durationFrames: number}}>(operation, input);
+          if (operation === 'project.get') {
+            includes(response.exports, exportId, 'ranged export list');
+            assert.equal(response.timeline.durationFrames, 90, 'the saved timeline still ends at frame 90');
+          }
           else assert.deepEqual(response, expected);
         } catch (error) {
-          throw Error(`main.exports.snapshot.timeline.durationFrames=${row?.duration}, last clip ends at ${row?.clipDuration}`, {cause: error});
+          throw Error(`main.exports.data.snapshot.timeline.durationFrames=${row?.duration}, last clip ends at ${row?.lastClipEnd}`, {cause: error});
         }
       });
     });

@@ -21,7 +21,7 @@ import {referenceForPublishedMedia} from './project-media-storage.ts';
 import {NODE_MEDIA_FILE_SYSTEM} from './media-reference/file-system.ts';
 import {hashSamples, isNotDownloaded, mediaMtimeMs, readHeader} from './media-reference/fingerprint.ts';
 import {detectMediaType} from './media-reference/media-type.ts';
-import {detectFatProjectVolume} from './media-reference/location.ts';
+import {outputNeedsPrivateCopy} from './project-output-volume.ts';
 import {assertProjectOutputStore, outputFileIdentity, sameOutputIdentity,isProjectOutputAdmissionFailure} from './project-output-owner.ts';
 import type {OutputFileIdentity} from './project-output-owner.ts';
 import {isPublishedProjectOutput} from './project-output-proof.ts';
@@ -49,13 +49,11 @@ type RegisterExport = (output: PublishedProjectOutput) => void;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const extensions: Readonly<Record<string, string>> = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'audio/wav': 'wav', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a'};
 const inFlight = new WeakMap<ProjectStore, Map<string, Promise<PublishedProjectOutput>>>();
-const unknownOutputVolumeCacheMs = 30_000;
-const outputVolumeProbes = new WeakMap<ProjectStore, {needsPrivateCopy: Promise<boolean>; retryAt: number}>();
 const ordinaryOutputMode = 0o666;
 const privateOutputDirectory = '.mioon-export-staging';
 export interface ProjectOutputPublicationTestHooks {
   readonly forceCopy?: boolean;
-  readonly fault?: (point: 'after_intent' | 'after_target_create' | 'after_target_identity' | 'after_copy_chunk' | 'after_final' | 'after_install' | 'after_registered',
+  readonly fault?: (point: 'after_ordinary_choice' | 'after_intent' | 'after_target_create' | 'after_target_identity' | 'after_copy_chunk' | 'after_final' | 'after_install' | 'after_registered',
     proof: ProjectOutputPublicationProof, workingFile?: string) => void;
 }
 const testHooks = new WeakMap<ProjectStore, ProjectOutputPublicationTestHooks>();
@@ -86,22 +84,6 @@ function assertRecoverableReceipt(receipt: Receipt): void {
 function failRecovery(store: ProjectStore, receipt: Receipt, failure: RecoveryFailure, options: ProjectOutputOptions): never {
   writeReceipt(store, {...receipt, failure}, options);
   throw new UnrecoverableProjectOutput(failure);
-}
-function outputNeedsPrivateCopy(store: ProjectStore): Promise<boolean> {
-  const cached = outputVolumeProbes.get(store);
-  if (cached && performance.now() < cached.retryAt) return cached.needsPrivateCopy;
-  const inspection = detectFatProjectVolume(store.projectFile).then(detected => {
-    // Match requiresAllocatedProjectVolumeIdentity. Share the pending probe
-    // and briefly reuse unknown results without pinning them for this store.
-    if (detected === null) entry.retryAt = performance.now() + unknownOutputVolumeCacheMs;
-    return detected !== false;
-  }).catch(error => {
-    outputVolumeProbes.delete(store);
-    throw error;
-  });
-  const entry = {needsPrivateCopy: inspection, retryAt: Infinity};
-  outputVolumeProbes.set(store, entry);
-  return inspection;
 }
 function conflict(): never {throw new AppError('IDEMPOTENCY_CONFLICT', '产物发布身份与原请求不一致', 409);}
 type VerificationPoint = 'stage-hash' | 'stage-sync' | 'copy-source' | 'copy-target' | 'final-hash' |
@@ -142,6 +124,30 @@ function sameOwner(a: ProjectOutputOwner, b: ProjectOutputOwner): boolean {
 }
 function keyFor(owner: ProjectOutputOwner, assetId: string): string {
   return createHash('sha256').update(JSON.stringify([owner.kind, owner.id, owner.requestId, owner.inputHash, assetId])).digest('hex');
+}
+function ordinaryChoicePath(store: ProjectStore, receipt: Pick<Receipt, 'proof' | 'rootIdentity'>): string {
+  const {proof, rootIdentity: {dev, ino, birthtimeNs}} = receipt;
+  const key = createHash('sha256').update(JSON.stringify([proof.projectId, proof.publicationId,
+    keyFor(proof.owner, proof.assetId), dev, ino, birthtimeNs])).digest('hex');
+  return path.join(store.tempDir, 'publication-ordinary-v1', key);
+}
+async function mediaReceiptNeedsPrivateCopy(store: ProjectStore, receipt: Receipt): Promise<boolean> {
+  if (receipt.privateCopy) return true;
+  if (receipt.phase === 'registered') return false;
+  const marker = ordinaryChoicePath(store, receipt);
+  if (validateManagedDirectory(marker, {root: store.tempDir, private: true, allowMissing: true})) return false;
+  return outputNeedsPrivateCopy(store, assertProjectOutputStore(store));
+}
+function pinOrdinaryChoice(store: ProjectStore, receipt: Receipt, options: ProjectOutputOptions): void {
+  checkReceiptDirectories(store, receipt, options);
+  // Directory creation records the choice atomically without adding a field
+  // to the strict legacy receipt or requiring links in local storage.
+  const marker = ordinaryChoicePath(store, receipt);
+  ensurePrivateDirectory(marker, {create: true});
+  syncDirectory(path.dirname(marker));
+  syncDirectory(store.tempDir);
+  checkReceiptDirectories(store, receipt, options);
+  testHooks.get(store)?.fault?.('after_ordinary_choice', receipt.proof);
 }
 function roots(store: ProjectStore, options: ProjectOutputOptions, create = false): {directory: string} {
   fence(store, options);
@@ -1009,8 +1015,7 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   projectOutputOwnerSchema.parse(input.owner); uuid.parse(input.assetId); if (store.db.isTransaction) throw new TypeError('Output I/O must run outside SQLite transactions');
   fence(store, options);
   let receipt = readReceipt(store, input.owner, input.assetId, options);
-  const privateMedia = input.targetKind !== 'exports' && (receipt?.privateCopy === true || await outputNeedsPrivateCopy(store));
-  if (input.targetKind !== 'exports') fence(store, options);
+  let privateMedia = false;
   let stageInfo: BigIntStats | undefined;
   if (receipt) {
     if (receipt.proof.targetKind !== input.targetKind || receipt.proof.sha256 !== input.sha256 || receipt.proof.sizeBytes !== input.sizeBytes || receipt.proof.mimeType !== input.mimeType || input.publicationId && receipt.proof.publicationId !== input.publicationId) conflict();
@@ -1020,6 +1025,11 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
       assertAttemptsRemain(receipt);
       stageInfo = await verifiedRecoveryStage(store, receipt, options);
       receipt = nextAttempt(store, receipt, input, options);
+    }
+    if (input.targetKind !== 'exports') {
+      privateMedia = await mediaReceiptNeedsPrivateCopy(store, receipt);
+      checkReceiptDirectories(store, receipt, options);
+      if (receipt.phase === 'intent' && !privateMedia) pinOrdinaryChoice(store, receipt, options);
     }
   } else {
     const stageRelativePath = path.relative(store.tempDir, input.stageFile).split(path.sep).join('/');
@@ -1049,7 +1059,12 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
       targetKind: input.targetKind, relativePath: nextOutputPath(store, input, index.publicationId, 1), sha256: input.sha256, sizeBytes: input.sizeBytes, mimeType: input.mimeType});
     receipt = {version: 1, proof, stageRelativePath, stageIdentity: outputFileIdentity(stage), rootIdentity: assertProjectOutputStore(store), directoryIdentity: directory.identity,
       mode: 'link', phase: 'intent', targetIdentity: null, attempt: 1, abandoned: []};
-    if (privateMedia) receipt.privateCopy = true;
+    if (input.targetKind !== 'exports') {
+      privateMedia = await mediaReceiptNeedsPrivateCopy(store, receipt);
+      checkReceiptDirectories(store, receipt, options);
+      if (privateMedia) receipt.privateCopy = true;
+      else pinOrdinaryChoice(store, receipt, options);
+    }
     writeReceipt(store, receipt, options); testHooks.get(store)?.fault?.('after_intent', proof); fence(store, options);
   }
   while (true) {
@@ -1100,6 +1115,12 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
       : await hashPrivateStage(store, stage, expectedStage, check, options);
     check();
     if (current.proof.targetKind === 'exports' || privateMedia) {
+      // A legacy intent may already have installed its ordinary hard link.
+      // Record the private choice only once we actually take that path.
+      if (privateMedia && current.phase === 'intent' && !current.privateCopy) {
+        current.privateCopy = true;
+        writeReceipt(store, current, options);
+      }
       try {return await copyAndInstallOutput(store, current, stage, stageInfo, options, register, privateMedia);}
       catch (error) {
         if (!(error instanceof ExportNameOccupied)) throw error;

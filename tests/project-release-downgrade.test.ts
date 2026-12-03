@@ -511,11 +511,15 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
         }
         const input: ProjectOutputInput = {owner, assetId: artifact?.assetId ?? randomUUID(), publicationId: artifact?.publicationId ?? randomUUID(),
           targetKind: target, stageFile, mimeType: mime, sha256: owner.inputHash, sizeBytes: payload.length};
+        const ordinary = volume === 'APFS' && target !== 'exports';
         const seen: string[] = [];
-        const stop = currentPublications.setProjectOutputPublicationTestHooks(first, {forceCopy: true, fault(point, proof) {
+        const stop = currentPublications.setProjectOutputPublicationTestHooks(first, {forceCopy: true, fault(point, proof, workingFile) {
           if (point === 'after_intent' || point === 'after_target_identity' || point === 'after_final' || point === 'after_registered') {
-            readReleaseReceipt(ledger, proof.publicationId, receiptSchema);
+            readReleaseReceipt(ledger, proof.publicationId, receiptSchema, ordinary);
             seen.push(point);
+          }
+          if (point === 'after_target_create' && ordinary) {
+            assert.equal(workingFile, undefined, 'ordinary project volume writes directly to the reserved name');
           }
           if (state === 'intent' && point === 'after_intent' || state === 'copying' && point === 'after_target_identity') {
             throw Error('Synthetic release interruption at output ' + state);
@@ -531,6 +535,7 @@ async function publicationRoundTrip(t: TestContext, release: Release, base: stri
           }
           assert.ok(seen.includes('after_intent'));
           if (state !== 'intent') assert.ok(seen.includes('after_target_identity'));
+          if (state === 'prepared' || state === 'registered') assert.ok(seen.includes('after_final'));
           if (state === 'registered') assert.ok(seen.includes('after_registered'));
         } finally {stop();}
         cases.push({input, bytes: payload, state, ...(artifact ? {artifact} : {})});
@@ -731,15 +736,19 @@ function archivedRecord(schema: Schema, value: unknown, label: string): unknown 
   }
 }
 
-function readReleaseReceipt(ledger: string, id: string, schema: Schema): {proof: {relativePath: string}} {
+function readReleaseReceipt(ledger: string, id: string, schema: Schema, ordinaryWrite = false): {proof: {relativePath: string}} {
   const raw = readFileSync(path.join(ledger, id + '.json'), 'utf8');
   const parsed = JSON.parse(raw) as {proof?: {owner?: {kind?: string}}; phase?: string};
   const content = archivedRecord(schema, parsed, 'publication receipt ' + parsed.proof?.owner?.kind + '/' + parsed.phase) as
-    {proof: {relativePath: string}; finalStats?: unknown};
+    {proof: {relativePath: string}; phase: string; finalStats?: unknown};
   const {finalStats, ...base} = content;
   // The released writer appends finalStats the first time it verifies an
   // output. Once it reads back a receipt, the schema supplies the key order.
-  assert.ok(raw === JSON.stringify(content) || raw === JSON.stringify({...base, finalStats}), 'released receipt byte shape');
+  const schemaOrder = JSON.stringify(content), firstWriteOrder = JSON.stringify({...base, finalStats});
+  if (ordinaryWrite) {
+    assert.equal(Object.hasOwn(content, 'privateCopy'), false);
+    assert.equal(raw, content.phase === 'registered' ? schemaOrder : firstWriteOrder, 'released ordinary receipt bytes');
+  } else assert.ok(raw === schemaOrder || raw === firstWriteOrder, 'released receipt byte shape');
   return content;
 }
 
@@ -791,11 +800,25 @@ test('the last stable release reads current hosted task records', {
   await hostRecordRoundTrip(t, release, root);
 });
 
-test('the last stable release reads a ranged export with a black tail', {
+test('a ranged export with a black tail survives a round trip through the last stable release', {
   timeout: 180_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
 }, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-range-downgrade-'));
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const release = prepareDowngradeRelease(root);
   await rangeRecordRoundTrip(t, release, root);
+});
+
+test('ordinary APFS publications survive round trips through released v0.5.0 and v0.5.1', {
+  timeout: 3 * 60_000, skip: process.platform !== 'darwin' ? 'Requires the ordinary macOS APFS publication route' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-ordinary-release-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  for (const tag of ['v0.5.0', 'v0.5.1']) await t.test(tag, async sub => {
+    const base = path.join(root, tag);
+    mkdirSync(base);
+    const release = prepareDowngradeRelease(base, tag);
+    sub.diagnostic('Released source ' + release.tag + ' ' + release.revision);
+    await publicationRoundTrip(sub, release, base, path.join(base, 'media-project'), 'APFS');
+  });
 });
