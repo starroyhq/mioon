@@ -54,7 +54,6 @@ interface ClosedProjectTrashHistory {
  readonly seenContentSequence:number;
  readonly seenContentToken:string|null;
  readonly hasBlockingMio:boolean;
- readonly hasPendingProcessing:boolean;
 }
 export interface ClosedProjectTrashInspection {
  readonly projectFile:string;
@@ -68,6 +67,8 @@ export interface InspectClosedProjectForTrashOptions {
  readonly historyFile:(projectId:string)=>string;
  readonly format4?:ProjectReadFormatOptions;
  readonly assertMutationAllowed?:()=>void;
+ /** A trusted caller can check ownership inside the validated read-only pair. */
+ readonly assertHistory?:(db:DatabaseSync,projectId:string)=>void;
 }
 const pragma=(db:DatabaseSync,name:string):unknown=>Object.values(db.prepare(`PRAGMA ${name}`).get()??{})[0];
 const invalid=(database:'project'|'history',reason:'schema'|'metadata'|'hot-journal'|'not-a-regular-file'|'unusable'|'foreign-key'|'project-mismatch'|'application-id'='schema'):AppError=>
@@ -98,7 +99,7 @@ function historyHeader(file:string,expected:BigIntStats):void {
   if(header[18]!==1||header[19]!==1)throw invalid('history');
  }finally{closeSync(fd);}
 }
-function validateHistory(db:DatabaseSync,schema:string,identity:Pick<ProjectBackupIdentity,'projectId'|'formatVersion'>,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'|'hasPendingProcessing'> {
+function validateHistory(db:DatabaseSync,schema:string,identity:Pick<ProjectBackupIdentity,'projectId'|'formatVersion'>,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
  if(pragma(db,`${schema}.application_id`)!==HISTORY_APPLICATION_ID||pragma(db,`${schema}.journal_mode`)!=='delete'||pragma(db,`${schema}.encoding`)!=='UTF-8')throw invalid('history');
  const versions=db.prepare(`SELECT version FROM ${schema}.schema_version`).all();
  if(versions.length!==1||typeof versions[0].version!=='number')throw invalid('history');
@@ -228,7 +229,11 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
   if(project===null||typeof project!=='object'||Array.isArray(project)||!('id' in project)||project.id!==identity.projectId
    ||!('revision' in project)||typeof project.revision!=='number'||!Number.isSafeInteger(project.revision)||project.revision<1)throw invalid('project','metadata');
   let historyResult:ClosedProjectTrashHistory|null=null;
-  if(historyBefore){active='history';historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history'),hasPendingProcessing:hasPendingTimelineProcessing(db,identity.projectId,'history')};}
+  if(historyBefore){
+   active='history';
+   historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history')};
+   options.assertHistory?.(db,identity.projectId);
+  }
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
   checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
