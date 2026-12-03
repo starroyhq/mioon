@@ -14,12 +14,15 @@ if (import.meta.main) {
   const root = process.argv[2];
   if (!root || !process.send) throw new Error('The persisted fixture and a parent process are required');
   const options = format5PerformanceOpenOptions(root);
+  const {event,sampleOverlap,takeSlowSql,takeTrace}=await import('./cold-overlap-study.ts');
   const go = once(process, 'message');
   process.send('ready');
   if ((await go)[0] !== 'open') throw new Error('Unexpected first-open command');
-  const started = performance.now();
+  const before=sampleOverlap(), started = performance.now();
   const store = openProjectStore(options);
   const elapsed = performance.now() - started;
+  event('first-open',started,before,{sql:takeSlowSql()});
   store.close();
-  process.send(elapsed, () => process.disconnect!());
+  await new Promise(resolve=>setImmediate(resolve));
+  process.send({elapsed,trace:takeTrace()}, () => process.disconnect!());
 }
