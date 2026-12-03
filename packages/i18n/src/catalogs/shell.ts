@@ -2356,6 +2356,12 @@ const shellCoreMessages = {
       "other": "{count} ファイルの読み込みを確認しました：{files}（他 {omitted} 件省略）。ローカル処理に失敗し、未送信です：{current}。未試行は {remaining} ファイル：{unattempted}（他 {unattemptedOmitted} 件省略）。このバッチを停止しました。自動再試行は行いません。ファイルを確認してから再試行してください"
     }
   },
+  "assets.importOutputCompanionConflict": {
+    "zh-Hans": "保存位置已有同名文件的附加信息，已保留现有文件。",
+    "zh-Hant": "儲存位置已有同名檔案的附加資訊，已保留現有檔案。",
+    "en": "The destination has conflicting file metadata. Existing files were kept.",
+    "ja": "保存先に競合するファイルの付加情報があるため、既存のファイルを残しました。"
+  },
   "assets.importRejected": {
     "zh-Hans": {
       "one": "已确认导入 {count} 个：{files}（另 {omitted} 个未列出）。服务端已拒绝 1 个：{current}。未尝试 {remaining} 个：{unattempted}（另 {unattemptedOmitted} 个未列出）。已停止本批，不会自动重试",
