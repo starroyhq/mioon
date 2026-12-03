@@ -18,7 +18,7 @@ export function format5PerformanceOpenOptions(root: string) {
 export function compileOpenSyncProbe(directory: string): string {
   const source = fileURLToPath(new URL('./format5-open-sync-probe.c', import.meta.url));
   const library = path.join(directory, 'open-sync-probe.so');
-  execFileSync('cc', ['-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', '-o', library, source, '-ldl']);
+  execFileSync('cc', ['-shared', '-fPIC', '-O2', '-Wall', '-Wextra', '-Werror', '-o', library, source, '-ldl'], {env: testEnv()});
   return library;
 }
 
