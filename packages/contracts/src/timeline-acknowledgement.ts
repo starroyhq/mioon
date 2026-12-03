@@ -204,7 +204,7 @@ export function isTimelineRenderRecord(value: unknown, input: unknown, options: 
   // Native clips and cues are stored in individual rows. The whole export
   // receipt still has its existing byte fence, including the frozen timeline.
   const timelineBytes = options.format === FORMAT5_TIMELINE_FORMAT ? TIMELINE_RENDER_RESPONSE_BYTES : undefined;
-  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId}, timelineBytes) ||
+  if (!isTimelineRecord(timeline, {...options, projectId: request.projectId, exportRange: snapshotRecord.exportRange}, timelineBytes) ||
       timeline.revision !== request.expectedRevision || !timeline.clips.length ||
       (request.timelineId !== undefined && timeline.id !== request.timelineId) ||
       !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > TIMELINE_LIMITS.maxClips ||

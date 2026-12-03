@@ -98,8 +98,10 @@ test('format-5 capabilities, preflight and real render complete through the expo
     const file=path.join(root,name);execFile(ffmpegBin,['-v','error','-y',...args,file],{env:testEnv()});
     const bytes=readFileSync(file);return {file,bytes,sha256:sha256(bytes),sizeBytes:bytes.length,mimeType,duration};
   };
-  const video=media('main.mp4',['-f','lavfi','-i','color=c=red:s=360x640:d=4:r=30','-pix_fmt','yuv420p'],'video/mp4',4);
-  const overlay=media('overlay.mp4',['-f','lavfi','-i','color=c=green:s=360x640:d=2:r=30','-pix_fmt','yuv420p'],'video/mp4',2);
+  const rec709 = ['-pix_fmt', 'yuv420p', '-color_primaries', 'bt709', '-color_trc', 'bt709',
+    '-colorspace', 'bt709', '-color_range', 'tv'];
+  const video = media('main.mp4', ['-f', 'lavfi', '-i', 'color=c=red:s=360x640:d=4:r=30', ...rec709], 'video/mp4', 4);
+  const overlay = media('overlay.mp4', ['-f', 'lavfi', '-i', 'color=c=green:s=360x640:d=2:r=30', ...rec709], 'video/mp4', 2);
   const audio=media('audio.wav',['-f','lavfi','-i','sine=frequency=440:duration=4'],'audio/wav',4);
   const refs=[] as {reference:unknown;referenceRevision:number;sha256:string;sizeBytes:number}[];
   for(const item of [video,overlay,audio])refs.push(await referenceForPublishedMedia(store,item.file));
@@ -107,7 +109,17 @@ test('format-5 capabilities, preflight and real render complete through the expo
   const asset=(id:string,item:typeof video,ref:typeof videoRef,hasVideo:boolean,hasAudio:boolean)=>({id,projectId,name:path.basename(item.file),
     mimeType:item.mimeType,duration:item.duration,sha256:ref.sha256,sizeBytes:ref.sizeBytes,reference:ref.reference,
     referenceRevision:ref.referenceRevision,hasVideo,hasAudio,createdAt:fixedAt});
-  const shotA=fid(3),clipA=fid(30),overlayClip=fid(32),audioClip=fid(33),vTrack=fid(70),v2Track=fid(72),aTrack=fid(71),
+  store.tx(() => store.put('projects', {id: projectId, name: 'Format 5 full export', createdAt: fixedAt, updatedAt: fixedAt, revision: 1}));
+  const cube = 'LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n';
+  const {resource} = await services.call('lut.import', {projectId, requestId: randomUUID(), name: 'Identity.cube',
+    dataBase64: Buffer.from(cube).toString('base64')}) as {resource: {id: string; sha256: string; profile: string}};
+  const colour = (assetSha256: string, withLook = false) => ({
+    profileId: 'mioon-rec709-sdr-clip-v1',
+    source: {profileId: 'rec709-yuv-sdr-v1', assetSha256, streamIndex: 0, range: 'limited', declaredBy: 'user', declaredAt: fixedAt},
+    look: withLook ? {resourceId: resource.id, resourceSha256: resource.sha256, resourceProfile: resource.profile,
+      purpose: 'rec709-sdr-creative', declaredBy: 'user', enabled: true, strength: 1} : null,
+  });
+  const shotA=fid(3),clipA=fid(30),clipB=fid(31),overlayClip=fid(32),audioClip=fid(33),vTrack=fid(70),v2Track=fid(72),aTrack=fid(71),
     timelineId=fid(50),rootNode=fid(2),mediaNode=fid(4),v1=fid(20),job=fid(90);
   const versionSnapshot={shotId:shotA,title:'主镜头',prompt:'real media',referenceAssetIds:[],referenceAssets:[],referenceConnections:[],
     aspectRatio:'9:16',duration:4,providerId:'mock',model:'mock-motion-v1',parameters:{}};
@@ -117,19 +129,23 @@ test('format-5 capabilities, preflight and real render complete through the expo
       {id:v2Track,name:'V2',kind:'video',orderIndex:1,hidden:false,muted:false},
       {id:aTrack,name:'A1',kind:'audio',orderIndex:2,hidden:false,muted:false}],
     clips:[
-      {id:clipA,trackId:vTrack,name:'主镜头',startFrame:0,durationFrames:120,sourceInFrame:0,rect:{x:0,y:0,width:720,height:1280},gain:1,
-        assetId:fid(10),sourceState:'ready',
+      {id:clipA,trackId:vTrack,name:'主镜头',startFrame:0,durationFrames:60,sourceInFrame:0,rect:{x:0,y:0,width:720,height:1280},gain:1,
+        assetId:fid(10),sourceState:'ready',colour:colour(videoRef.sha256,true),
+        sequenceSource:{kind:'media',nodeId:mediaNode,segmentGroupId:fid(40)}},
+      {id:clipB,trackId:vTrack,name:'主镜头后半',startFrame:60,durationFrames:60,sourceInFrame:60,
+        rect:{x:0,y:0,width:720,height:1280},gain:1,assetId:fid(10),sourceState:'ready',colour:colour(videoRef.sha256,true),
+        transitionIn:{profileId:'mioon-clip-transition-v1',kind:'dissolve',durationFrames:6},
         sequenceSource:{kind:'media',nodeId:mediaNode,segmentGroupId:fid(40)}},
       {id:overlayClip,trackId:v2Track,name:'叠加',startFrame:30,durationFrames:30,sourceInFrame:0,rect:{x:0,y:0,width:720,height:1280},gain:1,
-        assetId:fid(12),sourceState:'ready',anchor:{clipId:clipA,offsetFrames:30}},
+        assetId:fid(12),sourceState:'ready',colour:colour(overlayRef.sha256),anchor:{clipId:clipA,offsetFrames:30}},
       {id:audioClip,trackId:aTrack,name:'声音',startFrame:0,durationFrames:120,sourceInFrame:0,rect:{x:0,y:0,width:720,height:1280},gain:1,
         assetId:fid(13),sourceState:'ready',anchor:{clipId:clipA,offsetFrames:0}},
     ],
     subtitles:{profileId:'bottom_cjk_v1',cues:[{id:fid(80),text:'字幕',startFrame:30,durationFrames:30,anchor:{clipId:clipA,offsetFrames:30}}]}};
   const baseline={version:1,board:[{nodeId:mediaNode,kind:'media',assetId:fid(10)}],
-    track:[{nodeId:mediaNode,segmentGroupId:fid(40),clipId:clipA,kind:'media',assetId:fid(10)}]};
+    track:[{nodeId:mediaNode,segmentGroupId:fid(40),clipId:clipA,kind:'media',assetId:fid(10)},
+      {nodeId:mediaNode,segmentGroupId:fid(40),clipId:clipB,kind:'media',assetId:fid(10)}]};
   store.tx(()=>{
-    store.put('projects',{id:projectId,name:'Format 5 full export',createdAt:fixedAt,updatedAt:fixedAt,revision:1});
     store.put('assets',asset(fid(10),video,videoRef,true,false));
     store.put('assets',asset(fid(12),overlay,overlayRef,true,false));
     store.put('assets',asset(fid(13),audio,audioRef,false,true));
@@ -154,8 +170,10 @@ test('format-5 capabilities, preflight and real render complete through the expo
   }
   assert.equal(preflight.status,'ready',JSON.stringify(preflight));
   const accepted:any=await services.call('timeline.render',{projectId,expectedRevision:1,
-    requestId:`format5-render-${fid(99)}`,purpose:'export',exportSettings:settings});
+    requestId:`format5-render-${fid(99)}`,purpose:'export',exportSettings:settings,preflightSnapshotHash:preflight.snapshotHash});
   assert.equal(accepted.status,'queued');
+  assert.ok(accepted.snapshot.colourPlan);
+  assert.equal(accepted.snapshot.timeline.clips.find((clip: {id: string}) => clip.id === clipB)?.transitionIn?.kind, 'dissolve');
   const worker=startWorker(store,services,new Map());
   try{for(let i=0;i<120;i++){await worker.tick();const value:any=await services.call('export.get',{exportId:accepted.id});
     if(['succeeded','failed'].includes(value.status))break;await new Promise(resolve=>setTimeout(resolve,50));}}

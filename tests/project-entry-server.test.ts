@@ -296,6 +296,25 @@ test('the default web host opens legacy metadata without writes and upgrades onl
   assert.equal(db.prepare('SELECT version FROM cache.schema_version').get()?.version, CACHE_SCHEMA_VERSION);
 });
 
+test('two native windows confirming the legacy upgrade share one published backup', async t => {
+  const f = await fixture(t, 'web', {legacyA: true});
+  const {projectId, projectFile, localDir} = f.a;
+  const firstOpen = () => f.server.projectEntries.acquire({projectId, windowId: randomUUID()});
+  const preview = await firstOpen().then(() => assert.fail('Legacy open needs approval'), error => {
+    assert.equal(error.code, 'PROJECT_FORMAT_UPGRADE_REQUIRED');
+    return projectFormatUpgradePreviewSchema.parse(error.details);
+  });
+  const windows = [randomUUID(), randomUUID()];
+  const opened = await Promise.all(windows.map(windowId => f.server.projectEntries.acquire({
+    projectId, windowId, expectedProjectFile: projectFile, formatUpgrade: {projectFile, preview, identity: statProjectFileIdentity(projectFile)!},
+  })));
+  assert.deepEqual(opened.map(entry => entry.windowId), windows);
+  assert.equal(f.native(projectId).prepare('PRAGMA project.user_version').get()?.user_version, FORMAT5_PROJECT_SCHEMA_VERSION);
+  const backupRoot = path.join(localDir, FORMAT_UPGRADE_BACKUP_DIRECTORY), backups = readdirSync(backupRoot);
+  assert.equal(backups.length, 1);
+  verifyFormat4Backup(path.join(backupRoot, backups[0]!), readFormat4BackupManifest(backupRoot, backups[0]!));
+});
+
 test('a catalog shares one private identity scan but checks each project and refreshes on the next read', async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-catalog-snapshot-'));
   const directories = serverAppDirectories(path.join(root, 'app'));

@@ -7,12 +7,13 @@ import {AppError} from '../../../contracts/src/app-error.ts';
 import {isProjectId} from '../../../contracts/src/project-file.ts';
 import {AGENT_TASK_STATUSES} from '../../../contracts/src/agent-tasks-v2.ts';
 import {isAppLibraryHeld} from '../app-db/connection.ts';
+import {fileIdentityOfStats} from '../app-db/identity.ts';
 import {isProjectFileHeld} from './held-files.ts';
 import {readTimelineStorage} from './timeline-storage.ts';
 import {assertNoFormat4Restore,inspectProjectFileReadOnly,openClosedProjectSnapshotConnection} from './connection.ts';
 import type {Format4Options} from './connection.ts';
 import {isHotJournal,isSuperJournalInUse,superJournalsIn} from './journals.ts';
-import {projectFileError,isSqliteBusy,isSqliteCorrupt} from './errors.ts';
+import {projectFileError,isSqliteBusy,isSqliteCorrupt,PROJECT_COPY_SOURCE_STATE_FIELDS} from './errors.ts';
 import {FORMAT4_HISTORY_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_HISTORY_SCHEMA_VERSION,HISTORY_APPLICATION_ID,HISTORY_SCHEMA_VERSION,PROJECT_FILE_APPLICATION_ID,PROJECT_FILE_SCHEMA_VERSION} from './schema/databases.ts';
 import {HISTORY_UPGRADES} from './schema/history-upgrades.ts';
 import {compareManifest,readSchemaManifest} from './schema/manifest-check.ts';
@@ -71,7 +72,7 @@ export interface InspectClosedProjectForTrashOptions {
 const pragma=(db:DatabaseSync,name:string):unknown=>Object.values(db.prepare(`PRAGMA ${name}`).get()??{})[0];
 const invalid=(database:'project'|'history',reason:'schema'|'metadata'|'hot-journal'|'not-a-regular-file'|'unusable'|'foreign-key'|'project-mismatch'|'application-id'='schema'):AppError=>
  projectFileError('PROJECT_INVALID',{database,reason});
-const stamp=(info:BigIntStats):string=>[info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
+const stamp=(info:BigIntStats):string=>PROJECT_COPY_SOURCE_STATE_FIELDS.map(field=>info[field]).join(':');
 function metadata(file:string,database:'project'|'history'):BigIntStats {
  const info=lstatSync(file,{bigint:true});
  if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1n)throw invalid(database,'not-a-regular-file');
@@ -96,6 +97,15 @@ function historyHeader(file:string,expected:BigIntStats):void {
   if(header.readUInt32BE(68)!==HISTORY_APPLICATION_ID)throw invalid('history','application-id');
   if(header[18]!==1||header[19]!==1)throw invalid('history');
  }finally{closeSync(fd);}
+}
+
+function assertCopySourceState(file: string, database: 'project' | 'history', before: BigIntStats): void {
+ const after = lstatSync(file, {bigint: true});
+ if (stamp(after) === stamp(before)) return;
+ const sourceStateChanges = Object.fromEntries(PROJECT_COPY_SOURCE_STATE_FIELDS
+  .filter(field => before[field] !== after[field])
+  .map(field => [field, {before: String(before[field]), after: String(after[field])}]));
+ throw projectFileError('PROJECT_INVALID', {database, reason: 'unusable', sourceStateChanges});
 }
 function validateHistory(db:DatabaseSync,schema:string,projectId:string,format4?:Format4Options):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
  if(pragma(db,`${schema}.application_id`)!==HISTORY_APPLICATION_ID||pragma(db,`${schema}.journal_mode`)!=='delete'||pragma(db,`${schema}.encoding`)!=='UTF-8')throw invalid('history');
@@ -132,7 +142,7 @@ export function hasBlockingMioRun(db:DatabaseSync,projectId:string,schema:'main'
 const trashGeneration=(info:BigIntStats):ProjectTrashFileGeneration=>{
  const size=Number(info.size);
  if(!Number.isSafeInteger(size)||size<0)throw invalid('project','metadata');
- return {dev:String(info.dev),ino:String(info.ino),size,mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs),birthtimeNs:String(info.birthtimeNs)};
+ return {...fileIdentityOfStats(info),size,mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs),birthtimeNs:String(info.birthtimeNs)};
 };
 const trashStamp=(info:BigIntStats):string=>[stamp(info),info.birthtimeNs].join(':');
 function checkTrashGeneration(file:string,before:BigIntStats,database:'project'|'history'):void {
@@ -341,7 +351,8 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
   active='project';await backup(source,projectFile,{source:'main'});assertAllowed();
   if(options.onBoundary)await options.onBoundary('project-copied');
   if(historyFile){active='history';await backup(source,historyFile,{source:'history'});assertAllowed();if(options.onBoundary)await options.onBoundary('history-copied');}
-  if(stamp(lstatSync(project,{bigint:true}))!==stamp(before)||historyBefore&&stamp(lstatSync(history,{bigint:true}))!==stamp(historyBefore))throw invalid(active,'unusable');
+  assertCopySourceState(project, 'project', before);
+  if (historyBefore) assertCopySourceState(history, 'history', historyBefore);
   source.exec('COMMIT');connection.close();connection=undefined;source=undefined;
   // Only the private, complete snapshot receives the dedicated backup marker.
   const copied=new DatabaseSync(projectFile,{timeout:0,defensive:true});

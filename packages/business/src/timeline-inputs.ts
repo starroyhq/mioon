@@ -3,7 +3,7 @@ import type {MediaReference} from '../../contracts/src/media-reference.ts';
 import {validateTimelineVolumeEnvelopeClip} from './timeline-volume-envelope-admission.ts';
 import {volumeEnvelopeField,volumeEnvelopeSnapshotFields,isVolumeEnvelopeProcessingSnapshot} from '../../contracts/src/timeline-volume-envelope-processing.ts';
 import {getTimelineAudioRoleIssue,timelineAudioRoleSnapshotFields} from '../../contracts/src/timeline-audio-role.ts';
-import {timelineExportRangeFields} from '@mioon/contracts/timeline-export-range';
+import {isTimelineExportDuration,timelineExportRangeFields} from '@mioon/contracts/timeline-export-range';
 import {LEGACY_TIMELINE_LIMITS,TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
 import {timelineDeliveryNameFields} from '@mioon/contracts/timeline-delivery';
 import {projectTimelineColourPlan} from '../../contracts/src/timeline-colour.ts';
@@ -51,7 +51,8 @@ export function assertTimelineProcessingSize(timeline: {durationFrames: number; 
 
 // Defense in depth for recovered, persisted jobs. The service performs the same
 // public validation, but the renderer must never interpret arbitrary effects.
-export function validateTimeline(timeline: TimelineRecord,assets: ReadonlyMap<string, ManagedAssetRecord>,{structureOnly=false}: {structureOnly?: boolean}={}): Map<string, TimelineTrackRecord>{
+export function validateTimeline(timeline: TimelineRecord,assets: ReadonlyMap<string, ManagedAssetRecord>,
+ {structureOnly=false,exportRange}: {structureOnly?: boolean;exportRange?: unknown}={}): Map<string, TimelineTrackRecord>{
  // Keep the accepted geometry closed, including readable legacy 720 records.
  if(!timelineOutputPreset(timeline))invalid('Timeline output must match a supported 720 or 1080 preset at 30 fps');
  if(!Array.isArray(timeline.tracks)||timeline.tracks.length>TIMELINE_LIMITS.maxTracks||!Array.isArray(timeline.clips)||!timeline.clips.length||timeline.clips.length>TIMELINE_LIMITS.maxClips)
@@ -85,8 +86,10 @@ export function validateTimeline(timeline: TimelineRecord,assets: ReadonlyMap<st
   duration=Math.max(duration,c.startFrame+c.durationFrames);
  }
  for(const t of tracks.values()){const clips=timeline.clips.filter(c=>c.trackId===t.id).sort((a,b)=>a.startFrame-b.startFrame);for(let i=1;i<clips.length;i++)if(clips[i].startFrame<clips[i-1].startFrame+clips[i-1].durationFrames)invalid('Clips overlap on one track');}
- if(timeline.durationFrames!==duration)invalid('Timeline duration does not match clips');
- if(Object.hasOwn(timeline,'subtitles')){const issue=getTimelineSubtitleIssue(timeline.subtitles,duration,TIMELINE_RENDER_SUBTITLE_LIMITS);if(issue)invalid(issue.message);}
+ // A selected export may contain trailing black and silence after the last
+ // retained clip when a placeholder outside the selection was omitted.
+ if(!isTimelineExportDuration(duration,timeline.durationFrames,exportRange))invalid('Timeline duration does not match clips');
+ if(Object.hasOwn(timeline,'subtitles')){const issue=getTimelineSubtitleIssue(timeline.subtitles,timeline.durationFrames,TIMELINE_RENDER_SUBTITLE_LIMITS);if(issue)invalid(issue.message);}
  return tracks;
 }
 
@@ -122,7 +125,7 @@ const legacySavedLimits=Object.freeze({fps:TIMELINE_LIMITS.framesPerSecond,width
  clips:LEGACY_TIMELINE_LIMITS.maxClips,durationFrames:LEGACY_TIMELINE_LIMITS.maxFrames});
 const visualTypes=new Set(['image/png','image/jpeg','image/webp','video/mp4','video/webm']);
 const audioTypes=new Set(['audio/mpeg','audio/wav','audio/mp4']);
-export function validateSavedTimeline(timeline: TimelineRecord,{track,asset,processing=false}: {track: (timeline: TimelineRecord,id: string)=>TimelineTrackRecord;asset: (projectId: string,assetId: string)=>ManagedAssetRecord;processing?:boolean}): TimelineRecord{
+export function validateSavedTimeline(timeline: TimelineRecord,{track,asset,processing=false,exportRange}: {track: (timeline: TimelineRecord,id: string)=>TimelineTrackRecord;asset: (projectId: string,assetId: string)=>ManagedAssetRecord;processing?:boolean;exportRange?:unknown}): TimelineRecord{
   const limits=processing?TIMELINE_LIMITS:LEGACY_TIMELINE_LIMITS;
   if(timeline.tracks.length>TIMELINE_LIMITS.maxTracks||timeline.clips.length>limits.maxClips)
    throw new AppError('TIMELINE_LIMIT',`时间线最多支持${TIMELINE_LIMITS.maxTracks}条轨道和${limits.maxClips}个片段`,400,

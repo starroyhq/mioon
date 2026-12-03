@@ -1,8 +1,10 @@
 import {execFile} from 'node:child_process';
-import {lstat, readFile, realpath} from 'node:fs/promises';
+import {lstat, readFile, realpath, statfs} from 'node:fs/promises';
 import {homedir} from 'node:os';
 import nodePath from 'node:path';
 import {promisify} from 'node:util';
+import type {ChildProcess} from 'node:child_process';
+import {addAbortListener} from 'node:events';
 import {isInsideDirectory, parseLocalPath} from './paths.ts';
 import type {PathApi} from './paths.ts';
 
@@ -41,6 +43,12 @@ const LINUX_NETWORK: ReadonlySet<string> = new Set(['nfs', 'nfs4', 'cifs', 'smb3
 const LINUX_NO_PERMISSION_BITS: ReadonlySet<string> = new Set(['vfat', 'msdos', 'exfat', 'fat', 'ntfs', 'ntfs3', 'fuseblk']);
 const MOUNT_TIMEOUT_MS = 5000;
 const MOUNT_OUTPUT_MAX_BYTES = 1024 * 1024;
+const DARWIN_DATA_VOLUME = '/System/Volumes/Data';
+const FAT_PROJECT_TYPES: ReadonlySet<string> = new Set(['exfat', 'msdos', 'vfat', 'fat', 'fat32']);
+// HFS+ catalog IDs and these Linux inodes are assigned when files are
+// created, independently of the first data allocation. APFS is proven below.
+const MAC_STABLE_PROJECT_TYPES: ReadonlySet<string> = new Set(['hfs']);
+const LINUX_STABLE_PROJECT_TYPES: ReadonlySet<string> = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'tmpfs']);
 
 /** macOS `/sbin/mount`: `<device> on <mount point> (<type>, <flags>…)`. The
  * device ends at the first ` on ` followed by `/`, since a device name may
@@ -135,13 +143,36 @@ export function locationFactsOf({realPath, symbolicLink, mounts, homeDir, pathAp
   return {fileSystem: mount.fileSystem, network: mount.network, permissionBits: !mount.ownersIgnored, cloudSync, symbolicLink};
 }
 
-async function readSystemMounts(platform: NodeJS.Platform): Promise<readonly MountEntry[] | null> {
+const ownedMountCommands = new Set<ChildProcess>();
+const terminateMountCommands = (): void => {for (const command of ownedMountCommands) command.kill('SIGKILL');};
+
+async function readSystemMounts(platform: NodeJS.Platform, signal?: AbortSignal): Promise<readonly MountEntry[] | null> {
   try {
     if (platform === 'darwin') {
-      const {stdout} = await promisify(execFile)('/sbin/mount', [], {encoding: 'utf8', timeout: MOUNT_TIMEOUT_MS, maxBuffer: MOUNT_OUTPUT_MAX_BYTES});
-      return parseMacMounts(stdout);
+      signal?.throwIfAborted();
+      let child: ChildProcess | undefined;
+      // execFile's killSignal applies to its deadline. Its AbortSignal also
+      // sends SIGTERM, so install our stronger cancellation first.
+      const abort = signal && addAbortListener(signal, () => {child?.kill('SIGKILL');});
+      try {
+        const result = promisify(execFile)('/sbin/mount', [], {encoding: 'utf8', timeout: MOUNT_TIMEOUT_MS,
+          maxBuffer: MOUNT_OUTPUT_MAX_BYTES, ...(signal ? {killSignal: 'SIGKILL', signal} : {})});
+        const command = result.child;
+        if (signal && command) {
+          child = command;
+          if (!ownedMountCommands.size) process.once('exit', terminateMountCommands);
+          ownedMountCommands.add(command);
+          command.once('close', () => {
+            ownedMountCommands.delete(command);
+            if (!ownedMountCommands.size) process.removeListener('exit', terminateMountCommands);
+          });
+        }
+        return parseMacMounts((await result).stdout);
+      } finally {
+        abort?.[Symbol.dispose]();
+      }
     }
-    if (platform === 'linux') return parseLinuxMountInfo(await readFile('/proc/self/mountinfo', 'utf8'));
+    if (platform === 'linux') return parseLinuxMountInfo(await readFile('/proc/self/mountinfo', {encoding: 'utf8', signal}));
     if (platform === 'win32') return [];
   } catch {
     // An unreadable table tells nothing.
@@ -178,6 +209,56 @@ export async function inspectLocation(file: string, {platform = process.platform
     homeDir: await realOrNull(homeDir) ?? homeDir,
     pathApi,
   });
+}
+
+const darwinType = async (directory: string): Promise<number|null> => {
+  try {return (await statfs(directory)).type || null;}
+  catch {return null;}
+};
+
+/** A kernel device match proves the project is on the startup data volume,
+ * including firmlink paths. A pathname under a familiar prefix proves nothing. */
+export async function isOnDarwinStartupDataVolume(device: string): Promise<boolean> {
+  if (process.platform !== 'darwin') return false;
+  try {return String((await lstat(DARWIN_DATA_VOLUME, {bigint: true})).dev) === device;}
+  catch {return false;}
+}
+
+/** FAT volumes can replace the empty-file inode on first allocation. On
+ * macOS compare against the APFS startup data volume in this boot, never a
+ * hard-coded type number. Ordinary APFS writes need no subprocess. */
+export async function detectFatProjectVolume(file: string, {signal, beforeMountQuery}: {
+  readonly signal?: AbortSignal; readonly beforeMountQuery?: () => void;
+} = {}): Promise<boolean | null> {
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return false;
+  const directory = await realOrNull(nodePath.dirname(file));
+  if (directory === null) return null;
+  const macType = process.platform === 'darwin' ? await darwinType(directory) : null;
+  if (macType !== null && macType === await darwinType(DARWIN_DATA_VOLUME)) return false;
+  if (signal?.aborted) return null;
+  beforeMountQuery?.();
+  const mounts = await readSystemMounts(process.platform, signal);
+  if (signal?.aborted) return null;
+  const mount = mounts && mountFor(mounts, directory);
+  if (!mount) return null;
+  // A missing/unparseable external mount row can leave the system root as
+  // the closest parsed ancestor. It does not describe a different FS type.
+  if (process.platform === 'darwin' && (macType === null || macType !== await darwinType(mount.mountPoint))) return null;
+  const type = mount.fileSystem.toLowerCase();
+  // A mount-table label cannot override the startup-volume comparison.
+  if (process.platform === 'darwin' && type === 'apfs') return null;
+  // Preserve the ordinary publication path for identified network volumes.
+  // The private local-volume install has directory and link requirements.
+  if (mount.network) return false;
+  if (FAT_PROJECT_TYPES.has(type)) return true;
+  const stableTypes = process.platform === 'darwin' ? MAC_STABLE_PROJECT_TYPES : LINUX_STABLE_PROJECT_TYPES;
+  return stableTypes.has(type) ? false : null;
+}
+
+/** A missing mount classification carries the same allocation and cleanup
+ * requirements as FAT. Only a known non-FAT volume uses the ordinary path. */
+export async function requiresAllocatedProjectVolumeIdentity(file: string): Promise<boolean> {
+  return (await detectFatProjectVolume(file)) !== false;
 }
 
 export type ProjectFileLocationVerdict =

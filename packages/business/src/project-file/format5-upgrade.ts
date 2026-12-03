@@ -14,7 +14,7 @@ import {compareManifest, readSchemaManifest} from './schema/manifest-check.ts';
 import {FORMAT4_INITIAL_HISTORY_MANIFEST} from './schema/history-v11-manifest.ts';
 import {HISTORY_UPGRADES} from './schema/history-upgrades.ts';
 import type {SchemaManifest} from './schema/manifest-check.ts';
-import {inspectProjectFormatReadOnly} from './connection.ts';
+import {inspectProjectFormatReadOnly, lockedLegacyUpgradeSources} from './connection.ts';
 import type {OpenProjectConnectionOptions, ProjectLocation} from './connection.ts';
 import {createFormatUpgradeBackupFromLockedFiles} from './format4-backup.ts';
 import type {PreparedFormat5Conversion} from './format5-conversion-store.ts';
@@ -171,7 +171,7 @@ export function upgradeProjectFormatTo5(options: Format5UpgradeOptions): Format5
   // A format-4 source opens under the released format-4 profile; a format-3
   // source stays on the legacy profile so the same conversion reads it directly.
   const legacy = openProjectStore({projectFile, locate: options.locate, checkCopy: options.checkCopy,
-    ...(inspected.formatVersion === 4 ? {format4: {}} : {})});
+    retainLegacyUpgradeSources: true, ...(inspected.formatVersion === 4 ? {format4: {}} : {})});
   if (!isProjectStore(legacy)) throw new TypeError('Format 5 upgrade requires the real kernel project store');
   let backupId: string | null = null, plan: Format5ConversionPlan | null = null;
   try {
@@ -184,8 +184,7 @@ export function upgradeProjectFormatTo5(options: Format5UpgradeOptions): Format5
     if (!projectManifest || prepared.historyVersion !== null && !historyManifest) throw invalid();
     options.onUpgradeBoundary?.('before-backup', observation(legacy));
     backupId = createFormatUpgradeBackupFromLockedFiles({
-      projectFile: legacy.projectFile,
-      ...(historyManifest ? {historyFile: path.join(legacy.localDir, PROJECT_HISTORY_FILE)} : {}),
+      sources: lockedLegacyUpgradeSources(legacy.db),
       localDir: legacy.localDir,
       expected: {projectId: legacy.projectId, ...prepared.content},
       projectManifest, ...(historyManifest ? {historyManifest} : {}),
