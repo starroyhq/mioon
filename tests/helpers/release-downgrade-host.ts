@@ -18,7 +18,7 @@ import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../../packages/contracts/src/im
 import * as currentKernel from '../../packages/business/src/project-file/index.ts';
 import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, createProjectFile} from '../../packages/business/src/project-file/index.ts';
 import {AppError} from '../../packages/contracts/src/app-error.ts';
-import {projectApiPath, projectRpcPath} from '../../packages/contracts/src/project-file.ts';
+import {projectApiPath, projectMediaPath, projectRpcPath} from '../../packages/contracts/src/project-file.ts';
 import {readMioProjectImportDependencies} from '../../packages/business/src/agent/mio-project-import-dependencies.ts';
 import {registeredProjectStoreForDatabase} from '../../packages/business/src/project-media-storage.ts';
 import {assertProjectStore} from '../../packages/business/src/store-runtime.ts';
@@ -159,47 +159,71 @@ function verifyStoredRender(host: Host, validate: RenderValidator, projectId: st
 const fourKSettings = {profileId: 'mp4_h264_float_checked_v2', resolution: 'short_2160',
   rateControl: {mode: 'crf', quality: 'standard'}} as const;
 
-async function fourKCheck(release: Release, host: Host, root: string, image: string): Promise<Check | undefined> {
+async function assertLegacy4KRefusal(host: Host, projectId: string) {
   if (!timelineExportFloatSettingsSchema.safeParse(fourKSettings).success) return;
-  const {timelineExportFloatSettingsSchema: priorSettings} = await release.load('packages/contracts/src/timeline-export-float.ts') as
-    {timelineExportFloatSettingsSchema: typeof timelineExportFloatSettingsSchema};
-  const priorAcceptance = priorSettings.safeParse(fourKSettings);
-  if (!priorAcceptance.success) assert.deepEqual(priorAcceptance.error.issues.map(issue => issue.path), [['resolution']],
-    'the 4K downgrade exception is specific to the old resolution enum');
-
-  // Incompatible task rows can block project.get; keep this explicit case in
-  // its own project so an ordinary record error can never use the same exception.
-  const projectFile = fixtureProjectFile(root, '4K');
-  const {server} = host;
-  const {projectId} = await server.projectEntries.create({name: '4K fixture', projectFile});
-  await host.open(projectFile);
-  const write = rpc(server, projectId);
-  const {id: assetId} = await write<RecordIdentity>('asset.import',
-    {projectId, name: 'Synthetic frame.png', mimeType: 'image/png', dataBase64: image});
-  const apply = sequenceEdit(write, projectId);
-  await apply('sequence.board.edit', {kind: 'board-root-create', name: 'Synthetic sequence', position: {x: 0, y: 0}});
-  await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId, trackId: null, startFrame: 0});
-  const {timeline} = await write<{timeline: {revision: number}}>('project.get', {projectId});
-  const input = {projectId, requestId: randomUUID(), expectedRevision: timeline.revision, purpose: 'export',
-    exportSettings: fourKSettings, exportRange: {startFrame: 0, endFrame: 4}};
-  const queued = await write<RecordIdentity>('timeline.render', input);
-  const get = {exportId: queued.id};
-  const finished = await settled(() => write<Render>('export.get', get),
-    value => value.status === 'succeeded' || value.status === 'failed', '4K');
-  assert.equal(finished.status, 'succeeded', finished.error?.code);
-  return async reader => {
-    assert.equal((await reader.open(projectFile)).project.projectId, projectId);
-    const read = rpc(reader.server, projectId);
-    if (reader.prior && !priorAcceptance.success) {
-      await assert.rejects(read('export.get', get), {status: 409, code: 'INVALID_TIMELINE_SNAPSHOT'});
-      await assert.rejects(read('project.get', {projectId}), {status: 409, code: 'INVALID_TIMELINE_SNAPSHOT'});
-      await assert.rejects(read('timeline.render', input), {status: 400, code: 'VALIDATION_ERROR'});
-    } else {
-      assert.deepEqual(await read('export.get', get), finished);
-      includes((await read<{exports: RecordIdentity[]}>('project.get', {projectId})).exports, queued.id, '4K export list');
-      assert.deepEqual(await read('timeline.render', input), queued);
-    }
+  const read = rpc(host.server, projectId);
+  const {timeline} = await read<{timeline: {id:string;revision:number}}>('project.get', {projectId});
+  const fields = {projectId, expectedRevision:timeline.revision, exportSettings:fourKSettings};
+  const input = {...fields, requestId:randomUUID(), purpose:'export'};
+  const rows = () => host.inspect(projectId, db => ['exports','timeline_requests','local_delivery_drafts','idempotency']
+    .map(table=>db.prepare(`SELECT * FROM main.${table} ORDER BY rowid`).all()));
+  const before=rows();
+  const refused = (error:unknown) => {
+    const failure=error as {status:number;code:string;details:JsonObject};
+    assert.equal(failure.status,409);
+    assert.equal(failure.code,'TIMELINE_LIMIT');
+    assert.deepEqual([failure.details.limit,failure.details.actual,failure.details.allowed],['outputEdge',3840,2520]);
+    return true;
   };
+  for(const op of ['timeline.export.preflight','timeline.export.capabilities'])await assert.rejects(read(op,fields),refused);
+  await assert.rejects(read('timeline.render',input),error=>{
+    refused(error);
+    const {details}=error as {details:JsonObject};
+    assert.equal(details.mutationOutcome,'not_applied');
+    return true;
+  });
+  const url = host.server.url+projectApiPath(projectId,'local-delivery');
+  const headers={authorization:'Bearer '+host.server.token,'content-type':'application/json'};
+  const result=await fetch(url+'?projectId='+projectId,{headers});
+  assert.equal(result.status,200);
+  const {data}=await result.json() as {data:{workspaceScope:string;instanceId:string;intentRevision:number;intent:{intentId:string}|null}};
+  const response=await fetch(url+'/prepare',{method:'POST',headers,body:JSON.stringify({projectId,workspaceScope:data.workspaceScope,
+    instanceId:data.instanceId,expectedIntentRevision:data.intentRevision,expectedIntentId:data.intent?.intentId??null,
+    intentId:randomUUID(),timelineId:timeline.id,baseRevision:timeline.revision,draft:null,input})});
+  const packet=await response.json() as {error:JsonObject};
+  refused({status:response.status,...packet.error});
+  assert.deepEqual(rows(),before,'preflight, render and delivery did not change any persisted records');
+}
+
+async function format6FourK(host: Host, projectFile: string): Promise<void> {
+  const {server}=host;
+  const {projectId}=await server.projectEntries.create({name:'4K fixture',projectFile});
+  await host.open(projectFile);
+  assert.equal(host.inspect(projectId,db=>db.prepare('PRAGMA project.user_version').get()?.user_version),6);
+  const write=rpc(server,projectId),apply=sequenceEdit(write,projectId);
+  const {id:assetId}=await write<RecordIdentity>('asset.import',{projectId,name:'Synthetic frame.png',mimeType:'image/png',
+    dataBase64:png({width:32,height:32}).toString('base64')});
+  await apply('sequence.timeline.edit',{kind:'insert-asset',assetId,trackId:null,startFrame:0});
+  const {timeline}=await write<{timeline:{revision:number}}>('project.get',{projectId});
+  const fields={projectId,expectedRevision:timeline.revision,exportSettings:fourKSettings,exportRange:{startFrame:0,endFrame:4}};
+  const checked=await write<{status:string;snapshotHash:string}>('timeline.export.preflight',fields);
+  assert.equal(checked.status,'ready');
+  const input={...fields,requestId:randomUUID(),purpose:'export',preflightSnapshotHash:checked.snapshotHash};
+  const queued=await write<RecordIdentity>('timeline.render',input),get={exportId:queued.id};
+  const finished=await settled(()=>write<Render>('export.get',get),value=>['succeeded','failed'].includes(value.status),'format-6 4K');
+  assert.equal(finished.status,'succeeded',finished.error?.code);
+  assert.ok(finished.assetId);
+  assert.deepEqual(await write('timeline.render',input),queued);
+  const media=await fetch(server.url+projectMediaPath(projectId,finished.assetId),{
+    headers:{authorization:'Bearer '+server.token},signal:AbortSignal.timeout(30_000)});
+  assert.equal(media.status,200);
+  const file=path.join(path.dirname(projectFile),'probe-output.mp4');
+  writeFileSync(file,Buffer.from(await media.arrayBuffer()),{mode:0o600});
+  const {streams}=JSON.parse(execFileSync(process.env.MIOON_FFPROBE_PATH||'ffprobe',['-v','error','-show_entries',
+    'stream=codec_name,width,height,level,r_frame_rate,nb_frames','-of','json',file],{encoding:'utf8',timeout:30_000,env:testEnv()}));
+  const h264=streams.find((stream:JsonObject)=>stream.codec_name==='h264');
+  assert.deepEqual([h264?.width,h264?.height,h264?.level,h264?.r_frame_rate,Number(h264?.nb_frames)],[2160,3840,51,'30/1',4]);
+  assert.ok(streams.some((stream:JsonObject)=>stream.codec_name==='aac'));
 }
 
 const diskFullCode = 'SYNTHETIC_EXPORT_DISK_SPACE_EXHAUSTED';
@@ -378,20 +402,26 @@ export async function hostRecordRoundTrip(t: TestContext, release: Release, root
         assert.equal(scan(store, used.id).status, 'referenced');
       });
     }]);
-    const fourK = await fourKCheck(release, host, options.projectsDir!, importImage('4K fixture').dataBase64);
-    if (fourK) checks.push(['main.exports (4K resolution compatibility)', fourK]);
+    await assertLegacy4KRefusal(host,projectId);
     createProjectFile(format4File, {targetFormat: FORMAT4_PROJECT_SCHEMA_VERSION});
-    if (Reflect.get(currentKernel, 'FORMAT6_PROJECT_SCHEMA_VERSION') === 6) {
-      createProjectFile(format6File, {targetFormat: 6 as currentKernel.ProjectFileFormat});
-    } else {
-      // Before the format-6 writer lands, exercise the old host decision at the
-      // header boundary only. The fixture never pretends to carry a format-6 body.
-      createProjectFile(format6File, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
-      const db = new DatabaseSync(format6File);
-      try {db.exec('PRAGMA user_version=6');}
-      finally {db.close();}
-    }
   });
+
+  if (Reflect.get(currentKernel, 'FORMAT6_PROJECT_SCHEMA_VERSION') === 6) {
+    if (timelineExportFloatSettingsSchema.safeParse(fourKSettings).success) {
+      await t.test('format-6 4K writes and encodes a real export',async()=>{
+        const was=process.env.MIOON_FORMAT6_DEV;
+        process.env.MIOON_FORMAT6_DEV='1';
+        try {await withHost(startServer,{...options,projectFormatForTest:undefined},host=>format6FourK(host,format6File));}
+        finally {if(was===undefined)delete process.env.MIOON_FORMAT6_DEV;else process.env.MIOON_FORMAT6_DEV=was;}
+      });
+    } else createProjectFile(format6File,{targetFormat:6 as currentKernel.ProjectFileFormat});
+  } else {
+    // Before the writer lands, verify the old project-level refusal at its header boundary.
+    createProjectFile(format6File, {targetFormat:FORMAT5_PROJECT_SCHEMA_VERSION});
+    const db = new DatabaseSync(format6File);
+    try {db.exec('PRAGMA user_version=6');}
+    finally {db.close();}
+  }
 
   const format4Bytes = readFileSync(format4File), format6Bytes = readFileSync(format6File);
   for (const [label, start] of [[release.tag, startPrior], ['current after downgrade', startServer]] as const) {

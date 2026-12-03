@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {mcpOperationCatalog} from '../apps/mcp/src/tool-policy.ts';
 import {mediaFingerprintToken} from '../packages/business/src/project-asset-references.ts';
 import {assetMediaDtoSchema} from '../packages/contracts/src/asset-media.ts';
@@ -21,7 +24,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {createClient,discoverSchema,effectAnnotations} from '@mioon/client';
-import {isTimelineExportCapabilitiesResponse,isTimelineMutationResponse,publicValue,resolveTimelineExportDelivery} from '@mioon/contracts';
+import {isTimelineExportCapabilitiesResponse,isTimelineExportEstimateResponse,isTimelineMutationResponse,publicValue,resolveTimelineExportDelivery} from '@mioon/contracts';
 import {startServer} from './helpers/test-server.ts';
 import type {InspectApplication,InspectProject} from '../apps/server/src/index.ts';
 import {mediaEnvironment} from '../packages/business/src/media-environment.ts';
@@ -187,6 +190,26 @@ test('export settings offline CLI and official MCP expose identical strict schem
 
 });
 
+test('HTTP CLI and MCP return project-bound read-only export estimates', async t=>{
+ const w=await wire(t), before=await w.checkpoint(),events: Array<{type: string}>=[],off=onMediaProcess(event=>events.push(event));t.after(off);
+ const input={projectId:w.project.id,expectedRevision:w.timeline.revision,profileId:'mp4_h264_v1',rateControl:{mode:'bitrate',targetKbps:4000}};
+ const op='timeline.export.estimate';
+ let expected: unknown;
+ for(const transport of w.transports){
+  const result=await transport.call(op,input);
+  assert.equal(result.ok,true,JSON.stringify(result));
+  assert.ok(isTimelineExportEstimateResponse(result.data,input));
+  assert.ok(!JSON.stringify(result.data).includes(w.root));
+  expected??=result.data.estimates;
+  assert.deepEqual(result.data.estimates,expected);
+  const rejected=await transport.call(op,{...input,destination:w.root});
+  assert.equal(rejected.ok,false);
+  assert.equal(rejected.error?.code,'VALIDATION_ERROR');
+ }
+ assert.equal(events.length,0);
+ await w.unchanged(before);
+});
+
 test('actual HTTP CLI and MCP capabilities prove CRF and bitrate locally without writes and reject strict injected fields',{timeout:120000},async t=>{
  const w=await wire(t),before=await w.checkpoint(),events: Array<{type: string}>=[],off=onMediaProcess(event=>events.push(event));t.after(off);
  for(const [index,transport] of w.transports.entries()){
@@ -253,4 +276,63 @@ test('malformed render success stays unknown and explicit original request recov
  await w.restart();const before=await w.checkpoint();assert.deepEqual(await w.client.rpc('timeline.render',input),original.data);await w.unchanged(before);
  assert.equal(w.use(db=>db.prepare('SELECT response FROM timeline_requests WHERE requestId=?').get(requestId(input))?.['response']),receipt);
  assert.equal(w.use(db=>db.prepare('SELECT COUNT(*) AS n FROM exports WHERE id=?').get(String(original.data.id))?.['n']),1);
+});
+
+
+test('HTTP, CLI and MCP agree on format-5 delivery limits and definite storage rejections', {timeout:90_000}, async t => {
+ const root=await mkdtemp(path.join(await fs.promises.realpath(tmpdir()),'mioon-export-resource-wire-'));
+ let inspect!: InspectProject;
+ const server=await startServer({dataDir:root,token:TOKEN,port:0,comfyModule:'skip',
+  projectFormatForTest:FORMAT5_PROJECT_SCHEMA_VERSION,inspectProject:received=>{inspect=received;}});
+ t.after(async()=>{await server.close();await rm(root,{recursive:true,force:true});});
+ const client=createClient({env:environment(server.url)});
+ const project=await client.rpc<WireProject>('project.create',{name:'Synthetic export resource project'});
+ const projectId=project.id;
+ const source=await client.rpc<WireSource>('asset.import',{projectId,name:'Synthetic.png',mimeType:'image/png',dataBase64:syntheticPng().toString('base64')});
+ const insert=await client.rpc<{envelope:unknown;planDigest:string}>('sequence.timeline.edit',{
+  projectId,kind:'insert-asset',assetId:source.id,trackId:null,startFrame:0,
+ });
+ await client.rpc('sequence.action.commit',{projectId,envelope:insert.envelope,expectedPlanDigest:insert.planDigest});
+ const {timeline}=await client.rpc<{timeline:WireTimeline}>('project.get',{projectId});
+ assert.equal(timeline.clips.length,1);
+ const exportSettings={profileId:'mp4_h264_v1',resolution:'short_1080',rateControl:{mode:'crf',quality:'standard'}};
+ const input={projectId,expectedRevision:timeline.revision,purpose:'export',exportSettings};
+ const nativeStatfs=fs.statfsSync;
+ const space=t.mock.method(fs,'statfsSync',(file: string, options?: {bigint?: boolean})=>{
+  if(file.startsWith(root+path.sep)&&options?.bigint===true)return {...nativeStatfs(file,{bigint:true}),bavail:0n};
+  return nativeStatfs(file);
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{space.mock.restore();syncBuiltinESMExports();});
+ const rpcRequest={...input,requestId:randomUUID()};
+ const request=async(route:string, body?:unknown)=>{
+  const response=await fetch(server.url+route,{method:body===undefined?'GET':'POST',
+   headers:{authorization:'Bearer '+TOKEN,'content-type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  return {status:response.status,body:await response.json()};
+ };
+ const domainState=()=>inspect(projectId,db=>['exports','timeline_requests'].map(table=>db.prepare(`SELECT count(*) AS count FROM ${table}`).get()?.count));
+ const before=domainState();
+ const raw=await request(rpcPathFor('timeline.render',rpcRequest,projectId),{operation:'timeline.render',input:rpcRequest});
+ assert.equal(raw.status,409);
+ const error=raw.body.error;
+ assert.equal(error.code,'EXPORT_DISK_SPACE_INSUFFICIENT');
+ assert.equal(error.details.location,'shared');
+ assert.equal(error.details.availableBytes,0);
+ assert.ok(error.details.requiredBytes>error.details.estimatedBytes);
+ const viaCli=await cli(server.url,['timeline','render','--input',JSON.stringify(rpcRequest)]);
+ const mcp=await officialMcp(t,server.url);
+ const viaMcp=await mcp.call('timeline.render',rpcRequest);
+ assert.deepEqual(viaCli.error,error);
+ assert.deepEqual(viaMcp.error,error);
+
+ const fourKRequest={...rpcRequest,exportSettings:{...exportSettings,resolution:'short_2160'}};
+ const fourK=await request(rpcPathFor('timeline.render',fourKRequest,projectId),{operation:'timeline.render',input:fourKRequest});
+ assert.equal(fourK.status,409);
+ assert.equal(fourK.body.error.code,'TIMELINE_LIMIT');
+ const details=fourK.body.error.details;
+ assert.deepEqual([details.limit,details.actual,details.allowed,details.mutationOutcome],['outputEdge',3840,2520,'not_applied']);
+ const cliLimit=await cli(server.url,['timeline','render','--input',JSON.stringify(fourKRequest)]);
+ assert.deepEqual(cliLimit.error,fourK.body.error);
+ assert.deepEqual((await mcp.call('timeline.render',fourKRequest)).error,fourK.body.error);
+ assert.deepEqual(domainState(),before);
 });

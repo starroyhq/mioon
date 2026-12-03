@@ -2,10 +2,12 @@ import {randomUUID,createHash} from 'node:crypto';
 import {readTimelineHeaderStorage} from '../project-file/timeline-storage.ts';
 import {isDeepStrictEqual} from 'node:util';
 import {setTimeout as waitDelay} from 'node:timers/promises';
-import {AppError,deriveAgentEndpoint} from '@mioon/contracts';
+import {AppError,deriveAgentEndpoint,hasRequestNotAppliedProof} from '@mioon/contracts';
 import {agentTaskControlSchema,agentTaskConversationPolicySetSchema,agentTaskDiagnosticSchema,agentTaskLocaleSchema,agentTaskQuestionSchema,agentTaskSendSchema,agentTaskTargetSchema,DEFAULT_AGENT_TASK_LOCALE,DEFAULT_AGENT_TASK_POLICY} from '@mioon/contracts/agent-tasks-v2';
 import type {AgentTaskJson,AgentTaskLocale,AgentTaskSnapshot,AgentTaskStep,AgentTaskTarget,AgentTaskRun} from '@mioon/contracts/agent-tasks-v2';
+import {timelineExportResourceIssueSchema} from '../../../contracts/src/timeline-export-estimate.ts';
 import {sequenceEditDialogueConflictSchema} from '../../../contracts/src/sequence-edit.ts';
+import {outputLimitDetails} from '../timeline-format5-render-limits.ts';
 import {FORMAT5_RENDER_LIMITS,readTimelineLimitIssue} from '../../../contracts/src/timeline-limits.ts';
 import type {TimelineLimitIssue} from '../../../contracts/src/timeline-limits.ts';
 import type { Store } from '../store-contract.ts';
@@ -410,8 +412,7 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
   }
   /** Persist the proven lack of a mutation and its model-facing result in the
    * same transaction. A satisfied sequence edit can complete the tool step. */
-  function settleNotApplied(runId:string,stepId:string,outcome:{code:string;message:string;ids?:readonly string[];reason?:string;mutationOutcome?:'not_applied';
-    status?:409;details?:TimelineLimitIssue&{maxClips?:number;maxDurationFrames?:number}}):AgentTaskStep {
+  function settleNotApplied(runId:string,stepId:string,outcome:{code:string;message:string;ids?:readonly string[];reason?:string;details?:AgentTaskJson;status?:409;mutationOutcome?:'not_applied'}):AgentTaskStep {
     const apply=():AgentTaskStep=>{
       if(journal.step(stepId).status==='dispatch_started')journal.dispatchPrevented(runId,stepId,'intent');
       if(outcome.code==='SEQUENCE_EDIT_NOOP')
@@ -644,7 +645,7 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
           operation==='timeline.render'&&error.details.mutationOutcome==='not_applied'&&error.details.operation===operation&&
             error.details.projectId===run.projectId&&error.details.requestId===step.id||
           operation==='timeline.export.preflight'||operation==='timeline.export.capabilities'||operation==='export.get'||operation==='task.wait'
-        ))return settleNotApplied(runId,step.id,{code:failure,status:409,message:error.message,mutationOutcome:'not_applied',details:{...issue,
+        ))return settleNotApplied(runId,step.id,{code:failure,status:409,message:error.message,mutationOutcome:'not_applied',details:{...issue,...outputLimitDetails(issue),
           ...(error.details.maxClips===FORMAT5_RENDER_LIMITS.clips?{maxClips:FORMAT5_RENDER_LIMITS.clips}:{}),
           ...(error.details.maxDurationFrames===FORMAT5_RENDER_LIMITS.durationFrames?{maxDurationFrames:FORMAT5_RENDER_LIMITS.durationFrames}:{})}});
       }
@@ -664,6 +665,13 @@ export function createAgentTaskRuntime({store,agentSettings,authorizations,tools
       }
       if(failure==='REVISION_CONFLICT'&&(current.status==='intent'||current.status==='dispatch_started')&&record(error)&&record(error.details)&&error.details.mutationOutcome==='not_applied')
         return settleNotApplied(runId,step.id,{code:failure,message:revisionConflictInstructions[taskResponseLocale(journal.run(runId).context)]});
+      if(current.status==='dispatch_started'&&prepared?.operation==='timeline.render'&&error instanceof AppError&&record(error.details)&&
+        hasRequestNotAppliedProof(error,{...prepared.input,projectId:prepared.projectId,requestId:step.id},{operation:prepared.operation})){
+        const {operation:_operation,projectId:_projectId,requestId:_requestId,mutationOutcome:_outcome,...details}=error.details;
+        const resource=timelineExportResourceIssueSchema.safeParse({code:error.code,message:error.message,severity:'error',details});
+        if(resource.success&&resource.data.severity==='error')return settleNotApplied(runId,step.id,{
+          code:resource.data.code,message:resource.data.message,details:json(resource.data.details),mutationOutcome:'not_applied'});
+      }
       const aspectRejection=prepared?.operation==='generation.submit'&&['PROJECT_ASPECT_CHANGED','PROJECT_ASPECT_UNSUPPORTED','GENERATION_ASPECT_UNSUPPORTED'].includes(failure);
       if(current.status==='dispatch_started'&&prepared&&aspectRejection){
         const feedback=agentTaskGenerationAspectFeedback({operation:prepared.operation,projectId:prepared.projectId,input:{...prepared.input,requestId:step.id},error});

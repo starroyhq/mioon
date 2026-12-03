@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {createProjectStore} from '../packages/business/src/project-file/store.ts';
+import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
 import type {ProjectStore} from '../packages/business/src/project-file/store.ts';
+import {openStore} from '../packages/business/src/project-file/test-store.ts';
 import {createSequenceInspectionService} from '../packages/business/src/format5-sequence-inspection.ts';
-import {agentTaskToolCatalogProfile, FORMAT5_UNAVAILABLE_OPERATIONS} from '../packages/business/src/agent/task-tool-groups-v2.ts';
-import {listAgentTaskTools, listAgentTaskToolsForChannel} from '../packages/business/src/agent/task-tools-v2.ts';
+import {agentTaskToolCatalogProfile, agentTaskToolNamesForGroup, FORMAT5_UNAVAILABLE_OPERATIONS} from '../packages/business/src/agent/task-tool-groups-v2.ts';
+import {createAgentTaskTools, listAgentTaskTools, listAgentTaskToolsForChannel} from '../packages/business/src/agent/task-tools-v2.ts';
+import {createServices} from '../packages/business/src/services.ts';
 import {MIO_SEQUENCE_ACTION_COUNT, MIO_SEQUENCE_GROUP_OPERATIONS, mioSequenceActionKindsForOperation, mioSequenceEditSchemas} from '../packages/contracts/src/mio-sequence.ts';
 import {FORMAT5_INPUT_LIMITS} from '../packages/contracts/src/project-format5.ts';
 import {SEQUENCE_GENERATION_INPUT_LIMITS} from '../packages/contracts/src/sequence-inspection.ts';
@@ -25,8 +27,8 @@ const sha = (letter: string): string => letter.repeat(64);
 
 function fixture(t: test.TestContext): ProjectStore {
   const rootDir = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-mt-read-'));
-  const store = createProjectStore({projectId, projectFile: path.join(rootDir, 'project.mioon'), targetFormat: 5,
-    locate: () => ({localDir: path.join(rootDir, 'records'), cacheDir: path.join(rootDir, 'cache'), tempDir: path.join(rootDir, 'temp')})});
+  createProjectFile(path.join(rootDir, 'project.mioon'), {projectId, targetFormat: 5});
+  const store = openStore(rootDir);
   t.after(() => {store.close(); rmSync(rootDir, {recursive: true, force: true});});
   const node = (nodeId: string, type: string, extra: Record<string, unknown> = {}) =>
     ({id: nodeId, projectId, type, position: {x: 0, y: 0}, createdAt: at, ...extra});
@@ -69,6 +71,45 @@ function fixture(t: test.TestContext): ProjectStore {
   });
   return store;
 }
+
+test('Mio exposes 4K export tools only in the format-6 catalog', async t => {
+  const store = fixture(t);
+  const services = createServices(store, new Map());
+  const tools = createAgentTaskTools({store, services});
+  t.after(async () => {tools.dispose(); await services.drain();});
+  const operation = 'timeline.export.estimate', name = 'mioon_timeline_export_estimate';
+  assert.equal(agentTaskToolNamesForGroup('exports', 'format5').includes(name), false);
+  assert.equal(agentTaskToolNamesForGroup('exports', 'format6').includes(name), true);
+  assert.equal(tools.list().some(tool => tool.operation === operation || tool.operation === 'timeline.render'), false);
+  for (const operation of ['timeline.export.preflight', 'timeline.export.capabilities']) {
+    assert.doesNotMatch(JSON.stringify(tools.list().find(tool => tool.operation === operation)!.parameters), /short_2160/);
+  }
+  assert.throws(() => tools.prepare({projectId, operation: name, input: {
+    expectedRevision:1,profileId:'mp4_h264_v1',rateControl:{mode:'bitrate',targetKbps:4000},
+  }}), {code:'AGENT_TASK_TOOL_FORBIDDEN'});
+  const renders = () => store.db.prepare('SELECT count(*) AS count FROM exports').get()?.count;
+  const before = renders();
+  const attempted = tools.prepare({projectId,operation:'mioon_timeline_export_preflight',input:{
+    expectedRevision:1,exportSettings:{profileId:'mp4_h264_v1',resolution:'short_2160',
+      rateControl:{mode:'crf',quality:'standard'}},
+  }});
+  await assert.rejects(tools.execute(attempted,{runId:id(98),stepId:id(99),requestId:id(100),
+    beforeEffect:()=>{},recordInside:()=>assert.fail('The rejected check never writes')}),
+    (error:unknown)=>{
+      const failure=error as {code:string;status:number;details:{limit:string;actual:number;allowed:number}};
+      assert.equal(failure.code,'TIMELINE_LIMIT');
+      assert.equal(failure.status,409);
+      assert.deepEqual([failure.details.limit,failure.details.actual,failure.details.allowed],['outputEdge',3840,2520]);
+      return true;
+    });
+  assert.equal(renders(),before);
+  const format6 = listAgentTaskTools(false, true, true);
+  assert.equal(agentTaskToolCatalogProfile(format6), 'format6');
+  assert.ok(format6.some(tool => tool.operation === operation && tool.risk === 'read_only'));
+  for (const operation of ['timeline.render', 'timeline.export.preflight', 'timeline.export.capabilities']) {
+    assert.match(JSON.stringify(format6.find(tool => tool.operation === operation)!.parameters), /short_2160/);
+  }
+});
 
 test('sequence.inspect is a registered read operation with one format-5 tool', () => {
   assert.equal(sequenceInspectionSchemas['sequence.inspect'].safeParse({projectId, limit: 5}).success, true);

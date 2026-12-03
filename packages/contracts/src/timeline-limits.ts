@@ -1,3 +1,5 @@
+import {LEGACY_TIMELINE_DELIVERY_LIMITS} from './timeline-output-geometry.ts';
+
 /** Editing limits for the native format-5 tables. Render records retain the
  * narrower limits of the released readers. */
 export const FORMAT5_LIMITS = Object.freeze({
@@ -8,6 +10,7 @@ export const FORMAT5_LIMITS = Object.freeze({
 });
 
 export const FORMAT5_RENDER_LIMITS = Object.freeze({
+  ...LEGACY_TIMELINE_DELIVERY_LIMITS,
   durationFrames: 18_000, clips: 100, assets: 100, subtitleCues: 100,
   timelineBytes: 256 * 1024, snapshotBytes: 256 * 1024, recordBytes: 4 * 1024 * 1024,
 });

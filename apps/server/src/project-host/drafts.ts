@@ -7,6 +7,8 @@ import {FORMAT5_RENDER_LIMITS} from '../../../../packages/contracts/src/timeline
 import {FORMAT5_TIMELINE_FORMAT} from '../../../../packages/contracts/src/timeline-replacement.ts';
 import {createLocalDrafts, LocalDraftError, safeLocalDraftError} from '@mioon/business/local-drafts';
 import {createLocalDelivery, LocalDeliveryError, safeLocalDeliveryError} from '@mioon/business/local-delivery';
+import {assertProjectTimelineOutputLimits} from '../../../../packages/business/src/timeline-format5-render-limits.ts';
+import {readTimelineExportBasis} from '../../../../packages/business/src/timeline-export-estimate.ts';
 import {createLocalShotText, LocalShotTextError, safeLocalShotTextError} from '@mioon/business/local-shot-text';
 import {createLocalShotTextDomain} from '@mioon/business/local-shot-text-domain';
 import {createLocalMutationServices} from '@mioon/business/local-mutations';
@@ -77,6 +79,8 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
     const delivery = createLocalDelivery({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read({sourceSemantics: false}),
       assertRenderAdmission: input => {
+        const basis = readTimelineExportBasis(store,input.projectId);
+        if(basis)assertProjectTimelineOutputLimits(store.db,basis,input.exportSettings);
         if (timelineRecordFormatOf(store.db) !== FORMAT5_TIMELINE_FORMAT) return;
         try {freezeFormat5RenderSnapshot(store, input, {assertRenderLimits: true});}
         catch (error) {

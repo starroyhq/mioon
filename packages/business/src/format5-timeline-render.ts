@@ -18,7 +18,8 @@ import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
-import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, type Format5RenderProof} from './timeline-format5-render-limits.ts';
+import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, assertProjectTimelineOutputLimits, type Format5RenderProof} from './timeline-format5-render-limits.ts';
+import {projectSupports4kExport} from './timeline-export-format.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
 type Row = Record<string, unknown>;
@@ -127,7 +128,7 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
       {expectedRevision: options.expectedRevision, currentRevision: timeline.revision});
   }
   const {legacy, rangeTailId} = format5RenderShape(timeline, range);
-  if (options?.assertRenderLimits) assertShapeLimits(legacy, options.proof);
+  if (options?.assertRenderLimits && !projectSupports4kExport(store.db)) assertShapeLimits(legacy, options.proof);
   const assets = new Map<string, ManagedAssetRecord>();
   for (const clip of legacy.clips) {
     // A format-5 placeholder has no source yet. The render/export admission
@@ -191,6 +192,7 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   const timeline = projection.format5;
   const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
+  assertProjectTimelineOutputLimits(store.db,timeline,input.exportSettings,options?.proof);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
   if (blockers.length) {
     const placeholder = blockers.find(blocker => blocker.code === 'PLACEHOLDER_CLIP');
@@ -200,6 +202,6 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   }
   if (!projection.legacy.clips.length) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
   const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input,
-    options?.assertRenderLimits ? snapshot => assertFormat5RenderSnapshotLimits(snapshot, options.proof) : undefined);
+    options?.assertRenderLimits && !projectSupports4kExport(store.db) ? snapshot => assertFormat5RenderSnapshotLimits(snapshot, options.proof) : undefined);
   return frozen;
 }
