@@ -186,6 +186,7 @@ export const MACOS_FOCUS_TEST_FILES: readonly MacOSFocusEntry[] = Object.freeze(
   {file: 'mio-run-usage.test.ts', step: 'supplement', reason: 'process-signals', nightlyRun: 45736348035},
   {file: 'desktop-external-agents-host.test.ts', step: 'supplement', reason: 'darwin-gated'},
   {file: 'media-reference-location.test.ts', step: 'supplement', reason: 'darwin-gated'},
+  {file: 'project-format5-performance.test.ts', step: 'supplement', reason: 'darwin-gated'},
 ]);
 
 /** Per-file test timings may only be written under the repository's artifacts directory. */
