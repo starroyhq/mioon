@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {describeDiskImageFailure} from './helpers/project-volume-fixture.ts';
+import {readFile, writeFile} from 'node:fs/promises';
+import path from 'node:path';
+import {inspectLocation} from '../packages/business/src/media-reference/location.ts';
+import {describeDiskImageFailure, mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 test('disk image command failures report exit status, elapsed time and bounded stderr', () => {
   const detail = describeDiskImageFailure('hdiutil create', {
@@ -21,4 +24,19 @@ test('disk image diagnostics distinguish timeouts from normal nonzero exits', ()
     error: new Error('spawnSync hdiutil ETIMEDOUT'), stderr: Buffer.alloc(0),
   });
   assert.match(detail, /exit=none, signal=SIGTERM, elapsed=20002 ms, error="spawnSync hdiutil ETIMEDOUT", stderr=""/u);
+});
+
+test('a formatted FAT32 fixture mounts as msdos and preserves bytes across reattach', {
+  skip: process.platform !== 'darwin' ? 'Requires macOS disk image tools' : false,
+}, async t => {
+  const volume = await mountProjectVolumeFixture(t, 'FAT32');
+  assert.ok(volume);
+  const file = path.join(volume.mount, 'test.bin');
+  const bytes = Buffer.from('FAT32 fixture round trip');
+  assert.equal((await inspectLocation(file)).fileSystem, 'msdos');
+  await writeFile(file, bytes, {flag:'wx'});
+  volume.detach();
+  await volume.reattach();
+  assert.equal((await inspectLocation(file)).fileSystem, 'msdos');
+  assert.deepEqual(await readFile(file), bytes);
 });

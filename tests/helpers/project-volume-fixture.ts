@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, {spawnSync} from 'node:child_process';
 import type {SpawnSyncReturns} from 'node:child_process';
+import {randomInt} from 'node:crypto';
 import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, unlinkSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -15,7 +16,15 @@ import {testEnv} from './test-env.ts';
 
 const commandTimeoutMs = 20_000;
 const stderrLimit = 2_048;
+const imageSizeMiB = 128;
+const sectorBytes = 512;
 type DiskImageResult = SpawnSyncReturns<Buffer> & {elapsedMs: number};
+
+function runDiskImageCommand(file: string, args: string[], env: Record<string,string>): DiskImageResult {
+ const start = performance.now();
+ const result = spawnSync(file, args, {stdio:'pipe', timeout:commandTimeoutMs, env:{...testEnv(), ...env}});
+ return {...result, elapsedMs:performance.now()-start};
+}
 
 export function describeDiskImageFailure(command: string, result: Pick<DiskImageResult, 'status'|'signal'|'error'|'stderr'|'elapsedMs'>): string {
  const bytes = result.stderr ?? Buffer.alloc(0);
@@ -27,6 +36,19 @@ export function describeDiskImageFailure(command: string, result: Pick<DiskImage
  const error = result.error?.message ? `, error=${JSON.stringify(result.error.message)}` : '';
  return `${command} failed (exit=${result.status ?? 'none'}, signal=${result.signal ?? 'none'}, ` +
   `elapsed=${Math.round(result.elapsedMs)} ms${error}, stderr=${JSON.stringify(stderr)}${truncated?' (truncated)':''})`;
+}
+
+function formatFat32Image(image: string, env: Record<string,string>): DiskImageResult {
+ // Format the private regular file before it is attached. This avoids
+ // DiskImages having to attach and format a temporary block device.
+ const sizeBytes = imageSizeMiB * 1024 * 1024;
+ const fd = openSync(image, 'wx', 0o600);
+ try {ftruncateSync(fd, sizeBytes);}
+ finally {closeSync(fd);}
+ return runDiskImageCommand('/sbin/newfs_msdos', [
+  '-F', '32', '-S', String(sectorBytes), '-s', String(sizeBytes / sectorBytes), '-o', '0',
+  '-v', 'MIOONTEST', '-I', String(randomInt(1, 0xffffffff)), image,
+ ], env);
 }
 
 function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: string): void {
@@ -63,14 +85,9 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
  }
  const root=await mkdtemp(path.join(await realpath(tmpdir()),'mioon-project-volume-'));
  const mount=path.join(root,'volume'),home=path.join(root,'home'),temp=path.join(root,'temp');
- const image=path.join(root,'fixture.dmg'),hostDevice=lstatSync(root).dev;
- const hdiutil=(...args:string[]): DiskImageResult=>{
-  const start=performance.now();
-  const result=spawnSync('/usr/bin/hdiutil',args,{
-   stdio:'pipe',timeout:commandTimeoutMs,env:{...testEnv(),HOME:home,CFFIXED_USER_HOME:home,TMPDIR:temp},
-  });
-  return {...result,elapsedMs:performance.now()-start};
- };
+ const image=path.join(root,format==='FAT32'?'fixture.img':'fixture.dmg'),hostDevice=lstatSync(root).dev;
+ const env={HOME:home,CFFIXED_USER_HOME:home,TMPDIR:temp};
+ const hdiutil=(...args:string[])=>runDiskImageCommand('/usr/bin/hdiutil',args,env);
  const mounted=()=>{
   const info=lstatSync(mount,{throwIfNoEntry:false});
   return info!==undefined&&info.dev!==hostDevice;
@@ -91,8 +108,11 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
   await rm(root,{recursive:true,force:true});
  });
  await Promise.all([mkdir(mount),mkdir(home),mkdir(temp)]);
- const create=hdiutil('create',...(format==='FAT32'?['-verbose']:[]),'-size','128m','-fs',format==='exFAT'?'ExFAT':'MS-DOS FAT32','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
- assert.equal(create.status,0,`${format} image creation unavailable: ${describeDiskImageFailure('hdiutil create',create)}`);
+ const create=format==='FAT32'
+  ?formatFat32Image(image,env)
+  :hdiutil('create','-size',`${imageSizeMiB}m`,'-fs','ExFAT','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
+ const createCommand=format==='FAT32'?'newfs_msdos':'hdiutil create';
+ assert.equal(create.status,0,`${format} image creation unavailable: ${describeDiskImageFailure(createCommand,create)}`);
  const attach=hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image);
  assert.equal(attach.status,0,`${format} image mount unavailable: ${describeDiskImageFailure('hdiutil attach',attach)}`);
  assert.ok(mounted(),`hdiutil did not mount the ${format} image at the test mountpoint: ${describeDiskImageFailure('hdiutil attach',attach)}`);
