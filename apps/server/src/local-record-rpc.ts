@@ -15,7 +15,7 @@ const sameIdentity = (a: LocalRecordsIdentity, b: LocalRecordsIdentity): boolean
   a.appLibraryScope === b.appLibraryScope && a.instanceId === b.instanceId;
 const identityChanged = (): AppError => new AppError('LOCAL_RECORDS_IDENTITY_CHANGED', '应用资料库或服务已变化，请刷新后重新确认。', 409);
 
-/** Does not acquire any project or open its history. Both operations inherit
+/** Does not acquire a project host. Both operations inherit
  * B1's recovery sweep, so even listing requires a real mutation owner. */
 export function createLocalRecordRpc({store, readIdentity, assertMutationAllowed, withProjectRecords}: LocalRecordRpcPorts) {
   if (typeof readIdentity !== 'function' || typeof assertMutationAllowed !== 'function' || typeof withProjectRecords !== 'function') throw new TypeError('Local records require an application identity, owner and project queue');

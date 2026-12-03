@@ -288,7 +288,7 @@ test('super-journals retain their own protection and unverifiable history is sti
   assert.ok(existsSync(path.join(folderInUse, SUPER_JOURNAL)));
   for (const id of [unused, other]) {
     const error = await appError(() => library.localRecords.delete(id));
-    assert.deepEqual(error.details, {projectId: id, reason: 'PROCESSING_HISTORY_UNVERIFIED'});
+    assert.deepEqual(error.details, {projectId: id, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'});
   }
   assert.equal(existsSync(folderUnused), true);
   assert.equal(existsSync(folderOther), true);
