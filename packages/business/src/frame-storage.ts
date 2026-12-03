@@ -130,7 +130,8 @@ export function createFrameStorage(store: {readonly root: string},{validatePng}:
   const final=path.join(root,'media',`${receipt.assetId}.png`);
   // A published hard link has two links until registration. Only its durable
   // intent can authorize reading that ordinary final instead of private stage.
-  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:framePublicationOwner(task),assetId:receipt.assetId},{maxBytes:FRAME_LIMITS.resultBytes,signal,beforeEffect:check}):null;check();
+  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:framePublicationOwner(task),assetId:receipt.assetId},
+   {maxBytes:FRAME_LIMITS.resultBytes,signal,beforeEffect:check,allowPreparationReplay:true}):null;check();
   const staged=published??readPrivateFile(paths(task).png,{root:stagingRoot,allowMissing:true,maxBytes:FRAME_LIMITS.resultBytes});
   const bytes=staged??(isProjectStore(store)?null:readMedia(final,{allowMissing:true,maxBytes:FRAME_LIMITS.resultBytes}));
   if(!bytes||typeof bytes==='string'||bytes.length!==receipt.byteLength||digest(bytes)!==receipt.sha256)throw failure();

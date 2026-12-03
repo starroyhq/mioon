@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, renameSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createFcpExportServices} from '../packages/business/src/fcp-export.ts';
-import {createProjectStore} from '../packages/business/src/project-file/store.ts';
+import {createProjectStore, openProjectStore} from '../packages/business/src/project-file/store.ts';
 import {createProjectAssetReferenceServices} from '../packages/business/src/project-asset-references.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
 import {CLIP_TRANSITION_PROFILE} from '../packages/contracts/src/timeline-clip-transition.ts';
@@ -16,6 +17,9 @@ import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {fcpExportSchemas} from '../packages/contracts/src/fcp-export.ts';
 import type {FcpExportGetOutput, FcpExportOperation} from '../packages/contracts/src/fcp-export.ts';
+import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {testEnv} from './helpers/test-env.ts';
+import {findFcpReleaseRevision, prepareFcpRelease} from './helpers/fcp-release-fixture.ts';
 
 type FcpRpc<Op extends FcpExportOperation> = typeof fcpExportSchemas[Op];
 type FcpExportInput<Op extends FcpExportOperation> = FcpRpc<Op>['input']['_input'];
@@ -24,24 +28,29 @@ type FcpExportOutput<Op extends FcpExportOperation> = ReturnType<FcpRpc<Op>['out
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO8JkyoAAAAASUVORK5CYII=', 'base64');
 const time = '2026-01-01T00:00:00.000Z';
 
-async function fixture(t: test.TestContext, {large = false, external = false} = {}) {
+async function fixture(t: test.TestContext, {large = false, external = false, padding}: {large?: boolean; external?: boolean; padding?: number} = {}) {
   const directory = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-fcp-'));
   const projectDir = path.join(directory, 'project');
   mkdirSync(projectDir);
   const projectId = randomUUID();
-  const store = createProjectStore({projectId, projectFile: path.join(projectDir, 'Synthetic.mioon'), targetFormat: 5,
-    locate: () => ({localDir: path.join(directory, 'local'), cacheDir: path.join(directory, 'cache'), tempDir: path.join(directory, 'temp')})});
-  const library = openAppLibrary({dataDir: path.join(directory, 'app')});
+  const projectFile = path.join(projectDir, 'Synthetic.mioon');
+  const locations = {localDir: path.join(directory, 'local'), cacheDir: path.join(directory, 'cache'), tempDir: path.join(directory, 'temp')};
+  const dataDir = path.join(directory, 'app');
+  const store = createProjectStore({projectId, projectFile, targetFormat: 5, locate: () => locations});
+  const library = openAppLibrary({dataDir});
   const application = createProjectServiceApplication(library);
   type Core = ReturnType<typeof createFcpExportServices>;
   type Services = ReturnType<typeof createServices>;
   let service: Core | Services | undefined;
-  t.after(async () => {
-    try {await service?.drain();} finally {
-      store.close(); library.close(); rmSync(directory, {force: true, recursive: true});
-    }
-  });
-  const bytes = large ? Buffer.concat([png, Buffer.alloc(8 * 1024 * 1024)]) : png;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    try {await service?.drain();} finally {store.close(); library.close();}
+  };
+  t.after(async () => {try {await close();} finally {rmSync(directory, {force: true, recursive: true});}});
+  const paddingBytes = padding ?? (large ? 8 * 1024 * 1024 : 0);
+  const bytes = paddingBytes ? Buffer.concat([png, Buffer.alloc(paddingBytes)]) : png;
   const media = path.join(external ? directory : projectDir, 'media');
   mkdirSync(media);
   if (external) library.outsidePaths.confirm({projectId, directory: media, confirmedAt: time});
@@ -93,7 +102,7 @@ async function fixture(t: test.TestContext, {large = false, external = false} = 
           {kind: 'shot', nodeId: placeholder.shotId, clipId: placeholder.clipId, segmentGroupId: placeholder.segmentGroupId,
             versionMode: 'follow', appliedVersionId: null}]}));
   });
-  return {directory, projectDir, files, store, library, bytes, projectId, outputDir: path.join(projectDir, '导出'),
+  return {directory, projectDir, files, store, library, bytes, projectId, projectFile, locations, dataDir, close, outputDir: path.join(projectDir, '导出'),
     ordinary() {const services = createServices(store, new Map(), {application}); service = services; return services;},
     core(overrides?: Partial<Parameters<typeof createFcpExportServices>[1]>) {
       const core = createFcpExportServices(store, {...application, ...overrides}); service = core; return core;
@@ -351,11 +360,278 @@ test('a moved target never deletes a substitute and cleanup retries with the ori
   assert.deepEqual(result.error, {code: 'NOT_WRITABLE'});
   assert.deepEqual(readdirSync(path.join(directory, 'Moved.fcpxmld')), []);
   assert.equal(existsSync(path.join(parked, 'Moved.fcpxmld')), true);
-  service.recover();
+  await service.recover();
   assert.equal(existsSync(path.join(parked, 'Moved.fcpxmld')), true);
   renameSync(directory, directory + '.substitute');
   renameSync(parked, directory);
-  service.recover();
+  await service.recover();
   assert.deepEqual(readdirSync(directory), []);
   assert.equal(existsSync(path.join(directory + '.substitute', 'Moved.fcpxmld')), true);
+});
+
+const fcpCrashPoints = ['allocated', 'media-chunk', 'missing.md', 'manifest.json', 'Info.fcpxml', 'before-published'] as const;
+const crashFiles = {allocated: 'Info.fcpxml', 'media-chunk': 'Media/001_一号 #.png', 'missing.md': 'missing.md',
+  'manifest.json': 'manifest.json', 'Info.fcpxml': 'Info.fcpxml', 'before-published': 'Info.fcpxml'} as const;
+
+function crashFcpExport(f: Awaited<ReturnType<typeof fixture>>, destination: string, name: string, point: string, occurrence = 1) {
+  const input = {projectId: f.projectId, requestId: randomUUID(), name, copyMedia: true, destination: {kind: 'chosen', token: randomUUID()}} as const;
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/fcp-export-crash-worker.ts', import.meta.url)), JSON.stringify({
+    projectFile: f.projectFile, locations: f.locations, dataDir: f.dataDir, destination, input, point, occurrence,
+  })], {env: testEnv(), encoding: 'utf8', timeout: 25_000});
+  assert.equal(child.error, undefined);
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  return {input, bundle: path.join(destination, `${name}.fcpxmld`)};
+}
+
+async function reopenFcpExport(f: Awaited<ReturnType<typeof fixture>>, run: (store: ReturnType<typeof openProjectStore>,
+  library: ReturnType<typeof openAppLibrary>, service: ReturnType<typeof createFcpExportServices>) => Promise<void>) {
+  const store = openProjectStore({projectFile: f.projectFile, locate: () => f.locations}), library = openAppLibrary({dataDir: f.dataDir});
+  const service = createFcpExportServices(store, createProjectServiceApplication(library));
+  try {await run(store, library, service);} finally {try {await service.drain();} finally {store.close(); library.close();}}
+}
+
+const forensicIdentity = (file: string) => {
+  const {dev, ino, birthtimeNs, size} = lstatSync(file, {bigint: true});
+  return {dev, ino, birthtimeNs, size};
+};
+
+for (const format of ['local volume', 'FAT32', 'exFAT'] as const) test(`FCP package recovery on ${format} preserves foreign contents across SIGKILL`, {
+  timeout: 180_000, skip: process.platform === 'win32' ? 'Uses POSIX SIGKILL and disk images' : false,
+}, async t => {
+  const mounted = format === 'local volume' ? undefined : await mountProjectVolumeFixture(t, format);
+  if (format !== 'local volume' && !mounted) return;
+  const f = await fixture(t, {padding: 1024 * 1024 + 32});
+  await f.close();
+  const destination = mounted?.mount ?? f.outputDir;
+  if (!mounted) mkdirSync(destination);
+  for (const point of fcpCrashPoints) for (const change of ['new leaf', 'in-place rewrite', 'replacement'] as const) {
+    await t.test(`${point} with ${change}`, async () => {
+      const name = `Partial ${point} ${change}`;
+      const {input, bundle} = crashFcpExport(f, destination, name, point);
+      const chosen = path.join(bundle, change === 'new leaf' ? 'extra.txt' : crashFiles[point]);
+      if (point === 'allocated' || change === 'new leaf') writeFileSync(chosen, 'user-provided bytes', {flag: 'wx'});
+      const before = forensicIdentity(chosen);
+      if (change === 'in-place rewrite') {
+        const original = readFileSync(chosen);
+        if (point === 'media-chunk') assert.equal(original.length, 1024 * 1024);
+        const fd = openSync(chosen, 'r+');
+        try {assert.equal(writeSync(fd, Buffer.from([original[0]! ^ 0xff]), 0, 1, 0), 1);} finally {closeSync(fd);}
+        assert.deepEqual(forensicIdentity(chosen), before);
+      } else if (change === 'replacement') {
+        // Move first so an immediately reused inode cannot fulfill the fixture.
+        renameSync(chosen, path.join(destination, `parked-${randomUUID()}`));
+        writeFileSync(chosen, 'replacement bytes', {flag: 'wx'});
+        assert.notDeepEqual(forensicIdentity(chosen), before);
+      }
+      const retained = {identity: forensicIdentity(chosen), bytes: readFileSync(chosen)};
+      // The FAT driver creates AppleDouble alongside the leaves we preserve.
+      // Keep and recheck those bytes as well, rather than ignoring dot files.
+      const companions = [path.join(path.dirname(chosen), '._' + path.basename(chosen)),
+        ...(path.dirname(chosen) !== bundle ? [path.join(bundle, '._Media')] : [])].filter(existsSync)
+        .map(file => ({file, identity: forensicIdentity(file), bytes: readFileSync(file)}));
+      const assertPreserved = () => {
+        assert.deepEqual(forensicIdentity(chosen), retained.identity);
+        assert.deepEqual(readFileSync(chosen), retained.bytes);
+        for (const companion of companions) {
+          assert.deepEqual(forensicIdentity(companion.file), companion.identity);
+          assert.deepEqual(readFileSync(companion.file), companion.bytes);
+        }
+      };
+      await reopenFcpExport(f, async (store, library, service) => {
+        await service.recover();
+        const {resourceId: exportId} = store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export.fcpxml.start' AND requestId=?").get(input.requestId)!;
+        assert.equal(typeof exportId, 'string');
+        const reference = {projectId:f.projectId,exportId: String(exportId)};
+        assert.equal(service.get(reference).status, 'failed');
+        assert.deepEqual(service.get(reference).error, {code: 'EXPORT_FAILED'});
+        assert.equal((store.get('exports', String(exportId)) as {cleanupPending?: true}).cleanupPending, undefined);
+        assert.equal(library.receipts.read('fcpxml.bundle.allocated', `${f.projectId}:${exportId}`), null);
+        assertPreserved();
+        const leaves = readdirSync(bundle, {recursive: true}).map(String).filter(file => lstatSync(path.join(bundle, file)).isFile());
+        assert.deepEqual(leaves.sort(), [chosen, ...companions.map(item => item.file)].map(file => path.relative(bundle, file)).sort());
+        assert.deepEqual(service.start(input), {exportId});
+        const info = lstatSync(destination, {bigint: true});
+        service.chooseDestination({projectId:f.projectId,token:input.destination.token,directory:destination,device:String(info.dev),inode:String(info.ino)});
+        const retry = service.start({...input, requestId: randomUUID()});
+        const done = await settle(() => service.get({projectId:f.projectId,...retry}));
+        assert.equal(done.status, 'done');
+        assert.equal(done.result?.bundleName, `${name} 2.fcpxmld`);
+        assertPreserved();
+      });
+    });
+  }
+  if (format === 'FAT32' && mounted) await t.test('preserves a modified AppleDouble file even when the visible leaf still matches', async () => {
+    const {bundle} = crashFcpExport(f, destination, 'AppleDouble', 'before-published');
+    const leaf = path.join(bundle, 'Info.fcpxml'), companion = path.join(bundle, '._Info.fcpxml');
+    const retained = readFileSync(leaf);
+    const nativeCompanion = existsSync(companion);
+    // A driver that doesn't create AppleDouble automatically can still have
+    // an unrelated companion placed next to the leaf after the crash.
+    if (!nativeCompanion) {
+      const appleDoubleHeader = Buffer.alloc(26);
+      appleDoubleHeader.writeUInt32BE(0x00051607, 0);
+      appleDoubleHeader.writeUInt32BE(0x00020000, 4);
+      writeFileSync(companion, appleDoubleHeader, {flag: 'wx'});
+    }
+    const original = readFileSync(companion);
+    const fd = openSync(companion, 'r+');
+    const offset = nativeCompanion ? original.length - 1 : 8;
+    try {assert.equal(writeSync(fd, Buffer.from([original[offset]! ^ 0xff]), 0, 1, offset), 1);} finally {closeSync(fd);}
+    t.diagnostic(nativeCompanion ? 'FAT driver supplied the companion' : 'Injected a separate companion on this FAT driver');
+    const external = readFileSync(companion), identity = forensicIdentity(companion);
+    await reopenFcpExport(f, async (_store, _library, service) => {await service.recover();});
+    assert.deepEqual(readFileSync(leaf), retained);
+    assert.deepEqual(forensicIdentity(companion), identity);
+    assert.deepEqual(readFileSync(companion), external);
+    assert.deepEqual(readdirSync(bundle).sort(), ['._Info.fcpxml', 'Info.fcpxml']);
+  });
+  if (format === 'FAT32' && mounted) await t.test('keeps the cleanup pending until the original volume returns', async () => {
+    const {input, bundle} = crashFcpExport(f, destination, 'Remount', 'before-published');
+    const before = forensicIdentity(destination);
+    mounted.detach();
+    await reopenFcpExport(f, async (store, _, service) => {
+      const exportId = String(store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export.fcpxml.start' AND requestId=?").get(input.requestId)!.resourceId);
+      const reference = {projectId: f.projectId, exportId};
+      await service.recover();
+      assert.deepEqual(service.get(reference).error, {code: 'NOT_WRITABLE'});
+      assert.equal((store.get('exports', exportId) as {cleanupPending?: true}).cleanupPending, true);
+      await mounted.reattach();
+      assert.deepEqual(forensicIdentity(destination), before, 'the exact original FAT volume is back');
+      await service.recover();
+      assert.equal(existsSync(bundle), false);
+      assert.equal((store.get('exports', exportId) as {cleanupPending?: true}).cleanupPending, undefined);
+      assert.equal(service.get(reference).status, 'failed');
+    });
+  });
+  for (const change of ['intact copy', 'rewrite after checkpoint', 'source changed', 'source unavailable'] as const) {
+    await t.test(`second media chunk with ${change}`, async sub => {
+      const block = 1024 * 1024;
+      const source = await fixture(sub, {padding: 2 * block + 32});
+      await source.close();
+      const {input, bundle} = crashFcpExport(source, destination, 'Second chunk ' + change, 'media-chunk', 2);
+      const partial = path.join(bundle, crashFiles['media-chunk']);
+      const original = forensicIdentity(partial);
+      assert.equal(original.size, BigInt(2 * block));
+      assert.deepEqual(readFileSync(partial), source.bytes.subarray(0, 2 * block));
+      if (change === 'rewrite after checkpoint' || change === 'source changed') {
+        const file = change === 'rewrite after checkpoint' ? partial : source.files[0]!;
+        const at = change === 'rewrite after checkpoint' ? block + 8 : 2 * block + 8;
+        const fd = openSync(file, 'r+');
+        try {assert.equal(writeSync(fd, Buffer.from([1]), 0, 1, at), 1);} finally {closeSync(fd);}
+        assert.deepEqual(forensicIdentity(partial), original);
+      } else if (change === 'source unavailable') unlinkSync(source.files[0]!);
+      const expected = readFileSync(partial);
+      await reopenFcpExport(source, async (store, _, service) => {
+        const exportId = String(store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export.fcpxml.start' AND requestId=?").get(input.requestId)!.resourceId);
+        const journal = path.join(source.locations.localDir, 'fcpxml-recovery-v1', exportId + '.json');
+        const snapshot = JSON.parse(readFileSync(journal, 'utf8'));
+        assert.equal(snapshot.files[0].size, block, 'the second write was ahead of the durable checkpoint');
+        assert.equal(snapshot.files[0].source.sha256, createHash('sha256').update(source.bytes).digest('hex'));
+        await service.recover();
+        if (change === 'intact copy') assert.equal(existsSync(bundle), false);
+        else {
+          assert.deepEqual(forensicIdentity(partial), original);
+          assert.deepEqual(readFileSync(partial), expected);
+        }
+        assert.deepEqual(service.get({projectId: source.projectId, exportId}).error, {code: 'EXPORT_FAILED'});
+        assert.equal((store.get('exports', exportId) as {cleanupPending?: true}).cleanupPending, undefined);
+        assert.equal(existsSync(journal), false);
+        assert.deepEqual(service.start(input), {exportId});
+      });
+    });
+  }
+});
+
+test('legacy FCP allocation with no per-entry proof preserves a nonempty package', {skip: process.platform === 'win32'}, async t => {
+  const f = await fixture(t);
+  await f.close();
+  mkdirSync(f.outputDir);
+  const {input, bundle} = crashFcpExport(f, f.outputDir, 'Old allocation', 'missing.md');
+  const external = path.join(bundle, 'external.txt');
+  writeFileSync(external, 'somebody else wrote this');
+  const retained = readFileSync(path.join(bundle, 'missing.md'));
+  await reopenFcpExport(f, async (store, library, service) => {
+    const exportId = String(store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export.fcpxml.start' AND requestId=?").get(input.requestId)!.resourceId);
+    const journalPath = path.join(f.locations.localDir, 'fcpxml-recovery-v1', exportId + '.json');
+    const {allocation} = JSON.parse(readFileSync(journalPath, 'utf8'));
+    library.receipts.write({operation: 'fcpxml.bundle.allocated', requestId: `${f.projectId}:${exportId}`, createdAt: time, response: allocation,
+      digest: createHash('sha256').update(JSON.stringify([f.projectFile, f.projectId, exportId])).digest('hex')});
+    unlinkSync(journalPath);
+    await service.recover();
+    assert.equal(readFileSync(external, 'utf8'), 'somebody else wrote this');
+    assert.deepEqual(readFileSync(path.join(bundle, 'missing.md')), retained);
+    assert.deepEqual(service.get({projectId: f.projectId, exportId}).error, {code: 'EXPORT_FAILED'});
+    assert.equal((store.get('exports', exportId) as {cleanupPending?: true}).cleanupPending, undefined);
+  });
+});
+
+for (const tag of ['v0.5.0', 'v0.5.1'] as const) test(`FCP release round trip through ${tag} preserves completed and interrupted packages`, {
+  timeout: 90000, skip: process.platform === 'win32' ? 'Uses POSIX SIGKILL' : false,
+}, async t => {
+  const revision = findFcpReleaseRevision(tag);
+  if (!revision && tag === 'v0.5.1' && process.env.MIOON_REQUIRE_FCP_RELEASE_051 !== '1') {
+    t.skip('v0.5.1 has no published Git tag yet');
+    return;
+  }
+  assert.ok(revision, `Published tag ${tag} is required`);
+  t.diagnostic(`${tag} source ${revision.slice(0, 10)}`);
+  const block = 1024 * 1024;
+  const f = await fixture(t, {padding: 2 * block + 32});
+  const old = prepareFcpRelease(f.directory, tag);
+  const olderFiles = await old.load<typeof import('../packages/business/src/project-file/store.ts')>('packages/business/src/project-file/store.ts');
+  const olderApp = await old.load<typeof import('../packages/business/src/app-db/index.ts')>('packages/business/src/app-db/index.ts');
+  const olderAppServices = await old.load<typeof import('../packages/business/src/project-service-application.ts')>('packages/business/src/project-service-application.ts');
+  const olderRuntime = await old.load<typeof import('../packages/business/src/services.ts')>('packages/business/src/services.ts');
+  const current = f.core();
+  const input = {projectId: f.projectId, requestId: randomUUID(), name: 'Complete', copyMedia: true, destination: {kind: 'project'}} as const;
+  const finished = current.start(input), complete = await settle(() => current.get({projectId: f.projectId, ...finished}));
+  assert.equal(complete.status, 'done');
+  const completeBundle = path.join(f.outputDir, complete.result!.bundleName);
+  const completedXML = readFileSync(path.join(completeBundle, 'Info.fcpxml'));
+  await f.close();
+  const {input: accepted, bundle} = crashFcpExport(f, f.outputDir, 'Interrupted', 'before-published');
+  const foreign = path.join(bundle, 'kept.txt');
+  writeFileSync(foreign, 'keep this file');
+  const before = readdirSync(bundle, {recursive: true}).map(String).sort();
+  const retainedXML = readFileSync(path.join(bundle, 'Info.fcpxml'));
+  const uncheckpointed = crashFcpExport(f, f.outputDir, 'Between checkpoints', 'media-chunk', 2);
+  const uncheckpointedMedia = path.join(uncheckpointed.bundle, crashFiles['media-chunk']);
+  assert.equal(forensicIdentity(uncheckpointedMedia).size, BigInt(2 * block));
+
+  const store = olderFiles.openProjectStore({projectFile: f.projectFile, locate: () => f.locations});
+  const library = olderApp.openAppLibrary({dataDir: f.dataDir});
+  const runtime = olderRuntime.createServices(store, new Map(), {application: olderAppServices.createProjectServiceApplication(library)});
+  let interruptedId: string, uncheckpointedId: string;
+  try {
+    const raw = store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export.fcpxml.start' AND requestId=?").get(accepted.requestId);
+    assert.ok(raw);
+    interruptedId = String(raw.resourceId);
+    assert.deepEqual(runtime.fcpExport.start(accepted), {exportId: interruptedId});
+    assert.deepEqual(runtime.fcpExport.get({projectId: f.projectId, ...finished}), complete);
+    assert.equal(runtime.fcpExport.completedBundle({projectId:f.projectId,...finished})?.path, completeBundle);
+    assert.equal((await runtime.call('export.get', {exportId: interruptedId}) as {status: string}).status, 'failed');
+    assert.deepEqual(runtime.fcpExport.get({projectId: f.projectId, exportId: interruptedId}).error, {code: 'EXPORT_FAILED'});
+    uncheckpointedId = runtime.fcpExport.start(uncheckpointed.input).exportId;
+    assert.equal((await runtime.call('export.get', {exportId: uncheckpointedId}) as {status: string}).status, 'failed');
+    assert.deepEqual(store.list('exports', f.projectId).map(row => (row as {id: string}).id).sort(),
+      [finished.exportId, interruptedId, uncheckpointedId].sort());
+    assert.equal(library.receipts.read('fcpxml.bundle.allocated', `${f.projectId}:${interruptedId}`), null);
+  } finally {try {await runtime.drain();} finally {store.close(); library.close();}}
+  assert.deepEqual(readdirSync(bundle, {recursive: true}).map(String).sort(), before);
+  assert.deepEqual(readFileSync(path.join(bundle, 'Info.fcpxml')), retainedXML);
+  assert.equal(readFileSync(foreign, 'utf8'), 'keep this file');
+  assert.deepEqual(readFileSync(uncheckpointedMedia), f.bytes.subarray(0, 2 * block));
+  await reopenFcpExport(f, async (reopened, _, service) => {
+    await service.recover();
+    assert.deepEqual(service.start(accepted), {exportId: interruptedId});
+    assert.deepEqual(service.start(uncheckpointed.input), {exportId: uncheckpointedId});
+    assert.equal(existsSync(uncheckpointed.bundle), false);
+    assert.equal((reopened.get('exports', interruptedId) as {cleanupPending?: true}).cleanupPending, undefined);
+    assert.deepEqual(readdirSync(bundle), ['kept.txt']);
+    const retried = service.start({...input, name: 'Interrupted', requestId: randomUUID()});
+    const done = await settle(() => service.get({projectId:f.projectId,...retried}));
+    assert.equal(done.result?.bundleName, 'Interrupted 2.fcpxmld');
+    assert.equal(readFileSync(foreign, 'utf8'), 'keep this file');
+    assert.deepEqual(readFileSync(path.join(completeBundle, 'Info.fcpxml')), completedXML);
+  });
 });

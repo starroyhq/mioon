@@ -7,16 +7,24 @@ import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
-import {copyIdentity} from '../apps/server/src/project-host/copy-records.ts';
+import {copyIdentity, createCopyRecords} from '../apps/server/src/project-host/copy-records.ts';
+import {createCopyActionRecords} from '../apps/server/src/project-host/copy-action-records.ts';
 import {inspectCopiedProjectFile} from '../packages/business/src/project-file/backup.ts';
 import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {fileIdentityOfStats} from '../packages/business/src/app-db/identity.ts';
 import {isProjectFileHeld} from '../packages/business/src/project-file/index.ts';
+import {AppError} from '../packages/contracts/src/app-error.ts';
 import {failProjectMountRead, mountProjectVolumeFixture, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 
 const token = 'synthetic-copy-startup-token';
 type Family = 'duplicate' | 'copy-to';
+function readCopyIntent(dataDir: string, operation: 'project.duplicate' | 'project.copy-to', requestId: string) {
+  const intent = operation === 'project.duplicate' ? createCopyRecords(dataDir, () => {}).read(operation, requestId)
+    : createCopyActionRecords(dataDir, () => {}).read(operation, requestId);
+  assert.ok(intent && (intent.operation === 'project.duplicate' || intent.operation === 'project.copy-to'));
+  return intent;
+}
 async function fixture(t: TestContext, family: Family, phase: 'captured' | 'ready' = 'captured') {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'copy-startup-'));
   const dataDir = path.join(root, 'app'), targetDir = path.join(root, 'targets'); fs.mkdirSync(targetDir);
@@ -36,7 +44,7 @@ async function fixture(t: TestContext, family: Family, phase: 'captured' | 'read
     await assert.rejects(server.projectEntries.copyTo({sourceProjectId: source.projectId, sourceFile: source.projectFile,
       sourceIdentity: source.fileIdentity, sourceStamp: {contentSequence: stamp.contentSequence, contentToken: stamp.contentToken}, requestId, projectFile}), /stop before startup recovery/u);
   }
-  const operation = family === 'duplicate' ? 'project.duplicate' : 'project.copy-to';
+  const operation = family === 'duplicate' ? 'project.duplicate' as const : 'project.copy-to' as const;
   const record = path.join(dataDir, family === 'duplicate' ? 'project-copies' : 'project-copy-actions', `${operation}-${requestId}.json`);
   let intent = JSON.parse(fs.readFileSync(record, 'utf8'));
   if (phase === 'captured') {
@@ -57,6 +65,62 @@ async function listening(server: Awaited<ReturnType<typeof startServer>>): Promi
   const response = await fetch(server.url + '/api/rpc', {method: 'POST', headers: {authorization: `Bearer ${token}`, 'content-type': 'application/json'},
     body: JSON.stringify({operation: 'project.list', input: {}})});
   assert.equal(response.status, 200); const result = await response.json() as {ok: boolean}; assert.equal(result.ok, true);
+}
+
+test('an interrupted copy primary write still reads the previous bound continuation',
+  {skip: process.platform === 'win32' ? 'Injects the POSIX atomic rename' : false}, async t => {
+  const f = await fixture(t, 'duplicate'), dataDir = f.options.dataDir!;
+  const files = createCopyRecords(dataDir, () => {}), intent = files.read('project.duplicate', f.requestId);
+  assert.ok(intent?.stageDirectory);
+  files.write(intent);
+  const previous = fs.readFileSync(f.record), next = {...intent, phase: 'abandoned' as const, retainedFatStage: true as const};
+  assert.equal(f.read().stageDirectory, null);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+    if (String(args[1]) === f.record) throw Error('interrupt primary write after syncing the continuation');
+    return rename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => files.write(next), {reason: 'IO_ERROR'});
+    assert.deepEqual(fs.readFileSync(f.record), previous);
+    assert.deepEqual(files.read('project.duplicate', f.requestId), intent);
+  } finally {t.mock.restoreAll(); syncBuiltinESMExports();}
+  files.write(next);
+  assert.deepEqual(files.read('project.duplicate', f.requestId), next);
+});
+
+for (const damage of ['missing', 'changed primary', 'corrupt'] as const) {
+  test(`a ${damage} copy continuation preserves unproved stages after inline draft migration`, async t => {
+    const f = await fixture(t, 'duplicate'), dataDir = f.options.dataDir!, stage = f.intent.stageDirectory as string;
+    const file = path.join(stage, 'project.mioon'), identity = (entry: string) => {
+      const info = fs.lstatSync(entry, {bigint: true});
+      return {...fileIdentityOfStats(info), birthtimeNs: String(info.birthtimeNs)};
+    };
+    const fatStage = {directory: identity(stage), file: identity(file)};
+    fs.writeFileSync(f.record, JSON.stringify({...f.intent, resumableFatCopy: true, fatStage}));
+    assert.deepEqual(readCopyIntent(dataDir, 'project.duplicate', f.requestId).fatStage, fatStage);
+    const primary = JSON.stringify({...f.intent, stageDirectory: null, stageDirectoryIdentity: null});
+    assert.equal(fs.readFileSync(f.record, 'utf8'), primary);
+    const work = f.record.slice(0, -'.json'.length), privateFile = path.join(work, 'source', 'unproved');
+    fs.writeFileSync(privateFile, 'preserve private stage');
+    const sidecar = path.join(dataDir, 'project-copy-continuations-v1', 'project-copies', path.basename(f.record));
+    if (damage === 'missing') fs.unlinkSync(sidecar);
+    if (damage === 'changed primary') fs.writeFileSync(f.record, primary + '\n');
+    if (damage === 'corrupt') {
+      fs.writeFileSync(sidecar, '{broken');
+      const files = createCopyRecords(dataDir, () => {});
+      assert.throws(() => files.write({...f.intent, resumableFatCopy: true, fatStage}));
+      assert.equal(fs.readFileSync(sidecar, 'utf8'), '{broken');
+    }
+    const server = await f.restart(); await listening(server);
+    assert.equal(f.read().phase, 'abandoned');
+    await assert.rejects(server.projectEntries.duplicate!({projectId: f.source.projectId, requestId: f.requestId, projectFile: f.projectFile}),
+      {code: 'PROJECT_COPY_INTERRUPTED'});
+    assert.equal(fs.readFileSync(file, 'utf8'), 'owned incomplete stage');
+    assert.equal(fs.readFileSync(privateFile, 'utf8'), 'preserve private stage');
+    f.unchanged();
+  });
 }
 
 for (const family of ['duplicate', 'copy-to'] as const) {
@@ -109,7 +173,8 @@ for (const family of ['duplicate', 'copy-to'] as const) {
     await listening(await f.restart());
     assert.ok(probe.calls > 0);
     assert.equal(f.read().phase, 'abandoned');
-    assert.equal(f.read().retainedFatStage, true);
+    assert.equal(readCopyIntent(f.options.dataDir!, f.operation, f.requestId).retainedFatStage, true);
+    assert.equal(f.read().retainedFatStage, undefined);
     assert.equal(fs.readFileSync(path.join(f.intent.stageDirectory, 'project.mioon'), 'utf8'), 'owned incomplete stage');
     f.unchanged();
   });
@@ -255,8 +320,8 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         assert.equal(writeFailure, true);
         assert.equal(fs.existsSync(diskFull.projectFile), false);
       } finally {t.mock.restoreAll(); syncBuiltinESMExports();}
-      const failed = JSON.parse(fs.readFileSync(path.join(dataDir, 'project-copies', `project.duplicate-${diskFull.requestId}.json`), 'utf8'));
-      assert.equal(failed.phase, 'captured'); assert.ok(failed.fatStage.file);
+      const failed = readCopyIntent(dataDir, 'project.duplicate', diskFull.requestId);
+      assert.equal(failed.phase, 'captured'); assert.ok(failed.fatStage?.file); assert.ok(failed.stageDirectory);
       assert.equal(fs.existsSync(failed.stageDirectory), false, 'ordinary write failure cleans the proved partial immediately');
       await close(); native = await launch();
       assert.equal((await native.duplicate!(diskFull)).project.projectId, failed.projectId);
@@ -271,9 +336,8 @@ for (const format of ['exFAT', 'FAT32'] as const) {
           env: testEnv(), encoding: 'utf8', timeout: 40_000,
         });
         assert.equal(child.error, undefined); assert.equal(child.signal, 'SIGKILL', child.stderr);
-        const namespace = family === 'duplicate' ? 'project-copies' : 'project-copy-actions';
-        const partial = JSON.parse(fs.readFileSync(path.join(dataDir, namespace, `project.${family}-${request.requestId}.json`), 'utf8'));
-        assert.equal(partial.phase, 'captured'); assert.ok(partial.fatStage.file);
+        const partial = readCopyIntent(dataDir, `project.${family}`, request.requestId);
+        assert.equal(partial.phase, 'captured'); assert.ok(partial.fatStage?.file); assert.ok(partial.stageDirectory);
         assert.equal(fs.statSync(path.join(partial.stageDirectory, 'project.mioon')).size, 64 * 1024);
         assert.equal(fs.existsSync(request.projectFile), false);
         const displaced = source.projectFile + '.displaced';
@@ -305,7 +369,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
       assert.equal(fs.existsSync(interrupted.stageDirectory), false);
 
       stopAtCapture = true;
-      const retainedStages: Array<{record: string; file: string; target: string; retry: () => Promise<unknown>}> = [];
+      const retainedStages: Array<{family: Family; requestId: string; file: string; target: string; retry: () => Promise<unknown>}> = [];
       for (const family of ['duplicate', 'copy-to'] as const) {
         const request = {requestId: randomUUID(), projectFile: path.join(targets, `Old-${family}.mioon`)};
         const retry = () => family === 'duplicate' ? native.duplicate!({...request, projectId: source.projectId})
@@ -318,19 +382,28 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         const stage = fs.mkdtempSync(path.join(targets, '.project-copy-')), file = path.join(stage, 'project.mioon');
         fs.writeFileSync(file, 'unrelated contents inside an old FAT stage');
         fs.writeFileSync(record, JSON.stringify({...old, stageDirectory: stage, stageDirectoryIdentity: copyIdentity(stage)}));
-        retainedStages.push({record, file, target: request.projectFile, retry});
+        retainedStages.push({family, requestId: request.requestId, file, target: request.projectFile, retry});
       }
       stopAtCapture = false;
       for (let restart = 0; restart < 2; restart++) {
         await close(); native = await launch();
         for (const stage of retainedStages) {
-          const old = JSON.parse(fs.readFileSync(stage.record, 'utf8'));
+          const old = readCopyIntent(dataDir, `project.${stage.family}`, stage.requestId);
           assert.equal(old.phase, 'abandoned'); assert.equal(old.retainedFatStage, true);
           await assert.rejects(stage.retry(), {code: 'PROJECT_COPY_INTERRUPTED'});
           assert.equal(fs.readFileSync(stage.file, 'utf8'), 'unrelated contents inside an old FAT stage');
           assert.equal(fs.existsSync(stage.target), false);
         }
       }
+    } catch (error) {
+      // assert.rejects retains the original error in actual but TAP omits its details.
+      // For crash workers, the SIGKILL assertions already include their stderr.
+      const cause = error instanceof assert.AssertionError ? error.actual : error;
+      if (cause instanceof AppError && cause.code === 'PROJECT_INVALID' &&
+          cause.details && typeof cause.details === 'object' && 'sourceStateChanges' in cause.details) {
+        t.diagnostic(`FAT copy source state ${format} ${JSON.stringify(cause.details)}`);
+      }
+      throw error;
     } finally {await close();}
   });
 }

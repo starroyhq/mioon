@@ -124,6 +124,9 @@ import {isCanvasEditingOperation} from '../../contracts/src/canvas-editing.ts';
 import type {CanvasEditBase, CanvasTargetExpectation} from '../../contracts/src/canvas-editing.ts';
 import {readProjectContentStamp} from './project-file/content-stamp.ts';
 import {registerProjectOutputAdmission} from './project-output-owner.ts';
+import {PrivateStorageError} from '../../contracts/src/private-storage.ts';
+import {verifyProjectOutputStage} from './project-output-publication.ts';
+import {generationArtifactBinding, LOCAL_GENERATION_RECOVERY_PHASE, outputArtifactStage, readOutputArtifact} from './output-artifact-storage.ts';
 import {isPrevisPublicationOperation,previsPublicationSchemas,previsPublicationEffects} from '../../contracts/src/previs-publication.ts';
 import {isSubjectVersionHidden} from './subject-variant-visibility.ts';
 import {validateImageConsumption} from './image-consumption.ts';
@@ -1040,6 +1043,33 @@ export function createServices(inputStore: ServiceStore,providers: ReadonlyMap<s
    // provider profile. Identity is rechecked after awaits; disclosure is checked
    // only after safe progress is saved, and cannot authorize another submission.
    const disclose=(value: ServiceRow)=>subjectDisclosure('jobs',value);
+   if(j.status==='downloading'&&j.phase===LOCAL_GENERATION_RECOVERY_PHASE){
+    if(input.providerJobId)throw new AppError('INVALID_RECONCILIATION_STATE','当前任务状态不允许绑定供应商任务',409);
+    return disclose(j);
+   }
+   if(j.status==='failed'&&j.phase==='output_publication_failed'&&isProjectStore(store)&&
+      typeof j.providerJobId==='string'&&j.providerJobId&&j.versionId==null&&
+      property(j.error,'code')==='INVALID_MEDIA'&&property(j.error,'retryable')===false){
+    if(input.providerJobId)throw new AppError('INVALID_RECONCILIATION_STATE','当前任务状态不允许绑定供应商任务',409);
+    currentGenerationClaim(db,j);
+    const {owner,sourceIdentity}=generationArtifactBinding(j);
+    try {
+     const artifact=readOutputArtifact(store,owner,'generation',sourceIdentity);
+     if(!artifact)return disclose(j);
+     const {sha256,sizeBytes}=artifact.info;
+     await verifyProjectOutputStage(store,outputArtifactStage(store,artifact),{sha256,sizeBytes,identity:artifact.stageIdentity},{signal:callSignal??undefined});
+    } catch(error) {
+     checkpoint(callSignal);
+     const code=property(error,'code');
+     const untrusted=error instanceof PrivateStorageError&&code==='STORAGE_PRIVATE_REQUIRED'&&error.reason!=='IO_ERROR';
+     if(code==='INVALID_MEDIA'||code==='INVALID_OUTPUT_ARTIFACT'||code==='ENOENT'||untrusted)return disclose(currentGenerationClaim(db,j));
+     throw error;
+    }
+    checkpoint(callSignal);assertApplicationMutationAllowed();assertMutationAllowed?.();
+    const current=currentGenerationClaim(db,j) as JobRecord;
+    // Reuse the original worker without falling back to any provider call.
+    return disclose(saveJob(current,{status:'downloading',phase:LOCAL_GENERATION_RECOVERY_PHASE,error:null,nextPollAt:0}));
+   }
    if((j.status==='running'||j.status==='downloading')&&j.providerJobId&&
       (j.phase==='connection_required'||j.phase==='connection_retrying')){
     if(input.providerJobId&&input.providerJobId!==j.providerJobId)throw new AppError('TASK_ID_CONFLICT','已知供应商任务 ID 不可替换',409);

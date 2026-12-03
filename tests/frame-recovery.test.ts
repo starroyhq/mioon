@@ -11,7 +11,7 @@ import type {TypedStore} from './helpers/strict-service-responses.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID,createHash} from 'node:crypto';
-import {mkdtempSync,rmSync,writeFileSync,readFileSync,readdirSync,unlinkSync,existsSync,symlinkSync,chmodSync} from 'node:fs';
+import {mkdtempSync,rmSync,writeFileSync,readFileSync,readdirSync,unlinkSync,existsSync,symlinkSync,chmodSync,lstatSync,renameSync} from 'node:fs';
 import {deflateSync} from 'node:zlib';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -94,13 +94,26 @@ for(const damage of ['missing-manifest','partial-png','wrong-png','wrong-manifes
  const before=rows(f.store.db);await assert.rejects(f.call('frame.task.recoverResult',f.control(failed)),error('FRAME_RESULT_INVALID'));assert.equal(rows(f.store.db),before);assert.equal(f.calls,1);assert.equal(count(f.store.db,'assets'),1);
 });
 
-test('a replaced published frame cannot be recovered from matching bytes or its retained stage',async t=>{
+test('an unregistered frame with an intact stage recovers at a new name and preserves a same-byte replacement',async t=>{
  const f=fixture(t);f.setFault(label=>{if(label==='after_media_publication')throw Error('synthetic unregistered result');});
- const ack=await f.call('frame.extract',f.input()),failed=await state(f,ack.id,'local_result_error');f.setFault(()=>{});
+ const input=f.input(),ack=await f.call('frame.extract',input),failed=await state(f,ack.id,'local_result_error');f.setFault(()=>{});
  const directory=path.join(f.root,'生成'),names=readdirSync(directory);assert.equal(names.length,1);
- const final=path.join(directory,names[0]!);unlinkSync(final);writeFileSync(final,bytes,{mode:0o600});
- const before=rows(f.store.db);await assert.rejects(f.call('frame.task.recoverResult',f.control(failed)),error('FRAME_RESULT_INVALID'));
- assert.equal(rows(f.store.db),before);assert.equal(f.calls,1);assert.deepEqual(readFileSync(final),bytes);assert.deepEqual(readdirSync(directory),names);
+ const final=path.join(directory,names[0]!),oldResult=path.join(f.root,'original-frame.png');
+ renameSync(final,oldResult);writeFileSync(final,bytes,{flag:'wx',mode:0o600});
+ const foreign=lstatSync(final,{bigint:true});
+ const receipt=JSON.parse(readFileSync(path.join(f.stagingRoot,'frame-staging',`${ack.id}.json`),'utf8'));
+ const control=f.control(failed),accepted=await f.call('frame.task.recoverResult',control);
+ assert.equal(accepted.state,'persisting');
+ const recovered=await state(f,ack.id,'succeeded');
+ assert.equal(recovered.result.assetId,receipt.assetId);
+ const file=mediaFixturePath(f.root,f.store.get('assets',recovered.result.assetId));
+ assert.notEqual(file,final);assert.deepEqual(readFileSync(file),bytes);
+ const retained=lstatSync(final,{bigint:true});
+ assert.deepEqual([retained.dev,retained.ino,retained.birthtimeNs],[foreign.dev,foreign.ino,foreign.birthtimeNs]);
+ assert.deepEqual(readFileSync(final),bytes);assert.deepEqual(readFileSync(oldResult),bytes);
+ assert.deepEqual(await f.call('frame.task.recoverResult',control),accepted);
+ assert.deepEqual(await f.call('frame.extract',input),ack);
+ assert.equal(readdirSync(directory).length,2);assert.equal(count(f.store.db,'assets'),2);assert.equal(f.calls,1);
 });
 
 test('the registration transaction rejects a same-byte replacement after publication returned',async t=>{
