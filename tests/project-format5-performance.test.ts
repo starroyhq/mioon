@@ -20,7 +20,6 @@ import {TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-s
 import {checkPerformanceBudget} from './helpers/performance-budget.ts';
 import {format5PerformanceOpenOptions} from './helpers/format5-performance-open.ts';
 import {testEnv} from './helpers/test-env.ts';
-import {event, flushFixture, sampleOverlap, takeSlowSql, takeTrace} from './helpers/cold-overlap-study.ts';
 
 const at = '2026-01-01T00:00:00.000Z';
 const id = (number: number): string => `10000000-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -123,19 +122,13 @@ async function prepareFirstOpens(root: string, t: test.TestContext): Promise<() 
   t.after(async () => {
     for (const {worker} of children) if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL');
     await Promise.all(children.map(({closed}) => closed));
-    const before = sampleOverlap(), started = performance.now();
     rmSync(replicas, {recursive: true, force: true});
-    event('replica-cleanup', started, before, {childrenClosed: children.length});
   });
   const fixtures = modes.map((_, index) => path.join(replicas, String(index)));
-  const copyBefore = sampleOverlap(), copying = performance.now();
   for (const fixture of fixtures) {
     cpSync(root, fixture, {recursive: true});
     for (const directory of [fixture, ...Object.values(format5PerformanceOpenOptions(fixture).locate())]) chmodSync(directory, 0o700);
-    if (process.env.MIOON_OVERLAP_MODE === 'drained') flushFixture(fixture);
   }
-  event('copy', copying, copyBefore);
-  const startupBefore = sampleOverlap(), launching = performance.now();
   const runner = fileURLToPath(new URL('./helpers/format5-performance-open.ts', import.meta.url));
   const {NODE_OPTIONS: _options, NODE_PATH: _path, ...env} = testEnv();
   const readyTimeout = AbortSignal.timeout(30_000);
@@ -147,7 +140,6 @@ async function prepareFirstOpens(root: string, t: test.TestContext): Promise<() 
     const [message] = await once(worker, 'message', {signal: readyTimeout});
     assert.equal(message, 'ready');
   }));
-  event('children-ready', launching, startupBefore, {live: children.filter(({worker})=>worker.exitCode === null).length});
   let next = 0;
   return async () => {
     const {worker, closed} = children[next++]!;
@@ -156,10 +148,8 @@ async function prepareFirstOpens(root: string, t: test.TestContext): Promise<() 
     const [elapsed] = await measured as [unknown];
     await closed;
     assert.equal(worker.exitCode, 0);
-    const result = elapsed as {elapsed:number;trace:unknown};
-    assert.ok(typeof result.elapsed === 'number' && Number.isFinite(result.elapsed) && result.elapsed >= 0);
-    event('child-measure', performance.now(), sampleOverlap(), {child:result.trace});
-    return result.elapsed;
+    assert.ok(typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
+    return elapsed;
   };
 }
 
@@ -168,13 +158,11 @@ function distribution(values: readonly number[]) {
   return {p50: round(sorted[Math.floor(sorted.length * .5)]!), p95: round(sorted[Math.ceil(sorted.length * .95) - 1]!), max: round(sorted.at(-1)!)};
 }
 
-const totals=(process.env.MIOON_OVERLAP_ORDER ?? '100,500,1500').split(',').map(Number);
-for (const total of totals) test(`format 5 persisted K1 row-editing budget with ${total} clips`, async t => {
+for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing budget with ${total} clips`, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-format5-performance-'));
   const options = {
     projectId: id(1), targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION, ...format5PerformanceOpenOptions(root),
   } satisfies Parameters<typeof createProjectStore>[0];
-  const createBefore=sampleOverlap(), creating=performance.now();
   let store = createProjectStore(options);
   try {
     const timeline = fixture(total);
@@ -198,36 +186,18 @@ for (const total of totals) test(`format 5 persisted K1 row-editing budget with 
         .run(timeline.id, options.projectId, id(7), 1, JSON.stringify(baseline));
     });
     store.close();
-    event('fixture', creating, createBefore, {sql:takeSlowSql()});
-    if (process.env.MIOON_OVERLAP_MODE === 'drained') {
-      const before=sampleOverlap(), started=performance.now();
-      flushFixture(root);
-      event('sync-original', started, before);
-    }
     // Each child starts with its own persisted pair and empty process caches.
     // Neither copying the fixture nor Node startup is in the opening interval.
-    // The deferred variant copies the same closed initial fixture after the reopen series.
-    let measureFirstOpen = process.env.MIOON_OVERLAP_MODE==='deferred' ? null : await prepareFirstOpens(root, t);
+    const measureFirstOpen = await prepareFirstOpens(root, t);
     // Measure five fresh connections to the same persisted fixture. The fixed
     // median still gates sustained wall time, while an isolated runner stall
     // remains visible in the samples. Leave the final connection for first edit.
     const coldOpenSamplesMs: number[] = [];
     for (let sampleIndex = 0; sampleIndex < 5; sampleIndex++) {
-      if (sampleIndex > 0) {
-        const before=sampleOverlap(), start=performance.now();
-        store.close();
-        event('reopen-close', start, before, {sampleIndex});
-      }
-      const before=sampleOverlap(), opening = performance.now();
+      if (sampleIndex > 0) store.close();
+      const opening = performance.now();
       store = openProjectStore(options);
       coldOpenSamplesMs.push(performance.now() - opening);
-      event('reopen', opening, before, {sampleIndex, sql:takeSlowSql()});
-    }
-    if (!measureFirstOpen) {
-      store.close();
-      measureFirstOpen=await prepareFirstOpens(root,t);
-      // Only the experiment uses the untimed reopen to keep copying the project pair closed.
-      store=openProjectStore(options);
     }
     const coldOpenMs = median(coldOpenSamplesMs);
     let committedMs = 0, commits = 0;
@@ -288,11 +258,5 @@ for (const total of totals) test(`format 5 persisted K1 row-editing budget with 
         checkPerformanceBudget({file, name: `total max with ${total} clips`, actual: result.totalMs.max, budget: 200, unit: 'ms'});
       }
     }
-  } finally {
-    store.close();
-    const before=sampleOverlap(), started=performance.now();
-    rmSync(root, {recursive: true, force: true});
-    event('original-cleanup', started, before);
-    t.after(()=>t.diagnostic(JSON.stringify({study:'cold-overlap',total, ...takeTrace()})));
-  }
+  } finally {store.close(); rmSync(root, {recursive: true, force: true});}
 });
