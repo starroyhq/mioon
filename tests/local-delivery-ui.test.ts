@@ -145,7 +145,8 @@ test('named request binds exact durable raw and accepted response cleans only ex
 });
 
 test('lost prepare ACK forbids dispatch and later empty GET cannot erase reservation uncertainty', async t => {
-  const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new Error('lost'); }; assert.equal(await f.controller.submit(f.input()), null);
+  const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new Error('lost'); };
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: () => assert.fail('lost reply is not a refusal')}), null);
   assert.equal(f.state().intentUncertain, true); assert.equal(f.state().pending, true); assert.equal(f.calls.some(c => c.method === 'execute'), false);
   await f.controller.load(); assert.equal(f.state().pending, true); assert.equal(f.controller.canPrepare(), false); await f.controller.submit(f.input()); assert.equal(f.calls.filter(c => c.method === 'prepare').length, 1);
   f.set({ scope: 'project:2', projectId: id(20), timelineId: id(21) }); f.set({ scope: 'project:3', projectId, timelineId }); await f.controller.load(); assert.equal(f.state().intentUncertain, true);
@@ -154,6 +155,25 @@ test('lost prepare ACK forbids dispatch and later empty GET cannot erase reserva
 test('confirmed prepare capacity rejection releases only this unaccepted reservation', async t => {
   const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new LocalDeliveryRequestError('full', 'LOCAL_DELIVERY_CAPACITY', 507); }; await f.controller.submit(f.input());
   assert.equal(f.state().intentFailure!.kind, 'refused'); assert.equal(f.state().intentUncertain, false); assert.equal(f.state().pending, false); assert.equal(f.controller.canPrepare(), true); assert.equal(f.calls.some(c => c.method === 'execute'), false);
+});
+
+test('a rejected fresh prepare releases the request and rereads the competing intent before a new attempt', async t => {
+  const f = fixture(t);
+  await f.controller.load();
+  f.overrides.prepare = () => {
+    f.write({...f.stored(), intentRevision: 2});
+    throw new LocalDeliveryRequestError('conflict', 'LOCAL_DELIVERY_CONFLICT', 409);
+  };
+  const refusals: unknown[] = [];
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: error => {refusals.push(error);}}), null);
+  assert.equal((refusals[0] as LocalDeliveryRequestError).code, 'LOCAL_DELIVERY_CONFLICT');
+  assert.equal(f.state().intentUncertain, false);
+  assert.equal(f.state().pending, false);
+  assert.equal(f.state().retainedPreparation, null);
+  assert.deepEqual(f.calls.map(call => call.method), ['get', 'prepare', 'get']);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.submit({...f.input(), requestId: 'new-request'}));
+  assert.equal(f.calls.findLast(call => call.method === 'prepare')?.input.expectedIntentRevision, 2);
 });
 
 test('newer name, timeline, hidden tab, or parent navigation during prepare wins over late ACK', async t => {
@@ -202,6 +222,25 @@ test('client uses fixed same-origin endpoints and classifies only exact refusal 
   const invalid = createLocalDeliveryClient({ isRenderInput: inputValid, fetcher: (async () => new Response(JSON.stringify({ ok: true, data: empty(), extra: true }), { status: 200 })) as unknown as typeof fetch }); await assert.rejects(invalid.get(projectId), { code: 'LOCAL_DELIVERY_PROTOCOL_UNKNOWN' });
 });
 
+test('prepare keeps explicit unknown outcomes even when their code normally means a definite refusal', async () => {
+  for (const [code, details, kind] of [
+    ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100}, 'refused'],
+    ['LOCAL_DELIVERY_CONFLICT', {}, 'conflict'],
+    ['OTHER_REFUSAL', {mutationOutcome:'not_applied'}, 'refused'],
+    ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100,mutationOutcome:'unknown'}, 'unknown'],
+    ['LOCAL_DELIVERY_CONFLICT', {mutationOutcome:'unknown'}, 'unknown'],
+  ] as const) {
+    const client = createLocalDeliveryClient({isRenderInput: inputValid, fetcher: async () =>
+      Response.json({ok:false,error:{code,message:'Synthetic result',details,retryable:false}},{status:409})});
+    // The transport validates the project address before reading the response.
+    const envelope = empty();
+    const input: LocalDeliveryPrepare = {projectId,workspaceScope:envelope.workspaceScope,instanceId:envelope.instanceId,
+      timelineId,baseRevision:4,expectedIntentRevision:0,expectedIntentId:null,intentId:id(5),draft:null,
+      input:{projectId,expectedRevision:4,requestId:'wire-request',purpose:'export'}};
+    await assert.rejects(client.prepare(input), error => localDeliveryFailure(error).kind === kind);
+  }
+});
+
 
 test('explicit recovery retries only the retained unacknowledged preparation then recovers the same input', async t => {
   const f = fixture(t); await f.controller.load(); f.edit('Original'); f.overrides.prepare = () => { throw new Error('lost before publication'); };
@@ -212,6 +251,94 @@ test('explicit recovery retries only the retained unacknowledged preparation the
   delete f.overrides.prepare; const result = await f.controller.recover(); assert.ok(result);
   const prepares = f.calls.filter(c => c.method === 'prepare'); assert.deepEqual(prepares[1].input, original); assert.equal(f.calls.filter(c => c.method === 'recover').length, 1); assert.equal(f.calls.filter(c => c.method === 'execute').length, 0);
   assert.equal(f.state().deliveryName, 'New title'); assert.equal(f.state().dirty, true); assert.equal(f.accepted[0].recovered, true);
+});
+
+test('an explicit unknown prepare remains recoverable after a read-only check and reuses the original identity', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new LocalDeliveryRequestError('unknown', 'TIMELINE_LIMIT', 409,
+    {limit:'clips',actual:101,maximum:100}, 'unknown'); };
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: () => assert.fail('explicit unknown is not a refusal')}), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  assert.equal(f.state().busy, false);
+  assert.equal(f.state().pending, true);
+  assert.equal(f.state().intentErrorDisplay?.key, 'recovery.notice.unconfirmed');
+  await f.controller.load();
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','get']);
+  assert.deepEqual(f.state().retainedPreparation, original);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.recover());
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','get','prepare','recover']);
+  assert.deepEqual(f.calls[3].input, original);
+});
+
+test('checking and discarding must target the original unknown preparation', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new Error('lost prepare acknowledgement'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write(pendingSupport());
+  await f.controller.load();
+  assert.equal((await f.controller.checkIntent())?.intentId, original.intentId);
+  assert.equal(await f.controller.discardIntent(), false);
+  assert.equal(f.calls.some(call => call.method === 'discardIntent'), false);
+  assert.equal(f.state().retainedPreparation?.intentId, original.intentId);
+  f.write({...pendingSupport(), intentRevision: 2, intent: {...pendingSupport().intent!, intentId: original.intentId, input: original.input}});
+  await f.controller.load();
+  assert.equal((await f.controller.checkIntent())?.status, 'not_executed');
+  assert.equal(await f.controller.discardIntent(), true);
+  assert.equal(f.state().retainedPreparation, null);
+  assert.equal(f.state().pending, false);
+  assert.equal(f.controller.canPrepare(), true);
+});
+
+test('an advanced empty slot releases unknown preparation only with exact discard proof', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new LocalDeliveryRequestError('unknown', 'LOCAL_DELIVERY_CONFLICT', 409, undefined, 'unknown'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write({...empty(), intentRevision: 2});
+  await f.controller.load();
+  assert.equal(f.controller.canPrepare(), false);
+  for (const response of [
+    {status:'unavailable', projectId, intentId:original.intentId},
+    {status:'discarded', projectId, intentId:id(71)},
+  ]) {
+    f.overrides.check = () => response;
+    await f.controller.checkIntent();
+    assert.equal(f.state().pending, true);
+    assert.equal(f.controller.canPrepare(), false);
+  }
+  const retryCount = f.calls.filter(c => c.method === 'prepare').length;
+  assert.equal(await f.controller.recover(), null);
+  assert.equal(f.calls.filter(c => c.method === 'prepare').length, retryCount);
+  f.overrides.check = () => ({status:'discarded', projectId, intentId:original.intentId});
+  assert.equal((await f.controller.checkIntent())?.status, 'discarded');
+  assert.equal(f.state().pending, false);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.submit({...f.input(), requestId:'fresh-request'}));
+  const next = f.calls.findLast(c => c.method === 'prepare')!.input;
+  assert.equal(next.expectedIntentRevision, 2);
+  assert.notEqual(next.intentId, original.intentId);
+});
+
+test('loss of execute response survives a peer clearing the accepted intent', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.execute = () => { throw new Error('reply lost'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write({...empty(), intentRevision: 3});
+  assert.equal(f.state().intent?.intentId, original.intentId, 'the browser has not read the peer discard yet');
+  assert.equal(f.state().pending, true);
+  f.overrides.check = () => ({status:'accepted',projectId,intentId:original.intentId,exportId:id(15),exportStatus:'succeeded',discarded:true});
+  assert.equal((await f.controller.checkIntent())?.status, 'accepted');
+  assert.equal(f.state().pending, false);
+  assert.equal(f.state().intent, null);
+  assert.equal(f.controller.canPrepare(), true);
+  assert.deepEqual(f.calls.map(c => c.method), ['get','prepare','execute','check','get']);
 });
 
 test('a prepared intent with a different locale cannot authorize export dispatch', async t => {
@@ -257,6 +384,34 @@ test('accepted fresh title remains clean through parent refresh and later name a
   f.edit('New keystroke'); assert.equal(f.controller.hasUnsaved(), true); await f.controller.flush(); assert.equal(f.controller.hasUnsaved(), false);
 });
 
+
+test('lost execution reply recovers the committed export without preparing or executing again', async t => {
+  const f = fixture(t); await f.controller.load();
+  const committed: {envelope: LocalDeliverySupported; response: ReturnType<typeof receipt>}[] = [];
+  f.overrides.execute = () => {
+    const prepared = f.stored();
+    assert.ok(prepared.intent);
+    const response = receipt(prepared.intent.input);
+    const envelope: LocalDeliverySupported = {...prepared, intentRevision: prepared.intentRevision + 1, intent: {
+      ...prepared.intent, outcome: {status:'accepted',exportId:response.id,responseSha256:'d'.repeat(64),resolvedAt:stamp},
+    }};
+    committed.push({envelope,response});
+    f.write(envelope);
+    throw new Error('lost reply after commit');
+  };
+  assert.equal(await f.controller.submit(f.input()), null);
+  assert.equal(committed.length, 1);
+  const [saved] = committed;
+  assert.equal(f.state().pending, true);
+  assert.equal(f.state().busy, false);
+  f.overrides.check = input => ({status:'accepted',projectId,intentId:input.intentId,exportId:saved.response.id,exportStatus:'queued'});
+  assert.equal((await f.controller.checkIntent())?.status, 'accepted');
+  f.overrides.recover = () => saved;
+  assert.deepEqual(await f.controller.recover(), saved.response);
+  assert.deepEqual(f.calls.map(call => call.method), ['get','prepare','execute','check','recover']);
+  assert.deepEqual(f.calls[4].input, f.calls[2].input);
+  assert.equal(f.state().pending, false);
+});
 
 test('explicit recovery accepts terminal outcome revealed at the masked pending revision', async t => {
   const f = fixture(t); await f.controller.load(); await f.controller.submit(f.input(), { canExecute: () => false }); const original = f.stored();
@@ -352,6 +507,20 @@ test('client whole-request deadline includes hanging body and cancels the reader
   let cancelled = 0, signal;
   const client = createLocalDeliveryClient({ isRenderInput: inputValid, timeoutMs: 5, fetcher: (async (_url: string, init: RequestInit | undefined) => { signal = init!.signal; return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{"ok":true,')); }, cancel() { cancelled++; } })); }) as unknown as typeof fetch });
   await assert.rejects(client.get(projectId), { code: 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN', kind: 'unknown' }); assert.equal(signal!.aborted, true); assert.equal(cancelled, 1);
+});
+
+test('client aborts transport when the wall-clock deadline wins before the timer callback', async t => {
+  t.mock.timers.enable({apis:['Date'],now:0});
+  const seen: {signal?: AbortSignal | null} = {};
+  let cancelled = 0;
+  const client = createLocalDeliveryClient({isRenderInput:inputValid,timeoutMs:1000,fetcher:async (_url,init)=>{
+    seen.signal = init?.signal;
+    t.mock.timers.setTime(1001);
+    return new Response(new ReadableStream({cancel(){cancelled++;}}));
+  }});
+  await assert.rejects(client.get(projectId),{code:'LOCAL_DELIVERY_TIMEOUT_UNKNOWN',kind:'unknown'});
+  assert.equal(seen.signal?.aborted,true);
+  assert.equal(cancelled,1);
 });
 
 test('client bounds normal and execution bodies before JSON parsing, including streamed oversize', async () => {

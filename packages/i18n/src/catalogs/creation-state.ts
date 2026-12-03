@@ -180,6 +180,12 @@ export const creationStateMessages = {
     "en": "This request has ended. After reviewing the record, you may explicitly create a new generation request",
     "ja": "このリクエストは終了しました。記録を確認した後、明示的に新しい生成リクエストを作成できます"
   },
+  "image.state.outputCompanionConflict": {
+    "zh-Hans": "保存位置已有同名文件的附加信息，已保留现有文件。",
+    "zh-Hant": "儲存位置已有同名檔案的附加資訊，已保留現有檔案。",
+    "en": "The destination has conflicting file metadata. Existing files were kept.",
+    "ja": "保存先に競合するファイルの付加情報があるため、既存のファイルを残しました。"
+  },
   "image.state.outputRecoveryFailed": {
     "zh-Hans": "无法核实原任务的文件身份。已有文件已保留，此任务无法恢复。",
     "zh-Hant": "無法核實原工作的檔案身分。已有檔案已保留，此工作無法復原。",

@@ -188,6 +188,7 @@ test('pending export check and intent discard are closed bounded contracts',()=>
   const exportId=randomUUID();
   for(const result of [
     {status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'running'},
+    {status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'running',discarded:true},
     {status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'failed',errorCode:'EXPORT_FAILED'},
     {status:'executing',projectId:f.projectId,intentId:f.intentId},
     {status:'not_executed',projectId:f.projectId,intentId:f.intentId},
@@ -195,6 +196,7 @@ test('pending export check and intent discard are closed bounded contracts',()=>
   ])assert.deepEqual(localDeliveryCheckResultSchema.parse(result),result);
   for(const bad of [{status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'done'},
     {status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'queued',path:'/PRIVATE'},
+    {status:'accepted',projectId:f.projectId,intentId:f.intentId,exportId,exportStatus:'queued',discarded:false},
     {status:'running',projectId:f.projectId,intentId:f.intentId},
     {status:'unavailable',projectId:f.projectId,intentId:f.intentId,reason:'PRIVATE'}])rejects(localDeliveryCheckResultSchema,bad);
   const discard={...f.authority,projectId:f.projectId,intentId:f.intentId,expectedIntentRevision:1};

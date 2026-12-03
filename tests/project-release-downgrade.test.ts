@@ -10,6 +10,8 @@ import {testEnv} from './helpers/test-env.ts';
 import {format5RenderLimitRoundTrip, hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {projectOutputCompanionSchema} from '../packages/contracts/src/project-output-publication.ts';
 import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {createProjectFile, FORMAT5_PROJECT_SCHEMA_VERSION, openProjectStore} from '../packages/business/src/project-file/index.ts';
@@ -669,6 +671,9 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
   const inputs = new Map<'stage-identity' | 'attempt-limit', ProjectOutputInput>();
   const occupied: string[] = [];
   const payload = Buffer.concat([mp4HeaderFixture('Synthetic video'), Buffer.alloc(81_920, 0x23)]);
+  // These releases read the same receipt but still report the legacy code.
+  const priorAttemptLimitCode = ['v0.5.0', 'v0.5.1', 'v0.5.2'].includes(release.tag)
+    ? 'INVALID_MEDIA' : 'EXPORT_OUTPUT_NAME_EXHAUSTED';
 
   const current = openProjectStore(open), unregister = registerProjectMediaStore(current);
   try {
@@ -695,7 +700,8 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
           await assert.rejects(currentPublications.publishProjectOutput(current, input), /Synthetic stage interruption/u);
           unlinkSync(stageFile);
         } else {
-          await assert.rejects(currentPublications.publishProjectOutput(current, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+          await assert.rejects(currentPublications.publishProjectOutput(current, input),
+            {code: 'EXPORT_OUTPUT_NAME_EXHAUSTED', details: {publicationFailure: failure}});
         }
       } finally {stop();}
       if (failure === 'stage-identity') {
@@ -710,13 +716,16 @@ async function publicationFailureRoundTrip(release: Release, base: string): Prom
     }
   } finally {unregister(); current.close();}
 
-  for (const [openStore, register, publisher] of [[openOldProject, registerOldStore, prior],
-    [openProjectStore, registerProjectMediaStore, currentPublications]] as const) {
+  for (const [openStore, register, publisher, attemptLimitCode] of [
+    [openOldProject, registerOldStore, prior, priorAttemptLimitCode],
+    [openProjectStore, registerProjectMediaStore, currentPublications, 'EXPORT_OUTPUT_NAME_EXHAUSTED'],
+  ] as const) {
     const store = openStore(open), unregisterStore = register(store);
     try {
       for (const [failure, input] of inputs) {
         const before = readFileSync(path.join(ledger, input.publicationId! + '.json'));
-        await assert.rejects(publisher.publishProjectOutput(store, input), {code: 'INVALID_MEDIA', details: {publicationFailure: failure}});
+        const code = failure === 'attempt-limit' ? attemptLimitCode : 'INVALID_MEDIA';
+        await assert.rejects(publisher.publishProjectOutput(store, input), {code, details: {publicationFailure: failure}});
         assert.equal(store.get('assets', input.assetId), null);
         assert.deepEqual(readFileSync(path.join(ledger, input.publicationId! + '.json')), before, failure + ' replay receipt');
       }
@@ -780,6 +789,78 @@ test('persisted projects and publications survive a round trip through the last 
     await copyRoundTrip(sub, release, base, projects, volume);
     await publicationRoundTrip(sub, release, base, path.join(projects, 'media-project'), volume);
   });
+});
+
+test('private AppleDouble proof on exFAT survives both published project readers', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Requires a macOS exFAT disk image' : false,
+}, async t => {
+  const volume = await projectWriteVolumeFixture(t, 'exFAT');
+  if (!volume) return;
+  const projectFile = path.join(volume.mount, 'Companion.mioon');
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const options = {projectFile, locate: () => ({
+    localDir: path.join(volume.root, 'local'), cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'publication-temp'),
+  })};
+  const store = openProjectStore(options), unregister = registerProjectMediaStore(store);
+  const stageFile = path.join(store.tempDir, 'companion.png');
+  const publicationId = randomUUID(), assetId = randomUUID();
+  const input: ProjectOutputInput = {assetId, publicationId, targetKind: 'generated', mimeType: 'image/png', stageFile,
+    sizeBytes: bytes.length, sha256: digest(bytes), owner: {kind: 'image', id: randomUUID(), requestId: randomUUID(), inputHash: digest(bytes)}};
+  let companion = '', output!: PublishedProjectOutput;
+  try {
+    ensureProjectRow(store, {name: 'Companion downgrade'});
+    writeFileSync(stageFile, bytes, {mode: 0o600});
+    const stop = currentPublications.setProjectOutputPublicationTestHooks(store, {fault(point, proof, workingFile) {
+      if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+      if (point === 'after_visible_create') companion = path.join(volume.mount, path.dirname(proof.relativePath), '._' + path.basename(proof.relativePath));
+    }});
+    try {output = await currentPublications.publishProjectOutput(store, input);} finally {stop();}
+  } finally {unregister();store.close();}
+  assert.ok(companion);
+  const temp = options.locate().tempDir, ledger = path.join(temp, 'publications');
+  const journal = path.join(temp, 'publication-companion-v1', publicationId + '.json');
+  const journalBytes = readFileSync(journal);
+  const proof = projectOutputCompanionSchema.parse(JSON.parse(journalBytes.toString()));
+  const {dev, ino, birthtimeNs} = lstatSync(companion, {bigint: true});
+  const companionBytes = readFileSync(companion);
+  assert.deepEqual(proof.companion, {
+    stamp: [dev, ino, birthtimeNs].join(':'),
+    size: companionBytes.length, sha256: digest(companionBytes),
+  });
+  const sourceBytes = readFileSync(path.join(ledger, publicationId + '.json'));
+  for (const tag of ['v0.5.0', 'v0.5.1'] as const) await t.test(tag, async () => {
+    const root = path.join(volume.root, tag);
+    mkdirSync(root);
+    const release = prepareDowngradeRelease(root, tag);
+    const {openProjectStore: openOld} = await release.load('packages/business/src/project-file/index.ts') as {openProjectStore: typeof openProjectStore};
+    const {registerProjectMediaStore: registerOld} = await release.load('packages/business/src/project-media-storage.ts') as
+      {registerProjectMediaStore: typeof registerProjectMediaStore};
+    const {projectOutputPublicationReceiptSchema: oldReceipt} = await release.load('packages/contracts/src/project-output-publication.ts') as
+      {projectOutputPublicationReceiptSchema: Schema};
+    const publisher = await release.load('packages/business/src/project-output-publication.ts') as PublicationApi;
+    const old = openOld(options), close = registerOld(old);
+    try {
+      assert.equal(old.projectId, projectId);
+      assert.ok(old.get('projects', projectId));
+      assert.deepEqual(readReleaseReceipt(ledger, publicationId, oldReceipt).proof, output.publication);
+      assert.deepEqual(await publisher.readPublishedProjectOutput(old, input, {maxBytes: bytes.length}), bytes);
+    } finally {close();old.close();}
+    assert.deepEqual(readFileSync(journal), journalBytes);
+    assert.deepEqual(readFileSync(path.join(ledger, publicationId + '.json')), sourceBytes);
+  });
+
+  rewriteAppleDoubleFixture(companion);
+  const changed = readFileSync(companion), file = path.join(volume.mount, output.relativePath);
+  const reopened = openProjectStore(options), release = registerProjectMediaStore(reopened);
+  try {
+    await assert.rejects(currentPublications.discardUnregisteredFatOutput(reopened, output.publication), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    await assert.rejects(currentPublications.publishProjectOutput(reopened, input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    assert.equal(reopened.get('assets', assetId), null);
+    assert.deepEqual(readFileSync(file), bytes);
+    assert.deepEqual(readFileSync(companion), changed);
+    assert.deepEqual(readFileSync(path.join(ledger, publicationId + '.json')), sourceBytes);
+    assert.equal(projectOutputCompanionSchema.parse(JSON.parse(readFileSync(journal, 'utf8'))).companion, 'blocked');
+  } finally {release();reopened.close();}
 });
 
 test('the last stable release reads failed publication records', {

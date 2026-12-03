@@ -10,9 +10,10 @@ const conflicts: Readonly<Record<string, number>> = Object.freeze({ LOCAL_DELIVE
 export class LocalDeliveryRequestError extends Error {
   readonly code: string; readonly status: number | null; readonly kind: LocalDeliveryFailureKind;
   declare readonly details?: TimelineLimitIssue;
-  constructor(message: string, code = 'LOCAL_DELIVERY_RESPONSE_UNKNOWN', status: number | null = null, details?: TimelineLimitIssue) {
+  constructor(message: string, code = 'LOCAL_DELIVERY_RESPONSE_UNKNOWN', status: number | null = null, details?: TimelineLimitIssue, outcome?: 'not_applied' | 'unknown') {
     super(message); this.name = 'LocalDeliveryRequestError'; this.code = code; this.status = status;
-    this.kind = refusals[code] === status ? 'refused' : conflicts[code] === status ? 'conflict' : 'unknown';
+    this.kind = outcome === 'unknown' ? 'unknown' : conflicts[code] === status ? 'conflict'
+      : outcome === 'not_applied' || refusals[code] === status ? 'refused' : 'unknown';
     if (details) this.details = details;
   }
 }
@@ -70,6 +71,10 @@ export function createLocalDeliveryClient({ isRenderInput, fetcher = (...args) =
         reject(new LocalDeliveryRequestError('本地交付请求超时，结果仍待确认。中断连接不会取消保存或原导出请求。', 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN'));
         controller.abort();
       }, deadline); })]);
+    } catch (error) {
+      // A delayed timer can lose the race to the wall-clock deadline check.
+      if (error instanceof LocalDeliveryRequestError && error.code === 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN') controller.abort();
+      throw error;
     } finally { if (timer) clearTimeout(timer); }
   }
   async function perform(method: 'GET' | 'PUT' | 'DELETE' | 'POST', path: string, input: unknown, signal: AbortSignal, limit: number, expiresAt: number): Promise<unknown> {
@@ -91,12 +96,15 @@ export function createLocalDeliveryClient({ isRenderInput, fetcher = (...args) =
       if (response.ok || !object(error) || Object.keys(error).length !== 4 || !['code', 'message', 'details', 'retryable'].every(key => Object.hasOwn(error, key)) ||
           typeof error.code !== 'string' || !/^[A-Z][A-Z0-9_]{0,99}$/.test(error.code) || typeof error.message !== 'string' || error.message.length < 1 || error.message.length > 1000 ||
           !object(error.details) || error.retryable !== false) throw localDeliveryProtocolError();
-      const limit = error.code === 'TIMELINE_LIMIT' && response.status === 409 ? readTimelineLimitIssue(error.details) : null;
-      if (!limit && (error.code === 'TIMELINE_LIMIT' || Object.keys(error.details).length !== 0)) throw localDeliveryProtocolError();
-      // These refusal codes are issued only before this client sends a PUT.
-      // A wire response cannot claim that local no-request evidence.
+      // Only this client can report a refusal before sending the request.
       if (error.code === 'LOCAL_DELIVERY_LOCAL_VALIDATION' || error.code === 'LOCAL_DELIVERY_LOCAL_RETRY_LIMIT') throw localDeliveryProtocolError();
-      throw new LocalDeliveryRequestError(error.message, error.code, response.status, limit ?? undefined);
+      const limit = error.code === 'TIMELINE_LIMIT' && response.status === 409 ? readTimelineLimitIssue(error.details) : null;
+      const outcome = path === '/prepare' ? error.details.mutationOutcome : undefined;
+      if (outcome === 'unknown') throw new LocalDeliveryRequestError(error.message, error.code, response.status, undefined, outcome);
+      const notApplied = outcome === 'not_applied' && response.status >= 400 && response.status < 600;
+      if (!notApplied && (outcome !== undefined ||
+          !limit && (error.code === 'TIMELINE_LIMIT' || Object.keys(error.details).length !== 0))) throw localDeliveryProtocolError();
+      throw new LocalDeliveryRequestError(error.message, error.code, response.status, limit ?? undefined, notApplied ? 'not_applied' : undefined);
     }
     if (response.status !== 200 || !Object.hasOwn(body, 'data')) throw localDeliveryProtocolError();
     return body.data;

@@ -52,9 +52,11 @@ const retainedLimit=z.object({status:z.literal('failed'),code:z.literal('TIMELIN
 export const localDeliveryCheckResultSchema=z.discriminatedUnion('status',[
   z.object({status:z.literal('accepted'),projectId:id,intentId:id,exportId:id,
     exportStatus:z.enum(['queued','running','succeeded','failed','cancelled']),
+    discarded:z.literal(true).optional(),
     errorCode:z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/).optional()}).strict(),
   z.object({status:z.literal('executing'),projectId:id,intentId:id}).strict(),
   z.object({status:z.literal('not_executed'),projectId:id,intentId:id}).strict(),
+  z.object({status:z.literal('discarded'),projectId:id,intentId:id}).strict(),
   retainedLimit.extend({projectId:id,intentId:id}),
   z.object({status:z.literal('unavailable'),projectId:id,intentId:id}).strict(),
 ]);
