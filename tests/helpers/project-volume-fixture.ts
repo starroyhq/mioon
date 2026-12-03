@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess, {spawnSync} from 'node:child_process';
+import type {SpawnSyncReturns} from 'node:child_process';
 import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, unlinkSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import fsPromises from 'node:fs/promises';
@@ -11,6 +12,22 @@ import type {TestContext} from 'node:test';
 import {promisify} from 'node:util';
 import {inspectLocation} from '../../packages/business/src/media-reference/location.ts';
 import {testEnv} from './test-env.ts';
+
+const commandTimeoutMs = 20_000;
+const stderrLimit = 2_048;
+type DiskImageResult = SpawnSyncReturns<Buffer> & {elapsedMs: number};
+
+export function describeDiskImageFailure(command: string, result: Pick<DiskImageResult, 'status'|'signal'|'error'|'stderr'|'elapsedMs'>): string {
+ const bytes = result.stderr ?? Buffer.alloc(0);
+ const truncated = bytes.length > stderrLimit;
+ const half = stderrLimit / 2;
+ const stderr = truncated
+  ? bytes.subarray(0, half).toString('utf8').trim() + ' … ' + bytes.subarray(-half).toString('utf8').trim()
+  : bytes.toString('utf8').trim();
+ const error = result.error?.message ? `, error=${JSON.stringify(result.error.message)}` : '';
+ return `${command} failed (exit=${result.status ?? 'none'}, signal=${result.signal ?? 'none'}, ` +
+  `elapsed=${Math.round(result.elapsedMs)} ms${error}, stderr=${JSON.stringify(stderr)}${truncated?' (truncated)':''})`;
+}
 
 function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: string): void {
  const probe = path.join(mount, 'inode-probe');
@@ -38,17 +55,22 @@ function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: 
  * application data and receipts on the host filesystem. */
 export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FAT32') {
  const required = process.env.MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES === '1';
- const unavailable = (reason: string) => {
-  if (required) assert.fail(reason);
+ if(process.platform!=='darwin'){
+  const reason=`${format} disk image fixture requires macOS hdiutil`;
+  if(required) assert.fail(reason);
   t.skip(reason);
- };
- if(process.platform!=='darwin'){unavailable(`${format} disk image fixture requires macOS hdiutil`);return;}
+  return;
+ }
  const root=await mkdtemp(path.join(await realpath(tmpdir()),'mioon-project-volume-'));
  const mount=path.join(root,'volume'),home=path.join(root,'home'),temp=path.join(root,'temp');
  const image=path.join(root,'fixture.dmg'),hostDevice=lstatSync(root).dev;
- const hdiutil=(...args:string[])=>spawnSync('/usr/bin/hdiutil',args,{
-  stdio:'pipe',timeout:20000,env:{...testEnv(),HOME:home,CFFIXED_USER_HOME:home,TMPDIR:temp},
- });
+ const hdiutil=(...args:string[]): DiskImageResult=>{
+  const start=performance.now();
+  const result=spawnSync('/usr/bin/hdiutil',args,{
+   stdio:'pipe',timeout:commandTimeoutMs,env:{...testEnv(),HOME:home,CFFIXED_USER_HOME:home,TMPDIR:temp},
+  });
+  return {...result,elapsedMs:performance.now()-start};
+ };
  const mounted=()=>{
   const info=lstatSync(mount,{throwIfNoEntry:false});
   return info!==undefined&&info.dev!==hostDevice;
@@ -56,27 +78,36 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
  t.after(async()=>{
   if(mounted()){
    const detach=hdiutil('detach',mount);
-   if(detach.status!==0&&mounted())assert.equal(hdiutil('detach','-force',mount).status,0,'detach the project volume fixture');
+   if(detach.status!==0){
+    const failure=describeDiskImageFailure('hdiutil detach',detach);
+    if(mounted()){
+     const forced=hdiutil('detach','-force',mount);
+     assert.equal(forced.status,0,failure+'; '+describeDiskImageFailure('hdiutil detach -force',forced));
+    }
+    t.diagnostic(failure);
+   }
    assert.equal(mounted(),false,'never traverse a mounted image during test cleanup');
   }
   await rm(root,{recursive:true,force:true});
  });
  await Promise.all([mkdir(mount),mkdir(home),mkdir(temp)]);
- const create=hdiutil('create','-size','128m','-fs',format==='exFAT'?'ExFAT':'MS-DOS FAT32','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
- if(create.status!==0){unavailable(`${format} image creation unavailable (hdiutil ${create.error?.message??create.signal??create.status})`);return;}
+ const create=hdiutil('create',...(format==='FAT32'?['-verbose']:[]),'-size','128m','-fs',format==='exFAT'?'ExFAT':'MS-DOS FAT32','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
+ assert.equal(create.status,0,`${format} image creation unavailable: ${describeDiskImageFailure('hdiutil create',create)}`);
  const attach=hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image);
- if(attach.status!==0){unavailable(`${format} image mount unavailable (hdiutil ${attach.error?.message??attach.signal??attach.status})`);return;}
- if(!mounted()){unavailable(`hdiutil did not mount the ${format} image at the test mountpoint`);return;}
+ assert.equal(attach.status,0,`${format} image mount unavailable: ${describeDiskImageFailure('hdiutil attach',attach)}`);
+ assert.ok(mounted(),`hdiutil did not mount the ${format} image at the test mountpoint: ${describeDiskImageFailure('hdiutil attach',attach)}`);
  if(required) diagnoseVolumeIdentity(t,format,mount);
  return {root,mount,
   detach() {
-   assert.equal(hdiutil('detach',mount).status,0,'detach the test volume');
-   assert.equal(mounted(),false,'the original volume is offline');
+   const detach=hdiutil('detach',mount);
+   assert.equal(detach.status,0,describeDiskImageFailure('hdiutil detach',detach));
+   assert.equal(mounted(),false,`the original volume should be offline: ${describeDiskImageFailure('hdiutil detach',detach)}`);
   },
   async reattach() {
    await mkdir(mount,{recursive:true});
-   assert.equal(hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image).status,0,'reattach the original test volume');
-   assert.equal(mounted(),true);
+   const attach=hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image);
+   assert.equal(attach.status,0,describeDiskImageFailure('hdiutil attach',attach));
+   assert.equal(mounted(),true,`the original volume should be mounted: ${describeDiskImageFailure('hdiutil attach',attach)}`);
   },
  };
 }

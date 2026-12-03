@@ -39,6 +39,19 @@ import {failProjectMountRead,mockProjectMountRead,mountProjectVolumeFixture,proj
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
 async function sourceFile(root:string,duration=0.2):Promise<string>{const file=path.join(root,'source.mp4');await run('ffmpeg',['-hide_banner','-loglevel','error','-n','-f','lavfi','-i',`color=c=blue:s=144x256:r=30:d=${duration}`,'-an','-c:v','libx264','-preset','ultrafast','-threads','1','-pix_fmt','yuv420p',file],{timeout:30000});return file;}
 
+// Temporary CI sample collection for the FAT32 fixture change.
+if (process.platform === 'darwin' && process.env.MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES === '1') {
+ test('unknown mount table on FAT32 retains accepted media fixture setup diagnostic', {timeout: 240_000}, async t => {
+  for (let round = 1; round <= 16; round++) {
+   for (const format of ['exFAT', 'FAT32'] as const) {
+    await t.test(`setup ${round} ${format}`, async sub => {
+     assert.ok(await mountProjectVolumeFixture(sub, format));
+    });
+   }
+  }
+ });
+}
+
 const largeOutputBytes = PRIVATE_STORAGE_BUFFER_BYTES + 1;
 
 function padOutput(file: string): void {
