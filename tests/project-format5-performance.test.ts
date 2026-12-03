@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
+import {fork, type ChildProcess} from 'node:child_process';
+import {once} from 'node:events';
+import {chmodSync, cpSync, mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir, cpus} from 'node:os';
 import path from 'node:path';
 import {performance} from 'node:perf_hooks';
+import {fileURLToPath} from 'node:url';
 import {createProjectStore, openProjectStore} from '../packages/business/src/project-file/store.ts';
 import type {ProjectStore} from '../packages/business/src/project-file/store.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {FORMAT5_LIMITS} from '../packages/contracts/src/project-format5.ts';
 import type {Format5Clip, Format5Timeline} from '../packages/contracts/src/project-format5.ts';
 import {
@@ -14,6 +18,8 @@ import {
 } from '../packages/business/src/project-file/format5-timeline.ts';
 import {TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-subtitle-profile.ts';
 import {checkPerformanceBudget} from './helpers/performance-budget.ts';
+import {format5PerformanceOpenOptions} from './helpers/format5-performance-open.ts';
+import {testEnv} from './helpers/test-env.ts';
 
 const at = '2026-01-01T00:00:00.000Z';
 const id = (number: number): string => `10000000-0000-4000-8000-${String(number).padStart(12, '0')}`;
@@ -108,15 +114,55 @@ function sample(store: ProjectStore, mode: Mode, committed: () => {milliseconds:
     unattributedMs: totalMs - attributedMs, codePathMs,
     changedRows: Number(store.db.prepare('SELECT total_changes() AS n').get()!.n) - changes, bytes};
 }
+const median = (values: readonly number[]): number => values.toSorted((left, right) => left - right)[Math.floor(values.length / 2)]!;
+
+async function prepareFirstOpens(root: string, t: test.TestContext): Promise<() => Promise<number>> {
+  const replicas = mkdtempSync(path.join(path.dirname(root), 'mioon-format5-first-open-'));
+  const children: {worker: ChildProcess; closed: Promise<void>}[] = [];
+  t.after(async () => {
+    for (const {worker} of children) if (worker.exitCode === null && worker.signalCode === null) worker.kill('SIGKILL');
+    await Promise.all(children.map(({closed}) => closed));
+    rmSync(replicas, {recursive: true, force: true});
+  });
+  const fixtures = modes.map((_, index) => path.join(replicas, String(index)));
+  for (const fixture of fixtures) {
+    cpSync(root, fixture, {recursive: true});
+    for (const directory of [fixture, ...Object.values(format5PerformanceOpenOptions(fixture).locate())]) chmodSync(directory, 0o700);
+  }
+  const runner = fileURLToPath(new URL('./helpers/format5-performance-open.ts', import.meta.url));
+  const {NODE_OPTIONS: _options, NODE_PATH: _path, ...env} = testEnv();
+  const readyTimeout = AbortSignal.timeout(30_000);
+  // Load modules concurrently. The children wait idle between samples.
+  await Promise.all(fixtures.map(async fixture => {
+    const worker = fork(runner, [fixture], {env, execArgv: [], stdio: ['ignore', 'ignore', 'inherit', 'ipc']});
+    const closed = new Promise<void>(resolve => worker.once('close', () => resolve()));
+    children.push({worker, closed});
+    const [message] = await once(worker, 'message', {signal: readyTimeout});
+    assert.equal(message, 'ready');
+  }));
+  let next = 0;
+  return async () => {
+    const {worker, closed} = children[next++]!;
+    const measured = once(worker, 'message', {signal: AbortSignal.timeout(30_000)});
+    worker.send('open');
+    const [elapsed] = await measured as [unknown];
+    await closed;
+    assert.equal(worker.exitCode, 0);
+    assert.ok(typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0);
+    return elapsed;
+  };
+}
+
 function distribution(values: readonly number[]) {
   const sorted = [...values].sort((left, right) => left - right);
   return {p50: round(sorted[Math.floor(sorted.length * .5)]!), p95: round(sorted[Math.ceil(sorted.length * .95) - 1]!), max: round(sorted.at(-1)!)};
 }
 
-for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing budget with ${total} clips`, t => {
+for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing budget with ${total} clips`, async t => {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-format5-performance-'));
-  const options = {projectId: id(1), projectFile: path.join(root, 'project.mioon'), targetFormat: 5 as const,
-    locate: () => ({localDir: path.join(root, 'records'), cacheDir: path.join(root, 'cache'), tempDir: path.join(root, 'temp')})};
+  const options = {
+    projectId: id(1), targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION, ...format5PerformanceOpenOptions(root),
+  } satisfies Parameters<typeof createProjectStore>[0];
   let store = createProjectStore(options);
   try {
     const timeline = fixture(total);
@@ -140,11 +186,20 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
         .run(timeline.id, options.projectId, id(7), 1, JSON.stringify(baseline));
     });
     store.close();
-    // Measure the persisted project's connection reopen. Fixture creation has
-    // already loaded the modules and initialized SQLite for this process.
-    const opening = performance.now();
-    store = openProjectStore(options);
-    const coldOpenMs = performance.now() - opening;
+    // Each child starts with its own persisted pair and empty process caches.
+    // Neither copying the fixture nor Node startup is in the opening interval.
+    const measureFirstOpen = await prepareFirstOpens(root, t);
+    // Measure five fresh connections to the same persisted fixture. The fixed
+    // median still gates sustained wall time, while an isolated runner stall
+    // remains visible in the samples. Leave the final connection for first edit.
+    const coldOpenSamplesMs: number[] = [];
+    for (let sampleIndex = 0; sampleIndex < 5; sampleIndex++) {
+      if (sampleIndex > 0) store.close();
+      const opening = performance.now();
+      store = openProjectStore(options);
+      coldOpenSamplesMs.push(performance.now() - opening);
+    }
+    const coldOpenMs = median(coldOpenSamplesMs);
     let committedMs = 0, commits = 0;
     const nativeExec = store.db.exec.bind(store.db);
     // Observe the exact owned connection without changing SQL or its order.
@@ -157,7 +212,11 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
     });
     const committed = () => ({milliseconds: committedMs, count: commits});
     const firstEdit = sample(store, 'single', committed), results = [];
+    const firstOpenSamplesMs: number[] = [];
     for (const mode of modes) {
+      // Separate first opens with the existing edit batches so one short
+      // runner stall cannot spill straight from one child into the next.
+      firstOpenSamplesMs.push(await measureFirstOpen());
       for (let iteration = 0; iteration < 5; iteration++) sample(store, mode, committed);
       const samples = Array.from({length: 30}, () => sample(store, mode, committed));
       const result = {mode, samples: samples.length,
@@ -170,16 +229,19 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
         changedRows: distribution(samples.map(sample => sample.changedRows)), timelineBytes: samples[0]!.bytes};
       results.push(result);
     }
+    const firstOpenMs = median(firstOpenSamplesMs);
     t.diagnostic(JSON.stringify({scope: 'kernel-timeline-native-rows-with-terminal-fence', platform: process.platform, arch: process.arch,
       cpu: cpus()[0]?.model, sqlite: store.db.prepare('SELECT sqlite_version() AS version').get()!.version,
       journal: store.db.prepare('PRAGMA project.journal_mode').get()!.journal_mode,
       synchronous: store.db.prepare('PRAGMA project.synchronous').get()!.synchronous,
       totalClips: total, mainClips: Math.min(total, FORMAT5_LIMITS.mainTrackClips), subtitleCues: timeline.subtitles!.cues.length,
-      coldOpenMs: round(coldOpenMs),
+      coldOpenMs: round(coldOpenMs), coldOpenSamplesMs: coldOpenSamplesMs.map(round),
+      firstOpenMs: round(firstOpenMs), firstOpenSamplesMs: firstOpenSamplesMs.map(round),
       firstEdit: Object.fromEntries(Object.entries(firstEdit).map(([key, value]) => [key, round(value)])), results,
       peakProcessRssMiB: round(process.resourceUsage().maxRSS / 1024)}));
     const linux = process.platform === 'linux', file = 'tests/project-format5-performance.test.ts', limit = (value: number) => linux ? value * 2 : value;
     checkPerformanceBudget({file, name: `cold open with ${total} clips`, actual: coldOpenMs, budget: limit(200), unit: 'ms'});
+    checkPerformanceBudget({file, name: `first project open with ${total} clips`, actual: firstOpenMs, budget: limit(200), unit: 'ms'});
     // Like the steady-state samples, the first edit reports native COMMIT
     // separately on shared Linux runners and gates end-to-end time on macOS.
     checkPerformanceBudget({file, name: `first edit with ${total} clips`,
