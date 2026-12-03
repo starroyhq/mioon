@@ -43,9 +43,9 @@ function linkDependencies(source: string): void {
   visit('apps/server');
 }
 
-export function prepareDowngradeRelease(root: string, exactTag?: 'v0.5.0' | 'v0.5.1') {
+export function prepareDowngradeRelease(root: string, releaseTag?: string) {
   // A release-ref build must exercise its predecessor even if HEAD is tagged.
-  const tag = exactTag ?? execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
+  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
     '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
   assert.match(tag, /^v\d+\.\d+\.\d+$/u);
   const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();

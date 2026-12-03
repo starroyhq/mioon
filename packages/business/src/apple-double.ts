@@ -17,7 +17,7 @@ export function hasAppleDouble(file: string): boolean {
   return process.platform === 'darwin' && stat(companionPath(file)) !== undefined;
 }
 
-/** Capture only at the exclusive creation boundary, after checking absence. */
+/** Capture a stable identity and byte digest. The caller establishes ownership. */
 export function captureAppleDouble(file: string): AppleDoubleProof | null {
   if (process.platform !== 'darwin') return null;
   const companion = companionPath(file);

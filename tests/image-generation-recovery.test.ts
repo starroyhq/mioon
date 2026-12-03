@@ -104,14 +104,19 @@ for (const format of ['exFAT', 'FAT32'] as const) test(`image companion conflict
   const projectFile = path.join(volume.mount, 'Film.mioon');
   const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
   const options = {projectFile, locate: () => ({localDir: path.join(volume.root, 'local'),
-    cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'temp')})};
+    cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'publication-temp')})};
   const app = path.join(volume.root, 'app'), request = inputFor(projectId);
   const bytes = await png();
   const metadata = {...await validatePng(bytes), isMock: true, providerRequestId: null, usage: null};
   const store = openServerTestStore(options, app);
   let visible = '', companion = '', edited!: Buffer, generated = 0;
   const services = createServices(store, new Map(), {env: {}, imageOptions: {
-    generate: async (_input, {beforeDispatch}) => {generated++;beforeDispatch?.();return {bytes, metadata};},
+    generate: async (_input, {beforeDispatch}) => {
+      generated++;
+      assert.ok(typeof beforeDispatch === 'function', 'Missing dispatch fence');
+      beforeDispatch();
+      return {bytes, metadata};
+    },
     fault(point) {
       if (point !== 'after_media_publication') return;
       companion = nativeAppleDoubleFixture(visible, 'external edit during image registration');

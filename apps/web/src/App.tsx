@@ -2294,7 +2294,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       const failure = error as {definitive?: boolean; status?: number; code?: unknown};
       const kind = !dispatched ? 'local' : failure.definitive === true && (failure.status as number) >= 400 && (failure.status as number) < 500 ? 'rejected' : 'unknown';
       editorInputs.current!.finishImport(nativeImport, kind === 'unknown'); nativeImport = null;
-      if (ownsSelection()) notify(importFeedback(batch, done, { kind, code: failure.code, reason: kind === 'unknown' ? '' : readableError(error) }), 'error');
+      if (ownsSelection()) notify(importFeedback(batch, done, { kind, code: failure?.code, reason: kind === 'unknown' ? '' : readableError(error) }), 'error');
     } finally {
       try { if (ownsSelection()) await refresh(projectId); }
       finally {

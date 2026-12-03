@@ -38,7 +38,7 @@ import {readOwnedTimelineAsset} from '../packages/business/src/timeline-sources.
 import {testEnv} from './helpers/test-env.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
-import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {failProjectMountRead,mockProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
@@ -341,8 +341,9 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
     assert.equal(row(await services.call('job.get',{jobId})).status,'failed');
     assert.deepEqual(await readFile(legacy.receiptFile),exhausted);
     assert.deepEqual(await readFile(legacy.stageFile),payload);
-    const freed=occupied[3]!;
+    const freed=occupied[3]!, later=occupied[7]!;
     await unlink(freed.file);
+    await unlink(later.file);
     assert.equal(row(await services.call('job.reconcile',{jobId})).status,'downloading');
     await worker.stop();worker=undefined;
     await services.drain();store.close();
@@ -357,9 +358,11 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
     assert.equal(receipt.attempt,4);
     assert.equal(receipt.proof.publicationId,originalProof.publicationId);
     assert.equal(path.join(projectDir,receipt.proof.relativePath),freed.file);
+    assert.deepEqual(receipt.abandoned.map(file=>path.join(projectDir,file)),occupied.filter(item=>item!==freed).map(item=>item.file));
     assert.deepEqual(await readFile(freed.file),payload);
+    assert.equal(existsSync(later.file),false);
     assert.equal(existsSync(legacy.stageFile),false);
-    for(const item of occupied.filter(item=>item!==freed)){
+    for(const item of occupied.filter(item=>item!==freed&&item!==later)){
      assert.deepEqual(await readFile(item.file),item.bytes);
      assert.equal(statSync(item.file,{bigint:true}).ino,item.ino);
     }
@@ -377,7 +380,7 @@ test('a video companion conflict is disclosed and retains both files on exFAT', 
  const source=await sourceFile(volume.root),payload=await readFile(source);
  const projectFile=path.join(volume.mount,'Film.mioon');createProjectFile(projectFile);
  const store=openServerTestStore({projectFile,locate:()=>({localDir:path.join(volume.root,'local'),cacheDir:path.join(volume.root,'cache'),
-  tempDir:path.join(volume.root,'temp')})},path.join(volume.root,'app'));
+  tempDir:path.join(volume.root,'publication-temp')})},path.join(volume.root,'app'));
  const calls={submit:0,poll:0,download:0,reconcile:0};
  const provider:Provider={id:'ark',capabilities:{models:['fixture'],inputModes:['text'],aspectRatios:['9:16'],durations:[4],configured:true,enabled:true,mock:false},
   submit:async()=>{calls.submit++;return{providerJobId:'synthetic-result'};},poll:async()=>{calls.poll++;return{status:'succeeded'};},reconcile:async()=>{calls.reconcile++;return null;},
@@ -425,7 +428,11 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
    localDir: path.join(volume.root, 'local'), cacheDir: path.join(volume.root, 'cache'),
    tempDir: path.join(volume.root, 'scratch'),
   })}, path.join(volume.root, 'app'));
-  const mountRead = failProjectMountRead(t);
+  let interruptedProbes = 0;
+  const mountRead = format === 'APFS' ? mockProjectMountRead(t, (_timeout, signal) => new Promise((_, reject) => {
+   assert.ok(signal);
+   signal.addEventListener('abort', () => {interruptedProbes++; reject(signal.reason);}, {once: true});
+  }), {hideStartupType: true}) : failProjectMountRead(t);
   const calls = {submit: 0, poll: 0, download: 0, image: 0};
   const provider: Provider = {
    id: 'ark',
@@ -554,13 +561,15 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {
     assert.equal(store.list('versions', projectId).length, 0);
     assert.equal(store.list('assets', projectId).length, 1);
     assert.deepEqual(stopped, ['generation', 'image']);
-    assert.equal(mountRead.calls, 1, 'the project reuses the result of the failed probe');
+    assert.equal(mountRead.calls, 1, 'the project shares the unresolved or failed probe');
+    assert.equal(interruptedProbes, 0);
     assert.deepEqual(calls, {submit: 1, poll: 1, download: 1, image: 1});
    } finally {clear();}
 
    services.saveJob(store.get('jobs', jobId) as JobRecord, {nextPollAt: 0});
    await services.drain();
    store.close();
+   assert.equal(interruptedProbes, format === 'APFS' ? 1 : 0);
    store = opened();
    services = assembly(new Map());
    worker = startWorker(store, services, new Map());
