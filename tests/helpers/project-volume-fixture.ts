@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import childProcess, {spawnSync} from 'node:child_process';
 import type {SpawnSyncReturns} from 'node:child_process';
 import {randomInt} from 'node:crypto';
-import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, unlinkSync, writeSync} from 'node:fs';
+import {closeSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import {mkdir,mkdtemp,realpath,rm} from 'node:fs/promises';
@@ -11,6 +11,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import path from 'node:path';
 import type {TestContext} from 'node:test';
 import {promisify} from 'node:util';
+import {gunzipSync} from 'node:zlib';
 import {inspectLocation} from '../../packages/business/src/media-reference/location.ts';
 import {testEnv} from './test-env.ts';
 
@@ -18,6 +19,7 @@ const commandTimeoutMs = 20_000;
 const stderrLimit = 2_048;
 const imageSizeMiB = 128;
 const sectorBytes = 512;
+const fat32Template = new URL('../fixtures/project-volumes/fat32-mbr-prefix.img.gz', import.meta.url);
 type DiskImageResult = SpawnSyncReturns<Buffer> & {elapsedMs: number};
 
 function runDiskImageCommand(file: string, args: string[], env: Record<string,string>): DiskImageResult {
@@ -38,17 +40,21 @@ export function describeDiskImageFailure(command: string, result: Pick<DiskImage
   `elapsed=${Math.round(result.elapsedMs)} ms${error}, stderr=${JSON.stringify(stderr)}${truncated?' (truncated)':''})`;
 }
 
-function formatFat32Image(image: string, env: Record<string,string>): DiskImageResult {
- // Format the private regular file before it is attached. This avoids
- // DiskImages having to attach and format a temporary block device.
- const sizeBytes = imageSizeMiB * 1024 * 1024;
+function copyFat32Image(image: string): void {
+ // The empty MBR image has a zero-filled tail. Only its formatted prefix
+ // is stored so every test can create an independent sparse copy.
+ const prefix = gunzipSync(readFileSync(fat32Template));
+ const firstPartitionLba = prefix.readUInt32LE(454);
+ const boot = firstPartitionLba * sectorBytes;
+ const backup = boot + prefix.readUInt16LE(boot + 50) * sectorBytes;
+ const serial = randomInt(1, 0xffffffff);
+ for (const sector of [boot, backup]) prefix.writeUInt32LE(serial, sector + 67);
  const fd = openSync(image, 'wx', 0o600);
- try {ftruncateSync(fd, sizeBytes);}
+ try {
+  writeFileSync(fd, prefix);
+  ftruncateSync(fd, imageSizeMiB * 1024 * 1024);
+ }
  finally {closeSync(fd);}
- return runDiskImageCommand('/sbin/newfs_msdos', [
-  '-F', '32', '-S', String(sectorBytes), '-s', String(sizeBytes / sectorBytes), '-o', '0',
-  '-v', 'MIOONTEST', '-I', String(randomInt(1, 0xffffffff)), image,
- ], env);
 }
 
 function diagnoseVolumeIdentity(t: TestContext, format: 'exFAT'|'FAT32', mount: string): void {
@@ -108,11 +114,12 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
   await rm(root,{recursive:true,force:true});
  });
  await Promise.all([mkdir(mount),mkdir(home),mkdir(temp)]);
- const create=format==='FAT32'
-  ?formatFat32Image(image,env)
-  :hdiutil('create','-size',`${imageSizeMiB}m`,'-fs','ExFAT','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
- const createCommand=format==='FAT32'?'newfs_msdos':'hdiutil create';
- assert.equal(create.status,0,`${format} image creation unavailable: ${describeDiskImageFailure(createCommand,create)}`);
+ if(format==='FAT32'){
+  copyFat32Image(image);
+ }else{
+  const create=hdiutil('create','-size',`${imageSizeMiB}m`,'-fs','ExFAT','-volname','MIOONTEST','-layout','MBRSPUD','-type','UDIF',image);
+  assert.equal(create.status,0,`${format} image creation unavailable: ${describeDiskImageFailure('hdiutil create',create)}`);
+ }
  const attach=hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image);
  assert.equal(attach.status,0,`${format} image mount unavailable: ${describeDiskImageFailure('hdiutil attach',attach)}`);
  assert.ok(mounted(),`hdiutil did not mount the ${format} image at the test mountpoint: ${describeDiskImageFailure('hdiutil attach',attach)}`);

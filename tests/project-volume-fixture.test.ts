@@ -26,7 +26,7 @@ test('disk image diagnostics distinguish timeouts from normal nonzero exits', ()
   assert.match(detail, /exit=none, signal=SIGTERM, elapsed=20002 ms, error="spawnSync hdiutil ETIMEDOUT", stderr=""/u);
 });
 
-test('a formatted FAT32 fixture mounts as msdos and preserves bytes across reattach', {
+test('a FAT32 template copy mounts as msdos and preserves bytes across reattach', {
   skip: process.platform !== 'darwin' ? 'Requires macOS disk image tools' : false,
 }, async t => {
   const volume = await mountProjectVolumeFixture(t, 'FAT32');
@@ -39,4 +39,10 @@ test('a formatted FAT32 fixture mounts as msdos and preserves bytes across reatt
   await volume.reattach();
   assert.equal((await inspectLocation(file)).fileSystem, 'msdos');
   assert.deepEqual(await readFile(file), bytes);
+  volume.detach();
+
+  const fresh = await mountProjectVolumeFixture(t, 'FAT32');
+  assert.ok(fresh);
+  assert.equal((await inspectLocation(fresh.mount)).fileSystem, 'msdos');
+  await assert.rejects(readFile(path.join(fresh.mount, 'test.bin')), {code: 'ENOENT'});
 });
