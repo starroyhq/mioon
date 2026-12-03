@@ -374,7 +374,7 @@ test('discardIntent clears only the retained intent with CAS, refuses execution 
   assert.equal(f.delivery.check(check()).status,'unavailable');
   const exportId=randomUUID();
   f.setGuards({readExportReceipt:()=>({exportId,exportStatus:'succeeded'})});
-  assert.deepEqual(f.delivery.check(check()),{status:'accepted',projectId:f.project.id,intentId:intent.intentId,exportId,exportStatus:'succeeded'});
+  assert.deepEqual(f.delivery.check(check()),{status:'accepted',projectId:f.project.id,intentId:intent.intentId,exportId,exportStatus:'succeeded',discarded:true});
   const next=f.delivery.prepare({...f.prepare(f.get() as OrdinaryDeliveryEnvelope),intentId:randomUUID()});assert.equal(next.intent!.outcome.status,'pending');assert.notEqual(next.intent!.intentId,intent.intentId);
   assert.equal(f.delivery.check(check()).status,'unavailable');
   assert.equal(f.calls.length,0);

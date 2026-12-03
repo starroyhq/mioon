@@ -58,10 +58,12 @@ test('a shared sample-export lock blocks admission without becoming a formal exp
  assert.equal(find(h.render({submitting:true,exportBusy:true}),'export-workflow').props['data-step'],3);assert.deepEqual(h.calls,[]);
 });
 test('reopened unresolved and completed exports use their own views without resubmitting',()=>{
- const h=harness({phase:'ready',pendingRecovery:'original request controls',pendingExport:true});let tree=h.render();assert.equal(find(tree,'export-workflow').props['data-step'],4);assert.deepEqual(h.calls,[]);find(tree,'export-workflow-tasks').props.onClick();assert.deepEqual(h.calls,['tasks']);
+ const h=harness({phase:'ready',pendingRecovery:'original request controls',pendingExport:true,onReexport:()=>h.calls.push('another')});let tree=h.render();assert.equal(find(tree,'export-workflow').props['data-step'],4);assert.deepEqual(h.calls,[]);find(tree,'export-workflow-tasks').props.onClick();assert.deepEqual(h.calls,['tasks']);
  tree=h.render({pendingExport:false,record:{id:'export-1',projectId:PROJECT,status:'succeeded',assetId:ASSET,url:`/media/${ASSET}`}});assert.equal(find(tree,'export-workflow').props['data-step'],5);assert.equal(find(tree,'export-workflow-download').props.href,mediaUrl(PROJECT,ASSET));assert.equal(find(tree,'export-workflow-result').props.hidden,false);
  assert.equal(find(h.render({downloadEnabled:false}),'export-workflow-download'),undefined,'held and candidate output cannot acquire a new download authority');
- assert.deepEqual(h.calls,['tasks']);
+ assert.equal(find(tree,'export-workflow-another').props.disabled,false);
+ find(tree,'export-workflow-another').props.onClick();
+ assert.deepEqual(h.calls,['tasks','another']);
 });
 
 test('held submission stays on confirmation until the matching export receipt arrives', () => {

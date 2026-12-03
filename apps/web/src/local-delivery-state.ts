@@ -321,11 +321,16 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
       try {
         const result = await transport.check({ ...authority(previous), projectId: previous.projectId, intentId });
         if (!isCurrent(token) || envelope !== previous || result.projectId !== previous.projectId || result.intentId !== intentId) return null;
-        // An empty GET or a new occupant can never prove the original
-        // outcome. The server must check the matching tombstone and receipt.
-        if (retained && uncertain.get(previous.projectId) === retained && previous.intent?.intentId !== intentId &&
-            previous.intentRevision > retained.expectedIntentRevision + 1 &&
-            (result.status === 'discarded' || result.status === 'accepted')) {
+        // Use the server's check of the exact tombstone and receipt. If the
+        // local GET is stale, reconcile the real slot before releasing the
+        // old fence. An absent or newer slot by itself is insufficient.
+        const discarded = result.status === 'discarded' || (result.status === 'accepted' && result.discarded === true);
+        if (discarded && previous.intent?.intentId === intentId) await load();
+        if (!isCurrent(token)) return null;
+        const current = envelope;
+        if (discarded && loaded && retained && current && current.workspaceScope === retained.workspaceScope &&
+            uncertain.get(previous.projectId) === retained && current.intent?.intentId !== intentId &&
+            current.intentRevision > retained.expectedIntentRevision + 1) {
           uncertain.delete(previous.projectId);
           emit({intentUncertain: false, intentFailure: null, intentError: '', intentErrorDisplay: undefined});
           schedule();

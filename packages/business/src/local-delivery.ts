@@ -272,7 +272,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
     if(!guards.readExportReceipt)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
     try{
       const saved=guards.readExportReceipt(row.intent.input);
-      if(saved)return {status:'accepted',projectId:args.projectId,intentId:args.intentId,...saved};
+      if(saved)return {status:'accepted',projectId:args.projectId,intentId:args.intentId,...saved,...(discarded?{discarded:true as const}:{})};
       // An accepted local outcome must have a receipt; otherwise the local row
       // and project database disagree and the query cannot be trusted.
       if(row.intent.outcome.status==='accepted')return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};

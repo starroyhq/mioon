@@ -3166,7 +3166,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       }
       if (result.status === 'accepted') {
         const token = localDeliveryRef.current!.controller.capture();
-        if (localDeliveryRef.current!.controller.getState().intent?.intentId === intentId) {
+        if (!result.discarded && localDeliveryRef.current!.controller.getState().intent?.intentId === intentId) {
           await localDeliveryRef.current!.controller.recover(token);
         }
         if (currentProject.current === projectId) {
@@ -3256,8 +3256,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
   const exportRecoveryView: PendingExportCheckView | null = unconfirmedPreparation ? null : retainedExportOutcome?.status === 'failed'
     ? {kind: 'retained_limit', limitIssue: retainedExportOutcome.details} : pendingExportCheck;
   // Opening export checks a retained intent exactly once. The read-only check
-  // never renders; only an accepted receipt is adopted through the original
-  // request replay, which cannot create a second export.
+  // never renders. If an accepted receipt still has a live intent, replay
+  // reconciles that slot. A discarded intent has no live slot to replay.
   useEffect(() => {
     const state = localDeliveryRef.current?.state, intent = state?.intent;
     if (!showDelivery) { pendingExportCheckFlight.current = null; setPendingExportCheck(null); return; }

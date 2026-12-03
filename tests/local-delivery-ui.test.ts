@@ -331,12 +331,14 @@ test('loss of execute response survives a peer clearing the accepted intent', as
   const original = f.state().retainedPreparation;
   assert.ok(original);
   f.write({...empty(), intentRevision: 3});
-  await f.controller.load();
+  assert.equal(f.state().intent?.intentId, original.intentId, 'the browser has not read the peer discard yet');
   assert.equal(f.state().pending, true);
-  f.overrides.check = () => ({status:'accepted',projectId,intentId:original.intentId,exportId:id(15),exportStatus:'succeeded'});
+  f.overrides.check = () => ({status:'accepted',projectId,intentId:original.intentId,exportId:id(15),exportStatus:'succeeded',discarded:true});
   assert.equal((await f.controller.checkIntent())?.status, 'accepted');
   assert.equal(f.state().pending, false);
-  assert.deepEqual(f.calls.map(c => c.method), ['get','prepare','execute','get','check']);
+  assert.equal(f.state().intent, null);
+  assert.equal(f.controller.canPrepare(), true);
+  assert.deepEqual(f.calls.map(c => c.method), ['get','prepare','execute','check','get']);
 });
 
 test('a prepared intent with a different locale cannot authorize export dispatch', async t => {
