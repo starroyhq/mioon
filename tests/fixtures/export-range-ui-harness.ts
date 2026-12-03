@@ -9,6 +9,7 @@ import * as samplePeakContract from '@mioon/contracts/export-sample-peak';
 import * as loudnessContract from '@mioon/contracts/export-loudness';
 import * as contracts from '@mioon/contracts';
 import * as projectFile from '../../packages/contracts/src/project-file.ts';
+import * as projectFormatCapabilities from '../../packages/contracts/src/project-format-capabilities.ts';
 import * as timelineOutputGeometry from '../../packages/contracts/src/timeline-output-geometry.ts';
 import {mediaUrl} from '../../apps/web/src/api.ts';
 import {DEFAULT_UI_PREFERENCES} from '../../packages/contracts/src/ui-preferences.ts';
@@ -42,6 +43,7 @@ export function component(file: string): {default: UiComponent; [key: string]: u
       if (key === '@mioon/contracts/export-loudness') return loudnessContract;
       if (key === '@mioon/contracts') return contracts;
       if (key.endsWith('/packages/contracts/src/project-file.ts')) return projectFile;
+      if (key === '../../../packages/contracts/src/project-format-capabilities.ts') return projectFormatCapabilities;
       if (key === '../../../packages/contracts/src/timeline-limits.ts') return timelineLimits;
       if (key === '../../../packages/contracts/src/timeline-output-geometry.ts') return timelineOutputGeometry;
       if (key === './api.js' || key === './api.ts') return { statusText: String, mediaUrl };
