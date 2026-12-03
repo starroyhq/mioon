@@ -533,10 +533,12 @@ function localizedError(displayMessage: AppMessage | null | undefined): Error & 
   return Object.assign(new Error(renderCoreMessage('zh-Hans', message)), { displayMessage: message });
 }
 function readableError(error: unknown): AppMessage {
-  const limit = timelineRenderLimitMessage(error);
-  if (limit) return limit;
   const failure = error as {displayMessage?: unknown; code?: unknown} | null | undefined;
   if (failure?.displayMessage) return failure.displayMessage as AppMessage;
+  if (failure?.code === 'TIMELINE_LIMIT') {
+    const limit = timelineRenderLimitMessage(error);
+    if (limit) return limit;
+  }
   if (failure?.code === 'CONFLICT' || failure?.code === 'REVISION_CONFLICT') return msg('shell.error.conflict');
   if (['CLIP_OVERLAP', 'TIMELINE_OVERLAP', 'OVERLAP'].includes(failure?.code as string)) return msg('shell.error.overlap');
   if (failure?.code === 'UNAUTHORIZED') return msg('shell.error.unauthorized');
