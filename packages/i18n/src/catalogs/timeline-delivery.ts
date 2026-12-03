@@ -2735,6 +2735,48 @@ export const timelineDeliveryMessages = {
     "en": "Checks did not complete",
     "ja": "チェックが完了しませんでした"
   },
+  "export.limit.durationFrames": {
+    "zh-Hans": "时间线时长为 {actual} 帧，渲染上限为 {maximum} 帧。",
+    "zh-Hant": "時間軸長度為 {actual} 格，算繪上限為 {maximum} 格。",
+    "en": "The timeline has {actual} frames. Rendering supports up to {maximum}.",
+    "ja": "タイムラインは {actual} フレームです。レンダリングの上限は {maximum} フレームです。"
+  },
+  "export.limit.clips": {
+    "zh-Hans": "时间线有 {actual} 个片段，渲染上限为 {maximum} 个。",
+    "zh-Hant": "時間軸有 {actual} 個片段，算繪上限為 {maximum} 個。",
+    "en": "The timeline has {actual} clips. Rendering supports up to {maximum}.",
+    "ja": "タイムラインには {actual} 個のクリップがあります。レンダリングの上限は {maximum} 個です。"
+  },
+  "export.limit.assets": {
+    "zh-Hans": "时间线使用了 {actual} 个素材，渲染上限为 {maximum} 个。",
+    "zh-Hant": "時間軸使用了 {actual} 個素材，算繪上限為 {maximum} 個。",
+    "en": "The timeline uses {actual} assets. Rendering supports up to {maximum}.",
+    "ja": "タイムラインは {actual} 個の素材を使用しています。レンダリングの上限は {maximum} 個です。"
+  },
+  "export.limit.subtitleCues": {
+    "zh-Hans": "时间线有 {actual} 条字幕，渲染上限为 {maximum} 条。",
+    "zh-Hant": "時間軸有 {actual} 條字幕，算繪上限為 {maximum} 條。",
+    "en": "The timeline has {actual} subtitle cues. Rendering supports up to {maximum}.",
+    "ja": "タイムラインには {actual} 件の字幕があります。レンダリングの上限は {maximum} 件です。"
+  },
+  "export.limit.timelineBytes": {
+    "zh-Hans": "时间线数据为 {actual} 字节，渲染上限为 {maximum} 字节。",
+    "zh-Hant": "時間軸資料為 {actual} 位元組，算繪上限為 {maximum} 位元組。",
+    "en": "Timeline data is {actual} bytes. Rendering supports up to {maximum} bytes.",
+    "ja": "タイムラインのデータは {actual} バイトです。レンダリングの上限は {maximum} バイトです。"
+  },
+  "export.limit.snapshotBytes": {
+    "zh-Hans": "渲染数据为 {actual} 字节，上限为 {maximum} 字节。",
+    "zh-Hant": "算繪資料為 {actual} 位元組，上限為 {maximum} 位元組。",
+    "en": "Render data is {actual} bytes. The limit is {maximum} bytes.",
+    "ja": "レンダリングのデータは {actual} バイトです。上限は {maximum} バイトです。"
+  },
+  "export.limit.recordBytes": {
+    "zh-Hans": "渲染记录为 {actual} 字节，上限为 {maximum} 字节。",
+    "zh-Hant": "算繪記錄為 {actual} 位元組，上限為 {maximum} 位元組。",
+    "en": "The render record is {actual} bytes. The limit is {maximum} bytes.",
+    "ja": "レンダリングの記録は {actual} バイトです。上限は {maximum} バイトです。"
+  },
   "export.preflight.issue.unknownError": {
     "zh-Hans": "素材或时间线检查未通过，请核对源素材与编排",
     "zh-Hant": "素材或時間軸檢查未通過，請核對來源素材與編排",

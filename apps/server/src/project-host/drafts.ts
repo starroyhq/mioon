@@ -1,5 +1,7 @@
 import {AppError, hasRequestNotAppliedProof, publicValue, schemas} from '@mioon/contracts';
-import {isTimelineMutationResponseFor} from '@mioon/business/timeline-record-format';
+import {isTimelineMutationResponseFor,timelineRecordFormatOf} from '@mioon/business/timeline-record-format';
+import {freezeFormat5RenderSnapshot} from '../../../../packages/business/src/format5-timeline-render.ts';
+import {FORMAT5_TIMELINE_FORMAT} from '../../../../packages/contracts/src/timeline-replacement.ts';
 import {createLocalDrafts, LocalDraftError, safeLocalDraftError} from '@mioon/business/local-drafts';
 import {createLocalDelivery, LocalDeliveryError, safeLocalDeliveryError} from '@mioon/business/local-delivery';
 import {createLocalShotText, LocalShotTextError, safeLocalShotTextError} from '@mioon/business/local-shot-text';
@@ -64,6 +66,15 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
       readClipAsset: (projectId, value) => createTimelineRecoveryBoundary(store.db, {projectId}).clipSource(value)}});
     const delivery = createLocalDelivery({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read({sourceSemantics: false}),
+      assertRenderAdmission: input => {
+        if (timelineRecordFormatOf(store.db) !== FORMAT5_TIMELINE_FORMAT) return;
+        try {freezeFormat5RenderSnapshot(store, input, {assertRenderLimits: true});}
+        catch (error) {
+          // These existing input/source refusals belong to the later business call.
+          if (!(error instanceof AppError) || !['EMPTY_TIMELINE', 'EXPORT_BLOCKED', 'REVISION_CONFLICT',
+            'EXPORT_RANGE_BOUNDS', 'TIMELINE_SOURCE_UNAVAILABLE'].includes(error.code)) throw error;
+        }
+      },
       isRenderInput: value => schemas['timeline.render'].safeParse(value).success,
       isRenderResponse: (input, value) => isTimelineMutationResponseFor(store.db, 'timeline.render', input, value),
       isNotApplied: (input, error) => {

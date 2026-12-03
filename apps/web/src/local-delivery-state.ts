@@ -8,6 +8,7 @@ import { createLocalDeliveryClient, LocalDeliveryRequestError, localDeliveryFail
 import type { LocalDeliveryClient, LocalDeliveryFailure } from './local-delivery-client.ts';
 import type { EditorCloseOwnerSnapshot } from './editor-window-close.ts';
 import { readEditorRetentionIdentity } from './editor-window-close.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
 
 export interface LocalDeliveryContext {
   scope: string; projectId: string | null; timelineId: string | null; timelineRevision: number | null;
@@ -77,7 +78,7 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     emit({ phase: 'error', autosavePaused: true, draftRetry: retry, draftFailure: state.draftFailure?.kind === 'unknown' ? state.draftFailure : observed, draftError: message(error), draftErrorDisplay: recoveryErrorMessage(error) });
   }
   function intentFailure(error: unknown, unknown = false) {
-    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: recoveryErrorMessage(error), intentUncertain: unknown });
+    emit({ intentPhase: 'error', intentFailure: localDeliveryFailure(error), intentError: message(error), intentErrorDisplay: timelineRenderLimitMessage(error) ?? recoveryErrorMessage(error), intentUncertain: unknown });
   }
   function validateEnvelope(value: LocalDeliveryEnvelope, projectId: string): LocalDeliverySupported {
     const parsed = schemas.envelope.safeParse(value);

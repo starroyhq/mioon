@@ -109,7 +109,7 @@ export default function TimelineExportPreflight({ contentChoice = null, preview,
       {report&&<div className="export-check-row"><Icon name={report.checks.checkedAssets===report.checks.totalAssets?'check':'info'} size={15}/><strong>{t('redesign.export.assetCheckCount',{checked:report.checks.checkedAssets,total:report.checks.totalAssets})}</strong></div>}
       {dirty && <p className="export-preflight-draft" data-testid="preflight-unsaved">{t('export.preflight.unsaved')}</p>}
       <div className={`export-preflight-status is-${phase}`} role="status" aria-live="polite"><span>{phase === 'checking' && <span className="spinner" />}{t(`export.preflight.phase.${phase}` as MessageKey)}</span>{report && report.timelineRevision != null && <small>{t('export.preflight.snapshotRevision', { label: t(oldReport ? 'export.preflight.last' : 'export.preflight.snapshot'), revision: report.timelineRevision as string | number })}</small>}</div>
-      {state?.error && <p className="notice error" role="alert">{preflightErrorMessage({ code: state.errorCode }, locale)}</p>}
+      {state?.error && <p className="notice error" role="alert">{preflightErrorMessage({ code: state.errorCode, details: state.limitIssue }, locale)}</p>}
       {Array.isArray(timeline?.clips) && timeline.clips.length === 0 && <p className="notice warning" data-testid="preflight-empty-timeline">{t('export.preflight.empty')}</p>}
       {phase === 'stale' && <p className="notice warning">{t('export.preflight.stale')}</p>}
       {report && <div className={oldReport ? 'export-preflight-report is-old' : 'export-preflight-report'} data-testid="preflight-report">

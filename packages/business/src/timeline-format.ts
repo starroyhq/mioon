@@ -1,6 +1,7 @@
 import {TIMELINE_HISTORY_OPERATIONS} from './timeline-history-operations.ts';
 import {timelineRenderDeliveryFields} from '@mioon/contracts/timeline-delivery';
 import {AppError,timelineOutputPreset,DEFAULT_TIMELINE_OUTPUT_PRESET,isTimelineRecord,isTimelineRenderRecord,isEditTask,hasRequestNotAppliedProof,TIMELINE_RESPONSE_BYTES,TIMELINE_RENDER_RESPONSE_BYTES} from '@mioon/contracts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {createTimelineRecoveryBoundary,readTimelineReceipt,invalidTimeline,restoreTimelineEditableSnapshot,projectVersionRestoreBefore} from './timeline-recovery.ts';
 import {TIMELINE_RECEIPT_PROJECT_EXPRESSION} from './timeline-receipt-project.ts';
 import {readWrappedTimelineReceipt} from './timeline-retained-receipts.ts';
@@ -112,7 +113,8 @@ export function readTimelineFormatState(db: DatabaseSync,input: TimelineRecovery
    createTimelineRecoveryBoundary(db,saved as TimelineRecoveryInput).replay('timeline.format.set',receipt.response as string);
   }else{
    if(response.mode==='timeline'){
-    if(!isTimelineRenderRecord(response,{projectId:input.projectId,requestId:receipt.requestId,expectedRevision:response.timelineRevision,purpose:response.purpose,...timelineRenderDeliveryFields(response.snapshot)}))invalidTimeline();
+    const renderInput={projectId:input.projectId,requestId:receipt.requestId,expectedRevision:response.timelineRevision,purpose:response.purpose,...timelineRenderDeliveryFields(response.snapshot)};
+    if(!isTimelineRenderRecord(response,renderInput)&&!retainedFormat5RenderLimit(db,response,{input:renderInput}))invalidTimeline();
     if(!timeline||response.snapshot.timeline.id!==timeline.id||response.snapshot.timeline.revision>timeline.revision)invalidTimeline();
     boundary.sources(response.snapshot.timeline as TimelineRecord);
    }else{
@@ -131,7 +133,9 @@ export function readTimelineFormatState(db: DatabaseSync,input: TimelineRecovery
   const value=parse(row.data);
   if(!uuid(row.id)||row.id!==value.id||row.projectId!==input.projectId||value.projectId!==input.projectId)invalidTimeline();
   if(value.mode==='timeline'){
-   if(!isTimelineRenderRecord(value,{projectId:input.projectId,requestId:value.requestId,expectedRevision:value.timelineRevision,purpose:value.purpose,...(timelineRenderDeliveryFields(value.snapshot as never) as object)})||!timeline||value.snapshot.timeline.id!==timeline.id||value.snapshot.timeline.revision>timeline.revision)invalidTimeline();
+   const renderInput={projectId:input.projectId,requestId:value.requestId,expectedRevision:value.timelineRevision,purpose:value.purpose,...timelineRenderDeliveryFields(value.snapshot)};
+   if((!isTimelineRenderRecord(value,renderInput)&&!retainedFormat5RenderLimit(db,value,{input:renderInput}))||
+      !timeline||value.snapshot.timeline.id!==timeline.id||value.snapshot.timeline.revision>timeline.revision)invalidTimeline();
    boundary.sources(value.snapshot.timeline as TimelineRecord);if(value.assetId!==null)boundary.asset(value.assetId as string);exportHistory=true;
   }else if(Object.hasOwn(value,'mode')||!Array.isArray(value.snapshot)||!Array.isArray(value.orderedVersionIds))invalidTimeline();
  }

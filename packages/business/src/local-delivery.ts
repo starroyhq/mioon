@@ -5,6 +5,7 @@ import type {LocalDeliveryRenderInput,LocalDeliveryDraftValue,LocalDeliverySlot,
 import {outputLocaleSchema,type OutputLocale} from '../../contracts/src/output-locale.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {createLocalDraftRepository, LocalDraftRepositoryError} from './local-draft-repository.ts';
+import {AppError} from '../../contracts/src/app-error.ts';
 
 export const LOCAL_DELIVERY_FILENAME='local-delivery-v1.json';
 const messages={
@@ -26,7 +27,9 @@ export class LocalDeliveryError extends Error{
   constructor(code:ErrorCode){super(messages[code][1]);this.code=code;this.status=messages[code][0];}
 }
 function fail(code:ErrorCode):never{throw new LocalDeliveryError(code);}
-export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode;message:string}{
+const timelineLimit=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='TIMELINE_LIMIT'&&error.status===409;
+export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode|'TIMELINE_LIMIT';message:string;details?:unknown}{
+  if(timelineLimit(error))return {status:error.status,code:'TIMELINE_LIMIT',message:error.message,details:error.details};
   const safe=error instanceof LocalDeliveryError?error:new LocalDeliveryError('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');
   return {status:safe.status,code:safe.code,message:safe.message};
 }
@@ -59,6 +62,7 @@ function parse<T>(schema:{safeParse(input:unknown):{success:true;data:T}|{succes
 }
 export interface LocalDeliveryGuards{
   ownsLock():boolean;
+  assertRenderAdmission?(input:LocalDeliveryRenderInput):void;
   /** Existing bounded ownership reader, never timeline.get's initializing path. */
   readTimeline(projectId:string):unknown;
   /** Original hash checked, ownership-validated shared receipt, publicValue only. */
@@ -91,7 +95,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
   const flights=new Map<string,{intentId:string;revision:number;promise:Promise<LocalDeliveryExecution>}>();
   const readDigests=new WeakMap<LocalDeliveryDisk,string>(),uncertain=new Map<string,string>();
   let draining=false,drainPromise:Promise<void>|undefined;
-  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError)throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
+  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
   function owned():void{if(signal?.aborted)fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');if(guards.ownsLock()!==true)fail('LOCAL_DELIVERY_OWNER_REQUIRED');}
   function active():boolean{owned();return true;}
   function identity():string{return repository.scope();}
@@ -240,7 +244,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
         uncertain.delete(args.projectId);return {envelope:response(next),response:outcome.status==='accepted'?clone(result):null};
       }
       return {envelope:response(latest.row),response:null};
-    }catch(error){if(error instanceof LocalDeliveryError)throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}
+    }catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}
   }
   /** Strict read-only lookup for one retained intent. It does not render, write
    * the companion, update the project database or change the workspace lock. */
@@ -256,7 +260,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
       // and project database disagree and the query cannot be trusted.
       if(row.intent.outcome.status==='accepted')return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
       return {status:'not_executed',projectId:args.projectId,intentId:args.intentId};
-    }catch{return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};}
+    }catch(error){if(timelineLimit(error))throw error;return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};}
   }
   /** Clear one intent by CAS revision. This writes only the local delivery
    * companion slot; it never touches the draft, receipts, exports or files. */
@@ -327,6 +331,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
       if(disk.entries.some(item=>item.intent&&(item.intent.intentId===args.intentId||item.intent.input.requestId===args.input.requestId)))fail('LOCAL_DELIVERY_CONFLICT');
       if(target(intent,current)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');
       if(args.draft&&(!row.draft||row.draftRevision!==args.draft.revision||row.draft.draftId!==args.draft.draftId||row.draft.timelineId!==args.timelineId||row.draft.baseRevision!==args.baseRevision||!same(row.draft.raw,args.draft.raw)))fail('LOCAL_DELIVERY_CONFLICT');
+      guards.assertRenderAdmission?.(args.input);
       const savedIntent:StoredIntent={...intent,createdAt:new Date().toISOString(),outcome:{status:'pending'}};
       const next:LocalDeliverySlot={...row,intentRevision:row.intentRevision+1,intent:savedIntent};
       // Persist the language with the intent, using a separate receipt so the

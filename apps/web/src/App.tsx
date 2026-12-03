@@ -63,6 +63,7 @@ import VersionComparison from './VersionComparison.tsx';
 import { comparisonCurrent } from './version-comparison-state.ts';
 import { WorkspaceVisibilityProvider } from './workspace-visibility.tsx';
 import { preflightErrorMessage, preflightIssueMessage } from './export-preflight-state.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
 import ExportPreview from './ExportPreview.tsx';
 import { isExportPreviewRange, suggestedExportPreviewRange, exportPreviewContextKey, exportPreviewResult } from './export-preview-state.ts';
 import { markSettingsClick, type SettingsClick } from './settings-diagnostics.ts';
@@ -532,6 +533,8 @@ function localizedError(displayMessage: AppMessage | null | undefined): Error & 
   return Object.assign(new Error(renderCoreMessage('zh-Hans', message)), { displayMessage: message });
 }
 function readableError(error: unknown): AppMessage {
+  const limit = timelineRenderLimitMessage(error);
+  if (limit) return limit;
   const failure = error as {displayMessage?: unknown; code?: unknown} | null | undefined;
   if (failure?.displayMessage) return failure.displayMessage as AppMessage;
   if (failure?.code === 'CONFLICT' || failure?.code === 'REVISION_CONFLICT') return msg('shell.error.conflict');

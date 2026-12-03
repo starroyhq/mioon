@@ -1,16 +1,19 @@
 import { createLocalDeliverySchemas, LOCAL_DELIVERY_LIMITS } from '@mioon/contracts/local-delivery';
 import type { LocalDeliveryDraftPut, LocalDeliveryDraftDelete, LocalDeliveryPrepare, LocalDeliveryExecute, LocalDeliveryEnvelope, LocalDeliveryExecution, LocalDeliveryCheck, LocalDeliveryCheckResult, LocalDeliveryDiscardIntent } from '@mioon/contracts/local-delivery';
 import { projectApiPath } from '../../../packages/contracts/src/project-file.ts';
+import { readTimelineLimitIssue, type TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
 
 export type LocalDeliveryFailureKind = 'refused' | 'conflict' | 'unknown';
 export interface LocalDeliveryFailure { code: string; status: number | null; kind: LocalDeliveryFailureKind }
-const refusals: Readonly<Record<string, number>> = Object.freeze({ LOCAL_DELIVERY_LOCAL_VALIDATION: 400, LOCAL_DELIVERY_LOCAL_RETRY_LIMIT: 400, LOCAL_DELIVERY_VALIDATION: 400, LOCAL_DELIVERY_OWNER_REQUIRED: 403, LOCAL_DELIVERY_NOT_FOUND: 404, LOCAL_DELIVERY_LIMIT: 413, LOCAL_DELIVERY_CAPACITY: 507 });
+const refusals: Readonly<Record<string, number>> = Object.freeze({ LOCAL_DELIVERY_LOCAL_VALIDATION: 400, LOCAL_DELIVERY_LOCAL_RETRY_LIMIT: 400, LOCAL_DELIVERY_VALIDATION: 400, LOCAL_DELIVERY_OWNER_REQUIRED: 403, LOCAL_DELIVERY_NOT_FOUND: 404, LOCAL_DELIVERY_LIMIT: 413, LOCAL_DELIVERY_CAPACITY: 507, TIMELINE_LIMIT: 409 });
 const conflicts: Readonly<Record<string, number>> = Object.freeze({ LOCAL_DELIVERY_CONFLICT: 409, LOCAL_DELIVERY_STALE_INSTANCE: 409, LOCAL_DELIVERY_SCOPE_MISMATCH: 409 });
 export class LocalDeliveryRequestError extends Error {
   readonly code: string; readonly status: number | null; readonly kind: LocalDeliveryFailureKind;
-  constructor(message: string, code = 'LOCAL_DELIVERY_RESPONSE_UNKNOWN', status: number | null = null) {
+  declare readonly details?: TimelineLimitIssue;
+  constructor(message: string, code = 'LOCAL_DELIVERY_RESPONSE_UNKNOWN', status: number | null = null, details?: TimelineLimitIssue) {
     super(message); this.name = 'LocalDeliveryRequestError'; this.code = code; this.status = status;
     this.kind = refusals[code] === status ? 'refused' : conflicts[code] === status ? 'conflict' : 'unknown';
+    if (details) this.details = details;
   }
 }
 export function localDeliveryFailure(error: unknown): LocalDeliveryFailure {
@@ -87,11 +90,13 @@ export function createLocalDeliveryClient({ isRenderInput, fetcher = (...args) =
       const error = body.error;
       if (response.ok || !object(error) || Object.keys(error).length !== 4 || !['code', 'message', 'details', 'retryable'].every(key => Object.hasOwn(error, key)) ||
           typeof error.code !== 'string' || !/^[A-Z][A-Z0-9_]{0,99}$/.test(error.code) || typeof error.message !== 'string' || error.message.length < 1 || error.message.length > 1000 ||
-          !object(error.details) || Object.keys(error.details).length !== 0 || error.retryable !== false) throw localDeliveryProtocolError();
+          !object(error.details) || error.retryable !== false) throw localDeliveryProtocolError();
+      const limit = error.code === 'TIMELINE_LIMIT' && response.status === 409 ? readTimelineLimitIssue(error.details) : null;
+      if (!limit && (error.code === 'TIMELINE_LIMIT' || Object.keys(error.details).length !== 0)) throw localDeliveryProtocolError();
       // These refusal codes are issued only before this client sends a PUT.
       // A wire response cannot claim that local no-request evidence.
       if (error.code === 'LOCAL_DELIVERY_LOCAL_VALIDATION' || error.code === 'LOCAL_DELIVERY_LOCAL_RETRY_LIMIT') throw localDeliveryProtocolError();
-      throw new LocalDeliveryRequestError(error.message, error.code, response.status);
+      throw new LocalDeliveryRequestError(error.message, error.code, response.status, limit ?? undefined);
     }
     if (response.status !== 200 || !Object.hasOwn(body, 'data')) throw localDeliveryProtocolError();
     return body.data;

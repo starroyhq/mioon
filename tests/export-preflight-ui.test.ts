@@ -71,6 +71,23 @@ test('explicit check reads only saved project/revision; report is not an export 
   assert.equal('applied' in state, false); assert.equal('requestId' in f.calls[0].input, false);
 });
 
+test('the render limit blocks confirmation and shows the checked dimension and both numbers', async () => {
+  const f = fixture(), old = (await f.ready()).binding;
+  const waiting = f.controller.check();
+  const details = {limit: 'durationFrames', actual: 18_001, maximum: 18_000};
+  const failure = Object.assign(new Error('Untrusted raw server output'), {code: 'TIMELINE_LIMIT', details});
+  f.reads.at(-1)!.reject(failure);
+  await waiting;
+  assert.equal(f.state().phase, 'blocked');
+  assert.equal(f.state().binding, null);
+  assert.equal(f.state().uncheckedIntent, null);
+  assert.equal(f.controller.takeExportBinding(old), null);
+  assert.deepEqual(f.state().limitIssue, details);
+  assert.match(preflightErrorMessage(failure), /时间线时长.*18001.*18000/u);
+  assert.match(preflightErrorMessage(failure, 'en'), /18001 frames.*18000/u);
+  assert.doesNotMatch(preflightErrorMessage({...failure, details: {...details, maximum: 100}}), /18001/u);
+});
+
 test('newer check invalidates old report immediately and fences late success, error and old confirmation', async () => {
   const f = fixture(), old = (await f.ready()).binding;
   const first = f.controller.check(), firstRead = f.reads.at(-1)!, firstSignal = f.calls.at(-1)!.options.signal;
