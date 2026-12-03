@@ -120,7 +120,7 @@ test('released format 3, 4 and 5 timeline rows still open and replay with exact 
  const {createServices:releaseServices}=await release.load('packages/business/src/services.ts') as {createServices:typeof createServices};
  const {ensureProjectRow:initializeReleased}=await release.load('apps/server/src/project-host/project-initialization.ts') as {ensureProjectRow:typeof ensureProjectRow};
  const bytes=png({width:16,height:16,rgba:false,pixel:()=>[255,0,0]});
- for(const format of [PROJECT_FILE_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION])await t.test(`format ${format}`,async()=>{
+ for(const format of [PROJECT_FILE_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION] as const)await t.test(`format ${format}`,async()=>{
   const projectRoot=path.join(root,`format-${format}`);
   await mkdir(projectRoot,{mode:0o700});
   const prior=openReleased(projectRoot,format),projectId=prior.projectId;
