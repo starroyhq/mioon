@@ -1,7 +1,7 @@
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {constants} from 'node:os';
-import {constants as fsConstants} from 'node:fs';
+import {constants as fsConstants,lstatSync,realpathSync} from 'node:fs';
 import type {Stats} from 'node:fs';
 import {createRequire} from 'node:module';
 import {access, readFile, realpath, readdir, stat, lstat} from 'node:fs/promises';
@@ -15,7 +15,7 @@ import {mediaEnvironment} from '../../packages/business/src/media-environment.ts
 import {run as runMedia} from '../../packages/business/src/media-runtime.ts';
 
 export type ToolingCommand = 'doctor' | 'build' | 'test' | 'typecheck';
-export type TestSuite = 'portable' | 'full' | 'full-darwin' | 'macos-desktop' | 'macos-media';
+export type TestSuite = 'portable' | 'full' | 'full-darwin' | 'macos-desktop' | 'macos-media' | 'macos-focus';
 export interface ParsedArguments {
   readonly command: ToolingCommand;
   channel: DesktopChannel;
@@ -102,18 +102,14 @@ export const PORTABLE_TEST_FILES: readonly string[] = Object.freeze([
   'desktop-build-metadata.test.ts', 'local-tooling.test.ts',
   'typecheck-contract.test.ts', 'typecheck-tooling.test.ts',
 ]);
-// The macOS per-PR desktop group runs in its own dedicated job (see
-// .github/workflows/checks.yml). It is an explicit reviewed manifest of
-// desktop, update, packaging, project-file, window and appearance test files;
-// the complete macOS catalog stays on the nightly full-darwin lane. Windows
-// specific tests are not part of this group, and neither is the media probe test
-// that needs a complete FFmpeg toolchain (nightly full-darwin covers it).
+// The desktop group complements the portable and CI helper steps on the same
+// runner. The nightly full-darwin lane still discovers the whole catalog.
 export const MACOS_DESKTOP_TEST_FILES: readonly string[] = Object.freeze([
-  'actions-apple-keychain.test.ts', 'actions-desktop-helpers.test.ts', 'actions-ffmpeg-install.test.ts',
-  'actions-ffmpeg-toolchain.test.ts', 'actions-mac-update-feed.test.ts', 'actions-release.test.ts', 'actions-test-shards.test.ts',
-  'agent-protocol.test.ts', 'clip-actions-menu-ui.test.ts', 'desktop-agent-recovery-copy.test.ts', 'desktop-agent-secrets.test.ts',
+  'actions-apple-keychain.test.ts',
+  'actions-mac-update-feed.test.ts',
+  'clip-actions-menu-ui.test.ts', 'desktop-agent-recovery-copy.test.ts', 'desktop-agent-secrets.test.ts',
   'desktop-appearance-cache.test.ts', 'desktop-application-menu.test.ts', 'desktop-archive-member.test.ts', 'desktop-asset-relink.test.ts',
-  'desktop-async-secrets.test.ts', 'desktop-backend-lease.test.ts', 'desktop-build-metadata.test.ts',
+  'desktop-async-secrets.test.ts', 'desktop-backend-lease.test.ts',
   'desktop-cli-install.test.ts', 'desktop-cli-launcher.test.ts', 'desktop-custom-image-secrets.test.ts',
   'desktop-editor-lease-revoked.test.ts', 'desktop-exit-backend.test.ts', 'desktop-exit-diagnostics-store.test.ts', 'desktop-exit-recovery.test.ts',
   'desktop-exit-supervisor.test.ts', 'desktop-identity.test.ts', 'desktop-image-secrets.test.ts', 'desktop-language-broadcast.test.ts',
@@ -131,17 +127,16 @@ export const MACOS_DESKTOP_TEST_FILES: readonly string[] = Object.freeze([
   'desktop-video-secrets.test.ts', 'desktop-window-appearance.test.ts', 'desktop-window-chrome.test.ts', 'desktop-window-ownership.test.ts',
   'desktop-window-preload.test.ts', 'desktop-window-unknown-close.test.ts', 'dialogue-ducking-state.test.ts', 'dialogue-ducking-ui.test.ts',
   'dialogue-loudness-state.test.ts', 'dialogue-loudness-ui.test.ts', 'editor-window-close.test.ts', 'editor-window-inputs.test.ts',
-  'editor-window-modal-observation.test.ts', 'editor-window-remember.test.ts', 'keychain-timeout-audit.test.ts', 'local-tooling.test.ts',
-  'model-picker-dialog.test.ts', 'mutation-contracts.test.ts', 'native-project-desktop-state.test.ts', 'native-project-entry-dialog-bindings.test.ts',
+  'editor-window-modal-observation.test.ts', 'editor-window-remember.test.ts', 'keychain-timeout-audit.test.ts',
+  'model-picker-dialog.test.ts', 'native-project-desktop-state.test.ts', 'native-project-entry-dialog-bindings.test.ts',
   'native-window-close-lifecycle.test.ts', 'native-window-unknown-state.test.ts', 'project-entry-dialog.test.ts', 'project-file-asset-hash.test.ts',
   'project-file-backups.test.ts', 'project-file-business-seams.test.ts', 'project-file-closed-copy.test.ts', 'project-file-content-stamp.test.ts',
   'project-file-crash.test.ts', 'project-file-guard.test.ts', 'project-file-latency.test.ts', 'project-file-open.test.ts',
   'project-file-recover.test.ts', 'project-file-schema.test.ts', 'project-file-store.test.ts', 'project-file-trash-inspection.test.ts',
   'project-package-client.test.ts', 'project-package-http.test.ts', 'project-package-native.test.ts', 'project-package-service.test.ts',
   'project-package.test.ts', 'settings-appearance.test.ts', 'settings-keychain-readiness.test.ts', 'subtitles-package.test.ts',
-  'typecheck-contract.test.ts', 'typecheck-tooling.test.ts', 'ui-appearance.test.ts', 'web-project-package-client.test.ts',
-  'web-project-package-flow.test.ts', 'web-project-package-ui.test.ts', 'workspace-layout.test.ts', 'workspace-panel-intent.test.ts',
-  'workspace-state.test.ts',
+  'ui-appearance.test.ts', 'web-project-package-client.test.ts',
+  'web-project-package-flow.test.ts', 'web-project-package-ui.test.ts',
 ]);
 // The macOS media group reflects the H0 evidence set: the 26 test files that
 // failed on a Homebrew FFmpeg without drawtext/subtitles/zscale/libwebp and
@@ -157,6 +152,39 @@ export const MACOS_MEDIA_TEST_FILES: readonly string[] = Object.freeze([
   'timeline-jpeg-concurrency.test.ts', 'timeline-jpeg-decode.test.ts', 'timeline-jpeg-restored-render.test.ts',
   'timeline-mcp.test.ts', 'timeline-media.test.ts', 'timeline-preflight-business.test.ts',
   'version-comparison-media.test.ts', 'workspace-restore-local-execution.test.ts',
+]);
+
+type MacOSFocusReason = 'volume-fixture' | 'darwin-gated' | 'desktop-main' | 'media-toolchain' |
+  'process-signals' | 'keychain' | 'fcp' | 'downgrade' | 'nightly-failure';
+type MacOSFocusEntry = {
+  readonly file: string;
+  readonly step: 'ci-helpers' | 'fcp' | 'project-volumes' | 'project-downgrade' | 'supplement';
+  readonly reason: MacOSFocusReason;
+  readonly nightlyRun?: number;
+};
+
+// Additional macOS steps. Revisit nightly-failure entries monthly and keep a
+// reproduction run with each entry. Changes must fit the measured budget.
+export const MACOS_FOCUS_TEST_FILES: readonly MacOSFocusEntry[] = Object.freeze([
+  {file: 'actions-release.test.ts', step: 'ci-helpers', reason: 'desktop-main'},
+  {file: 'actions-desktop-helpers.test.ts', step: 'ci-helpers', reason: 'desktop-main'},
+  {file: 'actions-ffmpeg-install.test.ts', step: 'ci-helpers', reason: 'media-toolchain'},
+  {file: 'actions-ffmpeg-toolchain.test.ts', step: 'ci-helpers', reason: 'media-toolchain'},
+  {file: 'actions-test-shards.test.ts', step: 'ci-helpers', reason: 'desktop-main'},
+  {file: 'fcp-export.test.ts', step: 'fcp', reason: 'fcp'},
+  {file: 'project-output-publication.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'project-output-crash-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'project-copy-startup-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'project-template-server.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'image-generation-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'referenced-asset-unpublished.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'job-output-artifacts.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'project-release-downgrade.test.ts', step: 'project-downgrade', reason: 'downgrade'},
+  {file: 'source-range-transports.test.ts', step: 'supplement', reason: 'nightly-failure', nightlyRun: 46324588531},
+  {file: 'comfy-module-business.test.ts', step: 'supplement', reason: 'nightly-failure', nightlyRun: 46852299612},
+  {file: 'mio-run-usage.test.ts', step: 'supplement', reason: 'process-signals', nightlyRun: 45736348035},
+  {file: 'desktop-external-agents-host.test.ts', step: 'supplement', reason: 'darwin-gated'},
+  {file: 'media-reference-location.test.ts', step: 'supplement', reason: 'darwin-gated'},
 ]);
 
 /** Per-file test timings may only be written under the repository's artifacts directory. */
@@ -177,7 +205,7 @@ export function parseArguments(args: readonly string[]): ParsedArguments {
     else if (key === '--compile-cache' && flag === key && command === 'test') result.compileCache = true;
     else if (key === '--timings' && command === 'test' && TIMINGS_PATH.test(value)) result.timings = value;
     else if (key === '--concurrency' && command === 'test' && /^[1-4]$/.test(value)) result.concurrency = Number(value);
-    else if (key === '--suite' && command === 'test' && ['portable', 'full', 'full-darwin', 'macos-desktop', 'macos-media'].includes(value)) result.suite = value as TestSuite;
+    else if (key === '--suite' && command === 'test' && ['portable', 'full', 'full-darwin', 'macos-desktop', 'macos-media', 'macos-focus'].includes(value)) result.suite = value as TestSuite;
     else if (key === '--file' && command === 'test' && /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.test\.(?:mjs|ts)$/.test(value) && !result.files.includes(value)) result.files.push(value);
     else throw fail('TOOLING_USAGE', 'Unknown or invalid tooling option. See docs/PORTABLE-TOOLING.md.');
   }
@@ -218,7 +246,20 @@ export const MACOS_TEST_TMPDIR = '/private/tmp';
 export function testEnvironment(source: NodeJS.ProcessEnv = process.env,
   {platform = process.platform, mediaPaths = true}: {platform?: NodeJS.Platform; mediaPaths?: boolean} = {}): Record<string, string> {
   const environment = toolingEnvironment(source, {platform, mediaPaths});
-  if (platform === 'darwin') environment.TMPDIR = MACOS_TEST_TMPDIR;
+  if (platform === 'darwin') {
+    const temporary = environment.TMPDIR;
+    environment.TMPDIR = MACOS_TEST_TMPDIR;
+    if (temporary && isContainedPath(MACOS_TEST_TMPDIR, temporary, path.posix)) {
+      try {
+        const directory = lstatSync(temporary);
+        if (directory.isDirectory() && directory.uid === process.getuid?.() &&
+            (directory.mode & 0o077) === 0 && realpathSync(temporary) === temporary) {
+          environment.TMPDIR = temporary;
+          if (environment.HOME && source.CFFIXED_USER_HOME === environment.HOME) environment.CFFIXED_USER_HOME = environment.HOME;
+        }
+      } catch { /* Fall back to the canonical root when an override is unavailable. */ }
+    }
+  }
   return environment;
 }
 
@@ -454,13 +495,14 @@ export async function preflight(root: string, {channel = 'development', media = 
 }
 
 export async function discoverTests(root: string, {suite = 'portable', files = [], platform = process.platform}: DiscoverTestsOptions = {}): Promise<string[]> {
-  if (!['portable', 'full', 'full-darwin', 'macos-desktop', 'macos-media'].includes(suite)) throw fail('TOOLING_USAGE', 'Unknown test suite.');
+  if (!['portable', 'full', 'full-darwin', 'macos-desktop', 'macos-media', 'macos-focus'].includes(suite)) throw fail('TOOLING_USAGE', 'Unknown test suite.');
   // The complete catalog has native storage assumptions that are reviewed for
   // each platform separately: Linux keeps `full`, macOS must use the explicit
   // `full-darwin` entry, and neither suite silently runs on the other platform.
   if (suite === 'full' && platform !== 'linux') throw fail('NATIVE_TEST_LANE_BLOCKED', 'The full suite is Linux-only. On macOS use the explicit full-darwin suite; native platform validation remains required.');
   if (suite === 'full-darwin' && platform !== 'darwin') throw fail('NATIVE_TEST_LANE_BLOCKED', 'The full-darwin suite is macOS-only. On Linux use the full suite.');
   if (suite === 'macos-desktop' && platform !== 'darwin') throw fail('NATIVE_TEST_LANE_BLOCKED', 'The macos-desktop group is macOS-only. Run the reviewed Linux full lane instead.');
+  if (suite === 'macos-focus' && platform !== 'darwin') throw fail('NATIVE_TEST_LANE_BLOCKED', 'The macos-focus group is macOS-only. Run the reviewed Linux full lane instead.');
   if (suite === 'macos-media' && platform !== 'darwin') throw fail('NATIVE_TEST_LANE_BLOCKED', 'The macos-media group is macOS-only and requires the macOS ffmpeg-full toolchain job.');
   // Current suites use TypeScript. Retained explicit .mjs selections may name
   // their .ts successor, without widening the reviewed portable allowlist.
@@ -473,7 +515,8 @@ export async function discoverTests(root: string, {suite = 'portable', files = [
   };
   const allowed: readonly string[] = suite === 'portable' ? PORTABLE_TEST_FILES
     : suite === 'macos-desktop' ? MACOS_DESKTOP_TEST_FILES
-      : suite === 'macos-media' ? MACOS_MEDIA_TEST_FILES : available;
+      : suite === 'macos-media' ? MACOS_MEDIA_TEST_FILES
+        : suite === 'macos-focus' ? MACOS_FOCUS_TEST_FILES.filter(entry => entry.step === 'supplement').map(entry => entry.file) : available;
   const selected = files.length ? files : allowed;
   const resolved = selected.map(resolve);
   if (!selected.length || selected.length > 2048 || new Set(resolved).size !== resolved.length ||
