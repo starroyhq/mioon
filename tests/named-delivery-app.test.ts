@@ -62,10 +62,20 @@ test('actual project guard rejects new typing and replacement controller during 
 function renderHarness(f: ReturnType<typeof nameFixture>,{pending=false,submit,run,canPrepare=true}:{pending?:boolean;submit?:(...args:unknown[])=>unknown;run?:(...args:unknown[])=>unknown;canPrepare?:boolean}={}){
  const calls: unknown[][]=[],dataRef:{current:{project?:{id:string};timeline:{id:string;revision:number;clips:{id:string}[]}}}={current:{timeline:{id:'timeline',revision:7,clips:[{id:'clip'}]}}};
  const binding={projectId:id,expectedRevision:7,preflightSnapshotHash:'a'.repeat(64),deliveryName:'版本 A'};
+ let submission: typeof binding | null=null, consumed=false, outcomeUnknown=false;
+ const preflight={
+  setContext(){},
+  takeExportBinding(value: unknown){if(value!==binding||consumed)return null;consumed=true;return (submission=binding);},
+  takeUncheckedExportIntent(){return null;},
+  finishSubmission(value: unknown){assert.equal(value,submission);submission=null;},
+ };
  const environment={msg,locale:'ja' as const,panelIntent:{current:0},openExportHistory:()=>calls.push(['history',true]),deliveryNameRef:{current:{controller:f.controller}},dataRef,currentProject:{current:id},
-  exportCheckContext:()=>({scope:f.live.scope,projectId:id}),exportPreflight:{controller:{setContext(){},takeExportBinding(value: { projectId: string; expectedRevision: number; preflightSnapshotHash: string; deliveryName: string; }){return value===binding?binding:null;},takeUncheckedExportIntent(){return null;}}},
+  exportCheckContext:()=>({scope:f.live.scope,projectId:id}),exportPreflight:{controller:preflight},
   isBusy:()=>false,pendingForProject:()=>pending?[{key:'timeline:render:export'}]:[],notify:(...args: unknown[])=>calls.push(['notify',...args]),openTasks:(canReveal=()=>true)=>{if(canReveal())calls.push(['jobs',true]);},
-  localDeliveryRef:{current:{controller:{canPrepare:()=>canPrepare,submit:async(...args: Parameters<ReturnType<typeof createLocalDeliveryController>["submit"]>)=>{calls.push(['submit',...args]);return submit?.(...args);}}}},
+  localDeliveryRef:{current:{controller:{canPrepare:()=>canPrepare,getState:()=>({pending:outcomeUnknown}),
+   submit:async(...args: Parameters<ReturnType<typeof createLocalDeliveryController>["submit"]>)=>{
+    calls.push(['submit',...args]);const result=await submit?.(...args);outcomeUnknown=result==null;return result;
+   }}}},
   context:()=>({scope:f.live.scope,projectId:environment.currentProject.current}),isCurrent:(captured: { scope: unknown; projectId: string; })=>captured.scope===f.live.scope&&captured.projectId===environment.currentProject.current,
   requestId:()=> 'named-app-key-0001',run:async(...args: unknown[])=>{calls.push(['run',...args]);return run?.(...args);},updateView(){},setPreviewKind(){},setShowExports:(value: unknown)=>calls.push(['history',value]),setDeliveryAttempt:(value: unknown)=>calls.push(['deliveryAttempt',value]),
  };
