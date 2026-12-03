@@ -1,7 +1,7 @@
 import { createLocalDeliverySchemas, LOCAL_DELIVERY_LIMITS } from '@mioon/contracts/local-delivery';
 import type { LocalDeliveryDraftPut, LocalDeliveryDraftDelete, LocalDeliveryPrepare, LocalDeliveryExecute, LocalDeliveryEnvelope, LocalDeliveryExecution, LocalDeliveryCheck, LocalDeliveryCheckResult, LocalDeliveryDiscardIntent } from '@mioon/contracts/local-delivery';
 import { projectApiPath } from '../../../packages/contracts/src/project-file.ts';
-import { readTimelineLimitIssue, type TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
+import { LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS, readTimelineLimitIssue, type TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
 
 export type LocalDeliveryFailureKind = 'refused' | 'conflict' | 'unknown';
 export interface LocalDeliveryFailure { code: string; status: number | null; kind: LocalDeliveryFailureKind }
@@ -101,7 +101,13 @@ export function createLocalDeliveryClient({ isRenderInput, fetcher = (...args) =
       const limit = error.code === 'TIMELINE_LIMIT' && response.status === 409 ? readTimelineLimitIssue(error.details) : null;
       const outcome = path === '/prepare' ? error.details.mutationOutcome : undefined;
       if (outcome === 'unknown') throw new LocalDeliveryRequestError(error.message, error.code, response.status, undefined, outcome);
-      const notApplied = outcome === 'not_applied' && response.status >= 400 && response.status < 600;
+      const {maxClips, maxDurationFrames, maxSegments, actualSegments} = error.details;
+      const prepareLimit = path === '/prepare' && response.status === 400 && Object.keys(error.details).length === 2 && (
+        error.code === 'TIMELINE_LIMIT' && maxClips === TIMELINE_LIMITS.maxClips && maxDurationFrames === TIMELINE_LIMITS.maxFrames ||
+        error.code === 'TIMELINE_SEGMENT_LIMIT' && (maxSegments === LEGACY_TIMELINE_LIMITS.maxSegments || maxSegments === TIMELINE_LIMITS.maxSegments) &&
+          typeof actualSegments === 'number' && Number.isSafeInteger(actualSegments) && actualSegments > maxSegments
+      );
+      const notApplied = prepareLimit || outcome === 'not_applied' && response.status >= 400 && response.status < 600;
       if (!notApplied && (outcome !== undefined ||
           !limit && (error.code === 'TIMELINE_LIMIT' || Object.keys(error.details).length !== 0))) throw localDeliveryProtocolError();
       throw new LocalDeliveryRequestError(error.message, error.code, response.status, limit ?? undefined, notApplied ? 'not_applied' : undefined);

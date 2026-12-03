@@ -2,7 +2,8 @@ import { renderMessage, translate } from '../../../packages/i18n/src/index.ts';
 import type { Locale } from '../../../packages/i18n/src/index.ts';
 import { isExportPreflightResponse, isTimelineExportCapabilitiesResponse } from '@mioon/contracts';
 import { exportPreflightResponseSchema, timelineExportCapabilitiesResponseSchema } from '@mioon/contracts';
-import { TIMELINE_LIMITS } from '@mioon/contracts/timeline-limits';
+import { LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS } from '@mioon/contracts/timeline-limits';
+import { supportsProjectFormatCapability } from '../../../packages/contracts/src/project-format-capabilities.ts';
 import { exportRangeContextFields, sameExportRangeContext, rangeFields } from './export-range-state.ts';
 import { exportSettingsKey, freezeExportSettings } from './export-settings-state.ts';
 import { deliveryNameContextFields, sameDeliveryNameContext, deliveryNameRequestFields } from './export-delivery-state.ts';
@@ -94,7 +95,7 @@ for (const code of ['TIMELINE_IMAGE_COMPOSITOR_BUDGET', 'INVALID_TIMELINE_COLOUR
 const protocolError=(): Error&{code: string} => Object.assign(new Error('检查响应不完整或与当前快照不匹配，请重新检查。'), { code: 'BACKEND_PROTOCOL_ERROR' });
 
 // Never surface raw transport errors, ffprobe output, or server file locations.
-export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans'): string {
+export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans',projectFormat?: unknown): string {
   const code=errorCode(error);
   const limit = timelineRenderLimitMessage(error);
   if (limit) return renderMessage(locale, limit);
@@ -104,14 +105,15 @@ export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans')
   if (code === 'LOCAL_DELIVERY_VALIDATION') return translate(locale, 'recovery.delivery.intentRefused');
   if (code === 'LOCAL_DELIVERY_CAPACITY') return translate(locale, 'recovery.notice.capacity');
   if (code === 'BACKEND_PROTOCOL_ERROR') return translate(locale, 'export.preflight.error.protocol');
-  if (code!==undefined&&knownIssueCodes.has(code)) return preflightIssueMessage({ code, severity: 'error' }, locale);
+  if (code!==undefined&&knownIssueCodes.has(code)) return preflightIssueMessage({ code, severity: 'error' }, locale, projectFormat);
   return translate(locale, 'export.preflight.error.failed');
 }
 
-export function preflightIssueMessage(issue: unknown,locale: Locale = 'zh-Hans'): string {
+export function preflightIssueMessage(issue: unknown,locale: Locale = 'zh-Hans',projectFormat?: unknown): string {
   const code=property(issue,'code'), shotTitle=property(issue,'shotTitle');
-  if (code==='TIMELINE_LIMIT') return translate(locale,'export.preflight.issue.TIMELINE_LIMIT',{maxClips:TIMELINE_LIMITS.maxClips,maxMinutes:TIMELINE_LIMITS.maxMinutes});
-  if (code==='TIMELINE_SEGMENT_LIMIT') return translate(locale,'export.preflight.issue.TIMELINE_SEGMENT_LIMIT',{maxSegments:TIMELINE_LIMITS.maxSegments});
+  const limits = supportsProjectFormatCapability(projectFormat,'timeline.render.extendedLimits') ? TIMELINE_LIMITS : LEGACY_TIMELINE_LIMITS;
+  if (code==='TIMELINE_LIMIT') return translate(locale,'export.preflight.issue.TIMELINE_LIMIT',{maxClips:limits.maxClips,maxMinutes:limits.maxFrames/TIMELINE_LIMITS.framesPerSecond/60});
+  if (code==='TIMELINE_SEGMENT_LIMIT') return translate(locale,'export.preflight.issue.TIMELINE_SEGMENT_LIMIT',{maxSegments:limits.maxSegments});
   if (code==='PLACEHOLDER_CLIP'&&typeof shotTitle==='string'&&shotTitle) return translate(locale,'export.preflight.issue.PLACEHOLDER_CLIP_NAMED',{name:shotTitle});
   if (typeof code==='string'&&knownIssueCodes.has(code)) return translate(locale, `export.preflight.issue.${code}` as never);
   // Unknown server messages must not leak paths, probe output or credentials.

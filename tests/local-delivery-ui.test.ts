@@ -222,16 +222,20 @@ test('client uses fixed same-origin endpoints and classifies only exact refusal 
   const invalid = createLocalDeliveryClient({ isRenderInput: inputValid, fetcher: (async () => new Response(JSON.stringify({ ok: true, data: empty(), extra: true }), { status: 200 })) as unknown as typeof fetch }); await assert.rejects(invalid.get(projectId), { code: 'LOCAL_DELIVERY_PROTOCOL_UNKNOWN' });
 });
 
-test('prepare keeps explicit unknown outcomes even when their code normally means a definite refusal', async () => {
-  for (const [code, details, kind] of [
+test('prepare distinguishes explicit unknown outcomes from confirmed timeline and segment refusals', async () => {
+  for (const [code, details, kind, status=409] of [
     ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100}, 'refused'],
+    ['TIMELINE_LIMIT', {maxClips:300,maxDurationFrames:54000}, 'refused',400],
+    ['TIMELINE_SEGMENT_LIMIT', {maxSegments:200,actualSegments:201}, 'refused',400],
+    ['TIMELINE_SEGMENT_LIMIT', {maxSegments:600,actualSegments:601}, 'refused',400],
+    ['TIMELINE_SEGMENT_LIMIT', {maxSegments:600,actualSegments:600}, 'unknown',400],
     ['LOCAL_DELIVERY_CONFLICT', {}, 'conflict'],
     ['OTHER_REFUSAL', {mutationOutcome:'not_applied'}, 'refused'],
     ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100,mutationOutcome:'unknown'}, 'unknown'],
     ['LOCAL_DELIVERY_CONFLICT', {mutationOutcome:'unknown'}, 'unknown'],
   ] as const) {
     const client = createLocalDeliveryClient({isRenderInput: inputValid, fetcher: async () =>
-      Response.json({ok:false,error:{code,message:'Synthetic result',details,retryable:false}},{status:409})});
+      Response.json({ok:false,error:{code,message:'Synthetic result',details,retryable:false}},{status})});
     // The transport validates the project address before reading the response.
     const envelope = empty();
     const input: LocalDeliveryPrepare = {projectId,workspaceScope:envelope.workspaceScope,instanceId:envelope.instanceId,

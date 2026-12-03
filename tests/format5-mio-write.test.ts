@@ -1259,11 +1259,16 @@ test('Mio reports render limits in the tool result without offering video render
     const completed = runtime.get(projectId, started.run.id);
     assert.equal(completed.run.status, 'completed');
     const checked = completed.steps.find(step => step.toolCall?.name === preflight);
-    assert.equal(checked?.status, 'rejected');
-    const result = checked?.result as {error: {code: string; message: string; status: number; details: Record<string, unknown>; mutationOutcome: string}};
+    assert.ok(checked);
+    assert.equal(checked.status, 'rejected');
+    const result = checked.result as {error: {code: string; message: string; status: number; details: Record<string, unknown>; mutationOutcome: string}};
     assert.deepEqual({code: result.error.code, message: result.error.message, status: result.error.status, mutationOutcome: result.error.mutationOutcome},
       {code: 'TIMELINE_LIMIT', message: sharedRejection.message, status: 409, mutationOutcome: 'not_applied'});
     assert.deepEqual([result.error.details.limit, result.error.details.actual, result.error.details.maximum], [limit, actual, maximum]);
+    assert.equal(sharedRejection.details.requiredCapability, 'timeline.render.extendedLimits');
+    const {requiredCapability, ...retainedDetails} = result.error.details;
+    assert.equal(requiredCapability, sharedRejection.details.requiredCapability);
+    assert.deepEqual(journal.step(checked.id).result, {error: {...result.error, details: retainedDetails}});
     const next = JSON.parse(requests[2]!) as {messages: {role: string; content: string}[]};
     const feedback = next.messages.find(message => message.role === 'tool' && message.content.includes('TIMELINE_LIMIT'));
     assert.ok(feedback);

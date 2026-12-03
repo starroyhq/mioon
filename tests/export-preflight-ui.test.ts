@@ -293,6 +293,15 @@ function renderPanel(props: Record<string, unknown>): RenderNode {
   return ((module.exports as {default: (props: Record<string, unknown>) => RenderNode}).default)({ canCheck: true, onCheck() {}, onExport() {}, ...props });
 }
 
+test('code-only export refusals use the current project format bounds', () => {
+  for (const [projectFormatVersion, clips, minutes, segments] of [[5, 100, 10, 200], [6, 300, 30, 600]]) {
+    const limits = renderPanel({projectFormatVersion, state: {phase: 'error', error: true, errorCode: 'TIMELINE_LIMIT'}});
+    assert.ok(nodes(limits).some(node => node.props.role === 'alert' && textOf(node).includes(`${clips} 个片段和 ${minutes} 分钟`)));
+    const segmentLimit = renderPanel({projectFormatVersion, state: {phase: 'error', error: true, errorCode: 'TIMELINE_SEGMENT_LIMIT'}});
+    assert.ok(nodes(segmentLimit).some(node => node.props.role === 'alert' && textOf(node).includes(`${segments} 个分段`)));
+  }
+});
+
 test('definite prepare refusals consume only the old confirmation and show their reason in the check panel', async () => {
   for (const [error, reason] of [
     [new LocalDeliveryRequestError('Synthetic limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),
@@ -467,7 +476,7 @@ test('third dock integrates with original keep-mounted/inert panes, existing mod
   const inspect = appSource.slice(appSource.indexOf('  async function inspect('), appSource.indexOf('  async function addShot(')); assert.doesNotMatch(inspect, /setRightDockTab/);
   const controllerSource = readFileSync(new URL('../apps/web/src/export-preflight-state.ts', import.meta.url), 'utf8');
   const hook = readFileSync(new URL('../apps/web/src/use-export-preflight.ts', import.meta.url), 'utf8');
-  assert.doesNotMatch(controllerSource + hook, /localStorage|sessionStorage|setInterval|setTimeout|timeline\.render/);
+  assert.doesNotMatch(controllerSource + hook, /localStorage|sessionStorage|setInterval|setTimeout|['"]timeline\.render['"]/);
   assert.doesNotMatch(hook, /\.check\(|takeExportBinding|visibilitychange/);
   assert.match(hook, /controller\.current!\.setVisible\(visible\)/);
 });

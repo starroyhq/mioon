@@ -79,15 +79,19 @@ test('immutable preparation precedes dispatch; one pending reservation rejects c
   assert.throws(()=>f.delivery.prepare({...input,intentId:randomUUID()}),code('LOCAL_DELIVERY_CONFLICT'));assert.ok(contract.envelope.safeParse(f.get()).success);
 });
 
-test('a segment limit refusal from admission leaves no delivery intent and keeps its details', async t=>{
+test('a timeline or segment limit refusal from admission leaves no delivery intent and keeps its details', async t=>{
   const f=await fixture(t), before=f.snapshot(), draftBefore=f.draftState();
-  const details={maxSegments:200,actualSegments:201};
-  const refusal=new AppError('TIMELINE_SEGMENT_LIMIT','导出最多支持 200 个分段。',400,details);
-  f.setGuards({assertRenderAdmission:()=>{throw refusal;}});
-  assert.throws(()=>f.delivery.prepare(f.prepare()), error=>{
-    assert.deepEqual(safeLocalDeliveryError(error),{status:400,code:'TIMELINE_SEGMENT_LIMIT',message:refusal.message,details});
-    return true;
-  });
+  for(const [code, details] of [
+    ['TIMELINE_SEGMENT_LIMIT',{maxSegments:200,actualSegments:201}],
+    ['TIMELINE_LIMIT',{maxClips:300,maxDurationFrames:54_000}],
+  ] as const){
+    const refusal=new AppError(code,'Synthetic admission limit',400,details);
+    f.setGuards({assertRenderAdmission:()=>{throw refusal;}});
+    assert.throws(()=>f.delivery.prepare(f.prepare()), error=>{
+      assert.deepEqual(safeLocalDeliveryError(error),{status:400,code,message:refusal.message,details});
+      return true;
+    });
+  }
   assert.equal(f.snapshot(),before);
   assert.equal(f.draftState(),draftBefore);
   assert.equal(f.calls.length,0);
