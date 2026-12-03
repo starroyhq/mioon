@@ -1,10 +1,12 @@
-import { translate } from '../../../packages/i18n/src/index.ts';
+import { renderMessage, translate } from '../../../packages/i18n/src/index.ts';
 import type { Locale } from '../../../packages/i18n/src/index.ts';
 import { isExportPreflightResponse, isTimelineExportCapabilitiesResponse } from '@mioon/contracts';
 import { exportPreflightResponseSchema, timelineExportCapabilitiesResponseSchema } from '@mioon/contracts';
 import { exportRangeContextFields, sameExportRangeContext, rangeFields } from './export-range-state.ts';
 import { exportSettingsKey, freezeExportSettings } from './export-settings-state.ts';
 import { deliveryNameContextFields, sameDeliveryNameContext, deliveryNameRequestFields } from './export-delivery-state.ts';
+import { timelineRenderLimitMessage } from './timeline-render-limit-message.ts';
+import { readTimelineLimitIssue, type TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
 
 export type ExportPreflightReport=ReturnType<typeof exportPreflightResponseSchema.parse>;
 export type ExportPreflightIssue=ExportPreflightReport['issues'][number];
@@ -41,6 +43,8 @@ export interface ExportPreflightState {
   uncheckedIntent: Record<string, unknown>|null;
   error: string;
   errorCode?: unknown;
+  limitIssue?: TimelineLimitIssue | null;
+  submissionRejected?: boolean;
   attempted: boolean;
   deliveryNameKey?: unknown;
   deliveryNameVersion?: unknown;
@@ -65,6 +69,8 @@ export interface ExportPreflightController {
   check(): Promise<ExportPreflightReport|null>;
   takeExportBinding(binding: Record<string, unknown>|null|undefined): Record<string, unknown>|null;
   takeUncheckedExportIntent(intent: Record<string, unknown>|null|undefined): Record<string, unknown>|null;
+  finishSubmission(input: Record<string, unknown>): void;
+  rejectSubmission(input: Record<string, unknown>, error: unknown): boolean;
   dispose(): void;
 }
 interface CapturedContext extends Record<string, unknown> {
@@ -89,8 +95,13 @@ const protocolError=(): Error&{code: string} => Object.assign(new Error('检查�
 // Never surface raw transport errors, ffprobe output, or server file locations.
 export function preflightErrorMessage(error: unknown,locale: Locale = 'zh-Hans'): string {
   const code=errorCode(error);
+  const limit = timelineRenderLimitMessage(error);
+  if (limit) return renderMessage(locale, limit);
   if (code === 'UNAUTHORIZED') return translate(locale, 'export.preflight.error.unauthorized');
   if (code!==undefined&&['CONFLICT', 'REVISION_CONFLICT', 'PREFLIGHT_STALE'].includes(code)) return translate(locale, 'export.preflight.error.changed');
+  if (code === 'LOCAL_DELIVERY_CONFLICT' || code === 'LOCAL_DELIVERY_SCOPE_MISMATCH' || code === 'LOCAL_DELIVERY_STALE_INSTANCE') return translate(locale, 'recovery.notice.conflict');
+  if (code === 'LOCAL_DELIVERY_VALIDATION') return translate(locale, 'recovery.delivery.intentRefused');
+  if (code === 'LOCAL_DELIVERY_CAPACITY') return translate(locale, 'recovery.notice.capacity');
   if (code === 'BACKEND_PROTOCOL_ERROR') return translate(locale, 'export.preflight.error.protocol');
   if (code!==undefined&&knownIssueCodes.has(code)) return preflightIssueMessage({ code, severity: 'error' }, locale);
   return translate(locale, 'export.preflight.error.failed');
@@ -138,7 +149,8 @@ function canOfferUnchecked(report: ExportPreflightReport|null|undefined,context:
 // mutate a project, create a render, or reuse a report as a request receipt.
 export function createExportPreflightController({ read, readCapabilities, getContext, onChange = () => {}, onUnauthorized = () => {} }: ExportPreflightControllerOptions): ExportPreflightController {
   let state = initialState(), generation = 0, activeRead: AbortController|null = null, visible = false;
-  const invalidate = (): void => { generation++; activeRead?.abort(); activeRead = null; };
+  let submission: Record<string, unknown> | null = null;
+  const invalidate = (): void => { generation++; activeRead?.abort(); activeRead = null; submission = null; };
   const emit = (patch: Partial<ExportPreflightState>): void => { state = { ...state, ...patch }; onChange(state); };
   const current = (captured: CapturedContext): boolean => {
     if (captured.generation !== generation) return false;
@@ -157,7 +169,7 @@ export function createExportPreflightController({ read, readCapabilities, getCon
       invalidate();
       const changedProject = next.scope !== state.scope || next.projectId !== state.projectId;
       if (changedProject) state = initialState();
-      emit({ ...next, capability: null, capabilityPhase: 'idle', checkingStep: null, phase: state.report ? 'stale' : 'idle', binding: null, uncheckedIntent: null, error: '', attempted: false } as Partial<ExportPreflightState>);
+      emit({ ...next, capability: null, capabilityPhase: 'idle', checkingStep: null, phase: state.report ? 'stale' : 'idle', binding: null, uncheckedIntent: null, error: '', limitIssue: null, submissionRejected: false, attempted: false } as Partial<ExportPreflightState>);
     },
     setVisible(next: unknown): void {
       if (visible && !next && activeRead) {
@@ -169,7 +181,7 @@ export function createExportPreflightController({ read, readCapabilities, getCon
     resetReview(): void {
       invalidate();
       emit({ capability: null, capabilityPhase: 'idle', checkingStep: null, phase: 'idle', report: null,
-        binding: null, uncheckedIntent: null, error: '', errorCode: undefined, attempted: false });
+        binding: null, uncheckedIntent: null, error: '', errorCode: undefined, limitIssue: null, submissionRejected: false, attempted: false });
     },
     async check(): Promise<ExportPreflightReport|null> {
       if (getContext) controller.setContext(getContext());
@@ -179,7 +191,7 @@ export function createExportPreflightController({ read, readCapabilities, getCon
       const abort = new AbortController(); activeRead = abort;
       const capabilityInput = { projectId: captured.projectId, expectedRevision: captured.revision, ...(captured.exportSettings === undefined ? {} : { exportSettings: captured.exportSettings }) };
       const input = { ...capabilityInput, ...deliveryNameRequestFields(captured), ...rangeFields(captured) };
-      emit({ phase: 'checking', checkingStep: captured.exportSettings === undefined ? 'media' : 'capability', capability: null, capabilityPhase: captured.exportSettings === undefined ? 'idle' : 'checking', binding: null, uncheckedIntent: null, error: '', attempted: false });
+      emit({ phase: 'checking', checkingStep: captured.exportSettings === undefined ? 'media' : 'capability', capability: null, capabilityPhase: captured.exportSettings === undefined ? 'idle' : 'checking', binding: null, uncheckedIntent: null, error: '', limitIssue: null, submissionRejected: false, attempted: false });
       try {
         // The explicit capability operation may perform a bounded local synthetic
         // encode. Media preflight remains a separate read-only operation.
@@ -219,7 +231,11 @@ export function createExportPreflightController({ read, readCapabilities, getCon
         return report;
       } catch (error) {
         if (!current(captured)) return null;
-        emit({ phase: 'error', capabilityPhase: state.checkingStep === 'capability' ? 'incomplete' : state.capabilityPhase, checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: errorCode(error) });
+        const code = errorCode(error);
+        const limitIssue = code === 'TIMELINE_LIMIT' ? readTimelineLimitIssue(property(error, 'details')) : null;
+        emit({ phase: limitIssue ? 'blocked' : 'error',
+          ...(limitIssue ? {capabilityPhase:'idle', capability:null, report:null} : {capabilityPhase:state.checkingStep === 'capability' ? 'incomplete' : state.capabilityPhase}),
+          checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: code, limitIssue });
         if (errorCode(error) === 'UNAUTHORIZED') onUnauthorized();
         return null;
       } finally { if (activeRead === abort) activeRead = null; }
@@ -229,6 +245,7 @@ export function createExportPreflightController({ read, readCapabilities, getCon
     takeExportBinding(binding: Record<string, unknown>|null|undefined): Record<string, unknown>|null {
       if (getContext) controller.setContext(getContext());
       if (!visible || !capabilityAllows() || !state.connected || !binding || binding !== state.binding || state.attempted || !canBind(state.report, state) || !['ready', 'incomplete'].includes(state.phase)) return null;
+      submission = binding;
       emit({ binding: null, uncheckedIntent: null, attempted: true });
       return binding;
     },
@@ -236,8 +253,26 @@ export function createExportPreflightController({ read, readCapabilities, getCon
       if (!intent || intent !== state.uncheckedIntent) return null;
       if (getContext) controller.setContext(getContext());
       if (!visible || !capabilityAllows() || !intent || intent !== state.uncheckedIntent || state.binding || state.attempted || state.phase !== 'incomplete' || !canOfferUnchecked(state.report, state)) return null;
+      submission = intent;
       emit({ uncheckedIntent: null, attempted: true });
       return intent;
+    },
+    finishSubmission(input): void {
+      if (input !== submission) return;
+      submission = null;
+      emit({attempted: false});
+    },
+    rejectSubmission(input, error): boolean {
+      if (getContext) controller.setContext(getContext());
+      // A closed dialog still owns its in-flight submission. Reject only the
+      // exact binding under the current context so reopening can show it.
+      if (input !== submission) return false;
+      submission = null;
+      const code = errorCode(error);
+      const limitIssue = code === 'TIMELINE_LIMIT' ? readTimelineLimitIssue(property(error, 'details')) : null;
+      emit({phase: limitIssue ? 'blocked' : 'error', report: null, capability: null, capabilityPhase: 'idle',
+        attempted: false, submissionRejected: true, error: preflightErrorMessage(error), errorCode: code, limitIssue});
+      return true;
     },
     dispose(): void { invalidate(); state = initialState(); visible = false; },
   };
