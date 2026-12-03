@@ -236,6 +236,8 @@ export const projectFileUiMessages = {
   'projectFile.open.invalid.title': { 'zh-Hans': '无法打开「{file}」', 'zh-Hant': '無法開啟「{file}」', en: 'Cannot open {file}', ja: '「{file}」を開けません' },
   'projectFile.open.invalid.body': { 'zh-Hans': "文件已损坏或不是 Mioon 项目。", 'zh-Hant': "檔案已損毀或不是 Mioon 專案。", en: "The file is damaged or is not a Mioon project.", ja: "ファイルが破損しているか、Mioon プロジェクトではありません。" },
   'projectFile.open.invalid.restore': { 'zh-Hans': '从备份恢复…', 'zh-Hant': '從備份還原…', en: 'Restore from backup…', ja: 'バックアップから復元…' },
+  'projectFile.open.copySourceChanged.title': { 'zh-Hans': '复制项目未完成', 'zh-Hant': '複製專案未完成', en: 'Project copy incomplete', ja: 'プロジェクトをコピーできませんでした' },
+  'projectFile.open.copySourceChanged.body': { 'zh-Hans': '复制期间，源项目发生了变化。', 'zh-Hant': '複製期間，來源專案發生了變更。', en: 'The source project changed during the copy.', ja: 'コピー中に元のプロジェクトが変更されました。' },
   'projectFile.open.failed.locate': { 'zh-Hans': '没有定位成功，请再试一次。', 'zh-Hant': '沒有定位成功，請再試一次。', en: 'The project could not be located. Try again.', ja: '場所を指定できませんでした。もう一度お試しください。' },
   'projectFile.open.failed.remove': { 'zh-Hans': '没有从列表中移除，请再试一次。', 'zh-Hant': '沒有從列表中移除，請再試一次。', en: 'The project was not removed from the list. Try again.', ja: '一覧から削除できませんでした。もう一度お試しください。' },
   'projectFile.open.failed.restore': { 'zh-Hans': '没有从备份恢复，请再试一次。', 'zh-Hant': '沒有從備份還原，請再試一次。', en: 'The backup was not restored. Try again.', ja: 'バックアップから復元できませんでした。もう一度お試しください。' },

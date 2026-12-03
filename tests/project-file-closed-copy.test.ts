@@ -87,7 +87,8 @@ for (const database of ['project', 'history'] as const) {
     });
     syncBuiltinESMExports();
    }}), {
-    code: 'PROJECT_INVALID', status: 422, message: '项目文件的结构无效',
+    code: 'PROJECT_INVALID', status: 422,
+    message: database === 'project' ? '复制期间，源项目文件发生变化，请重试。' : '复制期间，源项目的本机记录发生变化，请重试。',
     details: {database, reason: 'unusable', sourceStateChanges},
    });
   } finally {
@@ -99,6 +100,18 @@ for (const database of ['project', 'history'] as const) {
   assert.deepEqual(readdirSync(f.directory), []);
  });
 }
+
+test('an actual source timestamp change aborts copy and leaves no staged snapshot', async t => {
+ const f = fixture(t), before = evidence(f.projectFile);
+ await assert.rejects(captureClosedProjectSnapshot({...f.options, onBoundary(phase) {
+  if (phase === 'project-copied') fs.utimesSync(f.projectFile, before.stat.atime, Number(before.stat.mtimeMs) / 1000 - 16);
+ }}), {code:'PROJECT_INVALID',status:422,message:'复制期间，源项目文件发生变化，请重试。'});
+ assert.deepEqual(readFileSync(f.projectFile), before.bytes);
+ const after=fs.lstatSync(f.projectFile,{bigint:true});
+ assert.equal(after.ino,before.stat.ino);
+ assert.notEqual(after.mtimeNs,before.stat.mtimeNs);
+ assert.deepEqual(readdirSync(f.directory),[]);
+});
 
 for(const version of [2,3,4,5,6,7,8,9] as const)test(`exact old history ${version} is copied without migration or requiring matching seen`,async t=>{
  const f=fixture(t),store=f.open();
