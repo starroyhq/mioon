@@ -2,7 +2,7 @@ import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readSync,r
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {backup,DatabaseSync} from 'node:sqlite';
-import {ensurePrivateDirectory,validateManagedFile,validatePrivateDirectory} from '../../../contracts/src/private-storage.ts';
+import {ensurePrivateDirectory,PrivateStorageError,validateManagedFile,validatePrivateDirectory} from '../../../contracts/src/private-storage.ts';
 import {AppError} from '../../../contracts/src/app-error.ts';
 import {isProjectId} from '../../../contracts/src/project-file.ts';
 import {AGENT_TASK_STATUSES} from '../../../contracts/src/agent-tasks-v2.ts';
@@ -163,6 +163,12 @@ function trashSuperJournals(directory:string,database:'project'|'history'):void 
  }
 }
 
+/** Only for checks that finish before dispatching a move or rename. */
+export function processingHistoryUnverified(projectId:string,code:'PROJECT_HOST_BUSY'|'LOCAL_RECORDS_IN_USE'):AppError {
+ return new AppError(code,'无法查证本机记录。请检查本机记录的访问权限后重试。',409,
+  {projectId,reason:'PROCESSING_HISTORY_UNVERIFIED',mutationOutcome:'not_applied'});
+}
+
 /** Orphan records have no portable project to pair with. Prove their history
  * stands alone, without recovering journals or opening a writer. */
 export function inspectClosedHistoryProcessing(directory:string,projectId:string):boolean {
@@ -205,13 +211,15 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
   trashSuperJournals(path.dirname(projectFile),'project');
   const inspected=inspectProjectFileReadOnly(projectFile,options.format4),historyFile=options.historyFile(inspected.projectId);
   if(typeof historyFile!=='string'||!path.isAbsolute(historyFile))throw new TypeError('Closed project inspection requires an absolute history path');
-  const history=path.resolve(historyFile),historyInfo=lstatSync(history,{bigint:true,throwIfNoEntry:false});
+  const history=path.resolve(historyFile);
+  active='history';
+  const historyInfo=lstatSync(history,{bigint:true,throwIfNoEntry:false});
   assertNoFormat4Restore(path.dirname(history),inspected.projectId);
   if(lstatSync(path.join(path.dirname(history),'history-switch-active.json'),{throwIfNoEntry:false}))
    throw new AppError('PROJECT_HISTORY_SWITCH_PENDING','本机记录切换尚未完成，未更改项目。',409,{projectId:inspected.projectId});
   let historyBefore:BigIntStats|undefined;
   if(historyInfo){
-   active='history';historyBefore=metadata(history,'history');validateManagedFile(history,{root:path.dirname(history)});journals(history,'history');
+   historyBefore=metadata(history,'history');validateManagedFile(history,{root:path.dirname(history)});journals(history,'history');
    historyHeader(history,historyBefore);
   }else{
    // Orphan sidecars are uncertainty, not evidence of an empty local history.
@@ -234,18 +242,24 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
    historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history')};
    options.assertHistory?.(db,identity.projectId);
   }
+  active='history';
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
-  checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
+  active='project';checkTrashGeneration(projectFile,before,'project');
+  if(historyBefore){active='history';checkTrashGeneration(history,historyBefore,'history');}
   db.exec('COMMIT');connection.close();connection=undefined;
   // Recheck after releasing our own held identities; no handle escapes.
-  checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
+  active='project';checkTrashGeneration(projectFile,before,'project');
+  active='history';if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
   return {projectFile,identity,revision:project.revision,generation:trashGeneration(before),history:historyResult};
  }catch(error){
   if(connection?.db.isOpen&&connection.db.isTransaction)connection.db.exec('ROLLBACK');
   if(error instanceof AppError)throw error;
+  const code=(error as {code?:unknown}|null)?.code;
+  if(active==='history'&&(code==='EACCES'||code==='EPERM'||code==='EIO'||error instanceof PrivateStorageError&&error.reason==='IO_ERROR'))
+   throw projectFileError('PROJECT_ACCESS_DENIED',{database:'history',reason:'access-denied'});
   if(isSqliteBusy(error))throw projectFileError('PROJECT_LOCKED',{database:active,reason:'locked'});
   if(isSqliteCorrupt(error))throw invalid(active);
   if((error as {code?:unknown})?.code==='ENOENT')throw projectFileError(active==='project'?'PROJECT_MISSING':'PROJECT_INVALID',{database:active,reason:active==='project'?'missing':'unusable'});

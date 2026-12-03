@@ -1,7 +1,7 @@
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import type {DatabaseSync} from 'node:sqlite';
@@ -16,7 +16,7 @@ import {localRecordsDeleteResponseSchema, localRecordsListResponseSchema} from '
 import type {LocalRecordsIdentity, LocalRecordsListResponse} from '../packages/contracts/src/local-record-operations.ts';
 import {AppError} from '../packages/contracts/src/app-error.ts';
 import {createProjectBackups} from '../apps/server/src/project-host/backups.ts';
-import {serverAppDirectories} from '../apps/server/src/project-host/directories.ts';
+import {projectLocation, serverAppDirectories} from '../apps/server/src/project-host/directories.ts';
 import {createApplicationFileGuard} from '../apps/server/src/project-host/application-storage.ts';
 
 const TOKEN = 'synthetic-local-records-http-token';
@@ -30,9 +30,9 @@ interface Reply {status: number; body: {ok: boolean; data?: unknown; error?: {co
 function fixture(t: TestContext) {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-local-records-http-')), servers: Server[] = [];
   t.after(async () => {for (const server of servers.reverse()) await server.close(); rmSync(root, {recursive: true, force: true});});
-  const start = async (dataDir = path.join(root, 'app'), port = 0) => {
+  const start = async (dataDir = path.join(root, 'app'), port = 0, options?: Parameters<typeof startServer>[0]) => {
     let inspect!: InspectApplication;
-    const server = await startServer({dataDir, port, token: TOKEN, inspectApplication: value => {inspect = value;}});
+    const server = await startServer({...options, dataDir, port, token: TOKEN, inspectApplication: value => {inspect = value;}});
     servers.push(server);
     return {server, application: <T>(read: (db: DatabaseSync) => T): T => inspect(read)};
   };
@@ -102,7 +102,7 @@ test('listing leaves orphan records intact; deletion refuses unreadable history 
   assert.deepEqual(tree(path.join(dataDir, PROJECT_RECORDS_DIRECTORY)), before);
   const blocked = await rpc(server, 'local.records.delete', deletion(snapshot, orphan));
   refused(blocked, 409, 'LOCAL_RECORDS_IN_USE');
-  assert.deepEqual(blocked.body.error?.details, {projectId: orphan, reason: 'PROCESSING_HISTORY_UNVERIFIED'});
+  assert.deepEqual(blocked.body.error?.details, {projectId: orphan, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'});
   assert.deepEqual(tree(path.join(dataDir, PROJECT_RECORDS_DIRECTORY)), before);
   rmSync(path.join(orphanFolder, 'history.db'));
   const result = await rpc(server, 'local.records.delete', deletion(snapshot, orphan));
@@ -114,6 +114,64 @@ test('listing leaves orphan records intact; deletion refuses unreadable history 
   refused(await rpc(server, 'local.records.delete', deletion(snapshot, orphan)), 404, 'LOCAL_RECORDS_NOT_FOUND');
   assert.deepEqual((await list(server)).records.map(row => row.projectId), [registered]);
 });
+
+for (const format of [5, 6]) {
+  test(`closed format ${format} history permission failures report definite refusals for trash and record deletion`,
+    {skip: process.platform === 'win32' || process.getuid?.() === 0}, async t => {
+      const f = fixture(t), dataDir = path.join(f.root, 'app');
+      const priorGate = process.env.MIOON_FORMAT6_DEV;
+      if (format === 6) process.env.MIOON_FORMAT6_DEV = '1';
+      else delete process.env.MIOON_FORMAT6_DEV;
+      t.after(() => {
+        if (priorGate === undefined) delete process.env.MIOON_FORMAT6_DEV;
+        else process.env.MIOON_FORMAT6_DEV = priorGate;
+      });
+      const first = await f.start(dataDir, 0, {localDraftChannel: 'development', projectFormatForTest: undefined});
+      const created = await rpc(first.server, 'project.create', {name: 'Cold history'});
+      assert.equal(created.body.ok, true);
+      const {id: projectId} = created.body.data as {id: string};
+      const detail = await rpc(first.server, 'project.get', {projectId}, {route: projectRpcPath(projectId)});
+      assert.equal(detail.body.ok, true);
+      const {projectFormatVersion, project} = detail.body.data as {projectFormatVersion: number; project: {revision: number}};
+      assert.equal(projectFormatVersion, format);
+      const registration = (await first.server.projectEntries.listRecent()).registered.find(item => item.project.projectId === projectId)!.project;
+      await first.server.close();
+      let nativeCalls = 0;
+      const {server, application} = await f.start(dataDir, 0, {localDraftChannel: 'development', projectFormatForTest: undefined,
+        projectTrash: {reserve: async () => ({trash: async () => {nativeCalls++;}, release() {}})}});
+      const identity = await list(server);
+      const {projectFile, fileIdentity} = registration;
+      const folder = projectLocation(serverAppDirectories(dataDir), projectId).localDir;
+      const history = path.join(folder, 'history.db');
+      const intact = tree(folder), projectBytes = readFileSync(projectFile);
+      const expected = {projectId, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'};
+      const awayDirectory = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-closed-history-away-'));
+      const away = path.join(awayDirectory, 'parked.mioon');
+      t.after(() => rmSync(awayDirectory, {recursive: true, force: true}));
+
+      for (const [target, mode] of [[folder, 0o400], [folder, 0o000], [history, 0o000]] as const) {
+        const originalMode = lstatSync(target).mode & 0o777;
+        chmodSync(target, mode);
+        try {
+          const trash = await rpc(server, 'project.delete', {requestId: randomUUID(), projectId, projectFile, fileIdentity,
+            expectedRevision: project.revision, confirmTrash: true});
+          refused(trash, 409, 'PROJECT_HOST_BUSY');
+          assert.deepEqual(trash.body.error?.details, expected);
+          renameSync(projectFile, away);
+          const deleted = await rpc(server, 'local.records.delete', deletion(identity, projectId));
+          refused(deleted, 409, 'LOCAL_RECORDS_IN_USE');
+          assert.deepEqual(deleted.body.error?.details, expected);
+        } finally {
+          chmodSync(target, originalMode);
+          if (existsSync(away)) renameSync(away, projectFile);
+        }
+        assert.deepEqual(tree(folder), intact);
+        assert.deepEqual(readFileSync(projectFile), projectBytes);
+      }
+      assert.equal(nativeCalls, 0);
+      assert.equal(application(db => db.prepare("SELECT count(*) AS n FROM app_operation_receipts WHERE operation='project.delete'").get()?.n), 0);
+    });
+}
 
 test('strict input, authentication, origin and both expected identities reject before even sweeping a tombstone', async t => {
   const f = fixture(t), dataDir = path.join(f.root, 'app'), projectId = randomUUID(); records(dataDir, projectId);
@@ -197,7 +255,7 @@ test('an uncertain deletion result cannot be fabricated as not-found, not-applie
   const identity = {appLibraryScope: 'a'.repeat(64), instanceId: randomUUID()}; let calls = 0;
   const service = createLocalRecordRpc({readIdentity: () => identity, assertMutationAllowed: createProjectServiceApplication(library).assertMutationAllowed,
     withProjectRecords:withRecordsQueue(library),
-    store: {list: library.localRecords.list, delete: async projectId => {calls++; await library.localRecords.delete(projectId); throw Error('synthetic delivery lost after real deletion');}}});
+    store: {list: library.localRecords.list, delete: async projectId => {calls++; await library.localRecords.delete(projectId); throw Object.assign(Error('synthetic permission failure after real deletion'), {code: 'EACCES'});}}});
   await assert.rejects(service.call('local.records.delete', deletion(identity, id)), error => {
     assert.ok(error instanceof AppError); assert.equal(error.code, 'LOCAL_RECORDS_DELETE_UNCERTAIN'); assert.equal(error.status, 503);
     assert.deepEqual(error.details, {...identity, projectId: id, mutationOutcome: 'unknown'}); return true;
