@@ -17,7 +17,6 @@ import {AGENT_TASK_FORMAT5_TOOLS_LOAD_DESCRIPTIONS} from '../packages/business/s
 import {sequenceInspectionSchemas} from '../packages/contracts/src/sequence-inspection.ts';
 import {schemas} from '../packages/contracts/src/index.ts';
 import {operationEffects} from '../packages/contracts/src/operation-effects.ts';
-import {timelineExportEstimateResponseSchema} from '../packages/contracts/src/timeline-export-estimate.ts';
 
 const at = '2026-01-01T00:00:00.000Z';
 const id = (n: number): string => `91000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -73,44 +72,43 @@ function fixture(t: test.TestContext): ProjectStore {
   return store;
 }
 
-test('format-5 Mio can load 4K delivery tools and read an estimate under the current project', async t => {
+test('Mio exposes 4K export tools only in the format-6 catalog', async t => {
   const store = fixture(t);
   const services = createServices(store, new Map());
   const tools = createAgentTaskTools({store, services});
   t.after(async () => {tools.dispose(); await services.drain();});
-  const operation = 'timeline.export.estimate';
-  const name = 'mioon_timeline_export_estimate';
-  assert.equal(agentTaskToolNamesForGroup('exports', 'format5').includes(name), true);
-  for (const frameTransaction of [false, true]) {
-    const legacy = listAgentTaskTools(frameTransaction);
-    assert.ok(!legacy.some(tool => tool.operation === operation));
-    assert.doesNotMatch(JSON.stringify(legacy.find(tool => tool.operation === 'timeline.render')!.parameters), /short_2160/);
+  const operation = 'timeline.export.estimate', name = 'mioon_timeline_export_estimate';
+  assert.equal(agentTaskToolNamesForGroup('exports', 'format5').includes(name), false);
+  assert.equal(agentTaskToolNamesForGroup('exports', 'format6').includes(name), true);
+  assert.equal(tools.list().some(tool => tool.operation === operation || tool.operation === 'timeline.render'), false);
+  for (const operation of ['timeline.export.preflight', 'timeline.export.capabilities']) {
+    assert.doesNotMatch(JSON.stringify(tools.list().find(tool => tool.operation === operation)!.parameters), /short_2160/);
   }
-  for (const operation of ['timeline.render', 'timeline.export.preflight', 'timeline.export.capabilities']) {
-    const tool = tools.list().find(tool => tool.operation === operation);
-    assert.ok(tool);
-    assert.match(JSON.stringify(tool.parameters), /short_2160/);
-  }
-  const renderInput = {expectedRevision: 1, purpose: 'export', exportSettings: {
-    profileId: 'mp4_h264_v1', resolution: 'short_2160', rateControl: {mode: 'bitrate', targetKbps: 4000},
-  }};
-  assert.equal(tools.prepare({projectId, operation: 'mioon_timeline_render', input: renderInput}).risk, 'local_irreversible');
-  assert.throws(() => tools.prepare({projectId, operation: 'mioon_timeline_render',
-    input: {expectedRevision: 1, purpose: 'preview'}}), {code: 'VALIDATION_ERROR'});
-  const prepared = tools.prepare({projectId, operation: name, input: {
-    expectedRevision: 1, profileId: 'mp4_h264_v1', rateControl: {mode: 'bitrate', targetKbps: 4000},
+  assert.throws(() => tools.prepare({projectId, operation: name, input: {
+    expectedRevision:1,profileId:'mp4_h264_v1',rateControl:{mode:'bitrate',targetKbps:4000},
+  }}), {code:'AGENT_TASK_TOOL_FORBIDDEN'});
+  const renders = () => store.db.prepare('SELECT count(*) AS count FROM exports').get()?.count;
+  const before = renders();
+  const attempted = tools.prepare({projectId,operation:'mioon_timeline_export_preflight',input:{
+    expectedRevision:1,exportSettings:{profileId:'mp4_h264_v1',resolution:'short_2160',
+      rateControl:{mode:'crf',quality:'standard'}},
   }});
-  assert.equal(prepared.risk, 'read_only');
-  assert.deepEqual(prepared.targets, []);
-  const result = await tools.execute(prepared, {
-    runId: id(90), stepId: id(91), requestId: id(91), beforeEffect() {},
-    recordInside() {assert.fail('reading an estimate has no atomic write');},
-  });
-  const estimate = timelineExportEstimateResponseSchema.parse(result.result);
-  assert.equal(estimate.projectId, projectId);
-  assert.equal(estimate.timelineRevision, 1);
-  assert.equal(estimate.estimates.find(row => row.resolution === 'short_2160')?.height, 3840);
-  assert.deepEqual(result.changes, []);
+  await assert.rejects(tools.execute(attempted,{runId:id(98),stepId:id(99),requestId:id(100),
+    beforeEffect:()=>{},recordInside:()=>assert.fail('The rejected check never writes')}),
+    (error:unknown)=>{
+      const failure=error as {code:string;status:number;details:{limit:string;actual:number;allowed:number}};
+      assert.equal(failure.code,'TIMELINE_LIMIT');
+      assert.equal(failure.status,409);
+      assert.deepEqual([failure.details.limit,failure.details.actual,failure.details.allowed],['outputEdge',3840,2520]);
+      return true;
+    });
+  assert.equal(renders(),before);
+  const format6 = listAgentTaskTools(false, true, true);
+  assert.equal(agentTaskToolCatalogProfile(format6), 'format6');
+  assert.ok(format6.some(tool => tool.operation === operation && tool.risk === 'read_only'));
+  for (const operation of ['timeline.render', 'timeline.export.preflight', 'timeline.export.capabilities']) {
+    assert.match(JSON.stringify(format6.find(tool => tool.operation === operation)!.parameters), /short_2160/);
+  }
 });
 
 test('sequence.inspect is a registered read operation with one format-5 tool', () => {

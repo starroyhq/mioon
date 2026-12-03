@@ -1,5 +1,5 @@
 import {z} from 'zod';
-import {TIMELINE_DELIVERY_MAX_EDGE, TIMELINE_EXPORT_RESOLUTIONS} from './timeline-output-geometry.ts';
+import {TIMELINE_DELIVERY_MAX_EDGE, TIMELINE_EXPORT_RESOLUTIONS,TIMELINE_LEGACY_EXPORT_RESOLUTIONS} from './timeline-output-geometry.ts';
 import {timelineExportRangeSchema, isTimelineExportRangeInput} from './timeline-export-range.ts';
 import {timelineExportSettingsSchema} from './timeline-export-profile.ts';
 
@@ -59,7 +59,7 @@ const estimateSchema = z.object({
 export const timelineExportEstimateResponseSchema = z.object({
   projectId: id, timelineId: id, timelineRevision: revision, expectedRevision: revision, fps,
   availableBytes: bytes.nullable(),
-  estimates: z.array(estimateSchema).length(TIMELINE_EXPORT_RESOLUTIONS.length),
+  estimates: z.array(estimateSchema).min(TIMELINE_LEGACY_EXPORT_RESOLUTIONS.length).max(TIMELINE_EXPORT_RESOLUTIONS.length),
 }).strict().refine(value => value.timelineRevision === value.expectedRevision &&
   value.estimates.every((row, index) => row.resolution === TIMELINE_EXPORT_RESOLUTIONS[index]), {
     message: 'Estimates must be bound to the requested revision and include every resolution.',

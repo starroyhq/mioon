@@ -2,7 +2,8 @@ export const TIMELINE_OUTPUT_RATIOS=Object.freeze(['9:16','16:9','1:1','4:3','3:
 export type TimelineOutputRatio=typeof TIMELINE_OUTPUT_RATIOS[number];
 export type TimelineOutputShortEdge=720|1080;
 export type TimelineOutputGeometry=Readonly<{fps:30;width:number;height:number}>;
-export const TIMELINE_EXPORT_RESOLUTIONS=Object.freeze(['native','short_360','short_720','short_1080','short_2160'] as const);
+export const TIMELINE_LEGACY_EXPORT_RESOLUTIONS=Object.freeze(['native','short_360','short_720','short_1080'] as const);
+export const TIMELINE_EXPORT_RESOLUTIONS=Object.freeze([...TIMELINE_LEGACY_EXPORT_RESOLUTIONS,'short_2160'] as const);
 export type TimelineOutputResolution=typeof TIMELINE_EXPORT_RESOLUTIONS[number];
 export const TIMELINE_EXPORT_4K_MAX_FPS=30;
 export const TIMELINE_DELIVERY_MAX_EDGE=4096;
@@ -53,6 +54,10 @@ export const TIMELINE_OUTPUT_PRESETS=Object.freeze([
   preset('ultrawide_720','超宽屏 21:9','21:9',720),
 ]);
 export const TIMELINE_OUTPUT_MAX_EDGE=Math.max(...TIMELINE_OUTPUT_PRESETS.map(({width,height})=>Math.max(width,height)));
+const timelineLegacyVideoBitrates=[2000,4000,8000] as const;
+export const LEGACY_TIMELINE_DELIVERY_LIMITS=Object.freeze({
+  outputEdge:geometryForRatio('21:9',1080).width, outputShortEdge:1080, bitrateKbps:Math.max(...timelineLegacyVideoBitrates),
+});
 export const DEFAULT_TIMELINE_OUTPUT_PRESET='portrait_1080';
 export type TimelineOutputPreset=typeof TIMELINE_OUTPUT_PRESETS[number];
 
@@ -115,9 +120,8 @@ export function isTimelineExportVideoKbps({width,height,rateControl}:{
   width:number;height:number;rateControl:{mode:'crf';crf:number}|{mode:'bitrate';targetKbps:number};
 }):boolean{
   if(rateControl.mode==='crf')return true;
-  const rates=[2000,4000,8000] as const;
   const ratio=(Object.keys(geometry2160) as TimelineOutputRatio[]).find(key=>geometry2160[key].width===width&&geometry2160[key].height===height);
-  if(!ratio)return rates.some(rate=>rate===rateControl.targetKbps);
+  if(!ratio)return timelineLegacyVideoBitrates.some(rate=>rate===rateControl.targetKbps);
   const source=geometryForRatio(ratio,1080);
-  return rates.some(rate=>timelineExportVideoKbps(rate,'short_2160',source)===rateControl.targetKbps);
+  return timelineLegacyVideoBitrates.some(rate=>timelineExportVideoKbps(rate,'short_2160',source)===rateControl.targetKbps);
 }

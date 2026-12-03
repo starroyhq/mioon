@@ -7,6 +7,7 @@ import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeli
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {inspectTimelineExportCapability} from './timeline-export-capabilities.ts';
 import {readTimelineExportBasis, timelineExportFrameRateIssue, timelineExportResourceError} from './timeline-export-estimate.ts';
+import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
 import {checkpoint,awaitProvider,boundedShutdown} from './operation-lifecycle.ts';
 import {isProjectStore} from './project-file/store.ts';
 import type {DatabaseSync} from 'node:sqlite';
@@ -105,6 +106,7 @@ export function createTimelineExportAdmissionServices(store: ExportAdmissionStor
   if((input.exportSettings as {resolution?: string}).resolution==='short_2160'){
    const basis=readTimelineExportBasis(store,input.projectId);
    if(basis){
+    if(basis.revision===input.expectedRevision)assertProjectTimelineOutputLimits(store.db,basis,input.exportSettings);
     const problem=timelineExportFrameRateIssue(basis.fps,input.exportSettings);
     if(problem){
      if(basis.revision===input.expectedRevision)throw timelineExportResourceError(problem);

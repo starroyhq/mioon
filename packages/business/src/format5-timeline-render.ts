@@ -18,6 +18,7 @@ import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
+import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
 type Row = Record<string, unknown>;
@@ -173,6 +174,7 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   }
   const rangeIssue = timelineExportRangeBoundsIssue(input, timeline.durationFrames);
   if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
+  assertProjectTimelineOutputLimits(store.db,timeline,input.exportSettings);
   const blockers = format5ExportBlockersFromTimeline(store.db, timeline, range);
   if (blockers.length) {
     const placeholder = blockers.find(blocker => blocker.code === 'PLACEHOLDER_CLIP');
@@ -182,5 +184,6 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
   }
   if (!projection.legacy.clips.length) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
   const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input) as Row;
+  assertProjectTimelineOutputLimits(store.db,projection.legacy,input.exportSettings,(frozen.delivery as Row|undefined)?.effective);
   return frozen;
 }

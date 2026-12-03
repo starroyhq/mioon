@@ -3,6 +3,7 @@ import {hasSampledTimelineReferences, prepareTimelineReferenceHashes} from './ti
 import {timelineExportRangeFields,isTimelineExportRangeWithinDuration} from '@mioon/contracts/timeline-export-range';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {createTimelineExportResourceServices, readTimelineExportBasis} from './timeline-export-estimate.ts';
+import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
 import type {TimelineExportResourceIssue} from '../../contracts/src/timeline-export-estimate.ts';
 import {timeline4kImageStagingIssue} from './timeline-image-staging.ts';
 import {timelineDeliveryNameFields} from '@mioon/contracts/timeline-delivery';
@@ -113,8 +114,10 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
    const projection=readFormat5RenderProjection(store as never,range);
    if(!projection)return {timeline:null,snapshot:null};
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot;
+   assertProjectTimelineOutputLimits(store.db,snapshot.timeline,input.exportSettings,(snapshot.delivery as {effective?:unknown}|undefined)?.effective);
    return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,
-    snapshot:freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot};
+    snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
@@ -150,6 +153,9 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    // metadata; the resource gate has no estimate for a malformed header.
    if(!(error instanceof AppError)||!['PROJECT_INVALID','INVALID_TIMELINE_SNAPSHOT'].includes(error.code))throw error;
   }
+  if(basis?.revision===input.expectedRevision&&basis){
+   assertProjectTimelineOutputLimits(store.db,basis,input.exportSettings);
+  }
   if(basis&&basis.revision===input.expectedRevision&&basis.durationFrames>0&&
      !timelineExportRangeBoundsIssue(input,basis.durationFrames)){
    const resourceIssues=resources.selectedIssues(input,basis);
@@ -183,7 +189,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   }
   let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;
   try{if(!hasSampledTimelineReferences(store,input.projectId))initial=readSnapshot(input);}
-  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return reportWithResourceWarning();}
+  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return reportWithResourceWarning();}
   if(initial?.timeline){
    report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;
    if(initial.snapshot&&initial.timeline.revision===input.expectedRevision&&
@@ -203,7 +209,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   try{await awaitProvider(()=>referenceEntry.task!,referenceSignal);referenceFence();referencePreparation=await referenceWork;initial=readSnapshot(input);}
   catch(error){
    checkpoint(external);if(stopped)checkpoint(referenceController.signal);if(hostEffectFailure)throw hostEffectFailure;
-   const failure=error as {code?: string};if(failure.code==='NOT_FOUND')throw error;
+   const failure=error as {code?: string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;
    const [status,code]=referenceTimedOut?['incomplete','PREFLIGHT_TIMEOUT']:classify(error);
    report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];
    if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot,initial.rangeTailId);report.checks.totalAssets=initial.snapshot.assets.length;}

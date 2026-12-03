@@ -14,9 +14,11 @@ import {OUTPUT_ARTIFACT_MAX_BYTES} from '../packages/contracts/src/output-artifa
 import {PROJECT_OUTPUT_FOLDERS} from '../packages/contracts/src/project-output-publication.ts';
 import type {TimelineExportEstimateResponse} from '../packages/contracts/src/timeline-export-estimate.ts';
 import {openStore} from '../packages/business/src/project-file/test-store.ts';
-import {readTimelineHeaderStorage} from '../packages/business/src/project-file/timeline-storage.ts';
+import {readTimelineHeaderStorage, readTimelineStorage} from '../packages/business/src/project-file/timeline-storage.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {createTimelineExportResourceServices, estimateTimelineExportRow} from '../packages/business/src/timeline-export-estimate.ts';
+import {legacyTimelineOutputIssue, assertProjectTimelineOutputLimits} from '../packages/business/src/timeline-export-format.ts';
+import type {TimelineRecord} from '../packages/business/src/timeline-inputs.ts';
 import {estimateVideoPicture} from '../packages/business/src/timeline-export-picture-estimate.ts';
 import {EXPORT_STAGING_DIRECTORY} from '../packages/business/src/output-artifact-storage.ts';
 import {createTimelinePreflightServices} from '../packages/business/src/timeline-preflight.ts';
@@ -28,6 +30,7 @@ import {png} from './helpers/timeline-image-fixtures.ts';
 const bitrate = {mode: 'bitrate', targetKbps: 4000} as const;
 const exportSettings = {profileId: 'mp4_h264_v1', resolution: 'short_2160', rateControl: bitrate} as const;
 const crf = {mode: 'crf', quality: 'standard'} as const;
+const legacySettings = {...exportSettings, resolution: 'short_1080'} as const;
 const crfSettings = {...exportSettings, rateControl: crf};
 const alwaysFits = () => true;
 const estimatedVideoPixels = (...args: Parameters<typeof estimateVideoPicture>) => estimateVideoPicture(...args).pixels;
@@ -65,16 +68,16 @@ async function fixture(t: test.TestContext, {availableBytes, memoryAllows}: {
   return {root, store, services, binding, estimateInput, clipId: timeline.clips[0]!.id, snapshot, get probes() {return probes;}};
 }
 
-test('estimate is a version-bound read of all five tiers and an optional exact export range', async t => {
+test('estimate is a version-bound read of the four format-4 tiers and an optional exact export range', async t => {
   const f = await fixture(t, {availableBytes: () => 2 ** 40});
   const before = f.snapshot();
   const result = await f.services.call('timeline.export.estimate', f.estimateInput) as TimelineExportEstimateResponse;
   assert.ok(timelineExportEstimateResponseSchema.safeParse(result).success);
-  assert.deepEqual(result.estimates.map(({resolution}) => resolution), ['native', 'short_360', 'short_720', 'short_1080', 'short_2160']);
+  assert.deepEqual(result.estimates.map(({resolution}) => resolution), ['native', 'short_360', 'short_720', 'short_1080']);
   assert.equal(result.availableBytes, 2 ** 40);
   const full = result.estimates.at(-1)!;
-  assert.deepEqual([full.width, full.height], [2160, 3840]);
-  assert.equal(full.estimatedBytes, Math.ceil((16_000 + 128) * 1000 / 8 * 3 * 1.01));
+  assert.deepEqual([full.width, full.height], [1080, 1920]);
+  assert.equal(full.estimatedBytes, Math.ceil((4_000 + 128) * 1000 / 8 * 3 * 1.01));
   assert.ok(full.estimatedSeconds > 0);
   assert.deepEqual(full.issues, []);
 
@@ -97,15 +100,14 @@ test('estimate is a version-bound read of all five tiers and an optional exact e
 
 test('resource blocks agree across estimates, preflight and direct admission without probing or queuing', async t => {
   let availableBytes = 1;
-  let withinMemoryBudget = true;
-  const f = await fixture(t, {availableBytes: () => availableBytes, memoryAllows: () => withinMemoryBudget});
+  const f = await fixture(t, {availableBytes: () => availableBytes});
   const before = f.snapshot();
   const estimate = await f.services.call('timeline.export.estimate', f.estimateInput) as TimelineExportEstimateResponse;
   const expected = estimate.estimates.at(-1)!.issues[0]!;
   assert.equal(expected.code, 'EXPORT_DISK_SPACE_INSUFFICIENT');
   assert.deepEqual(expected.details, {estimatedBytes: estimate.estimates.at(-1)!.estimatedBytes, availableBytes,
     location: 'output', requiredBytes: 8});
-  const preflightInput = {...f.binding, exportSettings};
+  const preflightInput = {...f.binding, exportSettings: legacySettings};
   const preflight = await f.services.call('timeline.export.preflight', preflightInput) as {status: string;issues: unknown[];checks: {checkedAssets: number}};
   assert.ok(isExportPreflightResponse(preflight, preflightInput));
   assert.equal(preflight.status, 'blocked');
@@ -120,12 +122,6 @@ test('resource blocks agree across estimates, preflight and direct admission wit
   assert.equal(f.probes, 0);
   assert.deepEqual(f.snapshot(), before);
   availableBytes = 2 ** 40;
-  withinMemoryBudget = false;
-  const lowMemory = await f.services.call('timeline.export.preflight', preflightInput) as {status: string;issues: {code: string}[]};
-  assert.equal(lowMemory.status, 'blocked');
-  assert.equal(lowMemory.issues[0]?.code, 'EXPORT_4K_MEMORY_INSUFFICIENT');
-  assert.deepEqual(f.snapshot(), before);
-  withinMemoryBudget = true;
   const accepted = await f.services.call('timeline.render', request);
   assert.equal(f.probes, 1);
   availableBytes = 0;
@@ -133,34 +129,52 @@ test('resource blocks agree across estimates, preflight and direct admission wit
   assert.equal(f.probes, 1, 'an exact accepted receipt wins over current disk space');
 });
 
-test('a saved transform beyond the 4K raster bound blocks preflight before a process can start', async t => {
-  const f = await fixture(t, {availableBytes: () => 2 ** 40});
-  const {timeline} = await f.services.call('timeline.clip.setTransform', {
+test('the 4K raster budget still accounts for the saved transform and available memory', async t => {
+  const f = await fixture(t);
+  await f.services.call('timeline.clip.setTransform', {
     ...f.binding, requestId: randomUUID(), clipId: f.clipId, transform: {
       profileId: CLIP_TRANSFORM_PROFILE, crop: {left: 0, right: 0, top: 0, bottom: 0},
       rotation: 45, keyframes: [{frame: 0, x: 0, y: 0, scale: 8}],
     },
-  }) as {timeline: {revision: number}};
-  const expectedRevision = timeline.revision;
-  const estimate = await f.services.call('timeline.export.estimate', {...f.estimateInput, expectedRevision}) as TimelineExportEstimateResponse;
-  const raster = estimate.estimates.at(-1)!.issues[0]!;
-  assert.equal(raster.code, 'EXPORT_4K_RASTER_UNSUPPORTED');
-  assert.deepEqual(estimate.estimates.find(row => row.resolution === 'short_1080')?.issues, []);
-  const preflightInput = {projectId: f.binding.projectId, expectedRevision, exportSettings};
-  const preflight = await f.services.call('timeline.export.preflight', preflightInput) as {status: string;issues: unknown[]};
-  assert.ok(isExportPreflightResponse(preflight, preflightInput));
-  assert.equal(preflight.status, 'blocked');
-  assert.deepEqual(preflight.issues, [raster]);
-  await assert.rejects(f.services.call('timeline.render', {...preflightInput, requestId: randomUUID(), purpose: 'export'}),
-    {code: 'EXPORT_4K_RASTER_UNSUPPORTED'});
+  });
+  const timeline = readTimelineStorage(f.store.db, f.binding.projectId)!.timeline as TimelineRecord;
+  const raster = {timeline, sourceSize: () => ({width: 16, height: 16})};
+  assert.equal(estimateTimelineExportRow(timeline, exportSettings, 90, null, alwaysFits, raster).issues[0]?.code,
+    'EXPORT_4K_RASTER_UNSUPPORTED');
+  assert.deepEqual(estimateTimelineExportRow(timeline, legacySettings, 90, null, () => false, raster).issues, []);
+  assert.equal(estimateTimelineExportRow(timeline, exportSettings, 90, null, () => false).issues[0]?.code,
+    'EXPORT_4K_MEMORY_INSUFFICIENT');
   assert.equal(f.probes, 0);
+});
+
+test('the frozen output gate accepts precisely 2520 pixels and 8000 kbps', async t => {
+  const {store} = await fixture(t);
+  const edge = {width: 2520, height: 1080};
+  const effective = {...edge, rateControl: {mode:'bitrate',targetKbps:8000}};
+  assert.doesNotThrow(() => assertProjectTimelineOutputLimits(store.db, edge, undefined, effective));
+  for (const [changed,details] of [
+    [{...effective,width:2521},{limit:'outputEdge',actual:2521,maximum:2520}],
+    [{...effective,rateControl:{mode:'bitrate',targetKbps:8001}},{limit:'bitrateKbps',actual:8001,maximum:8000}],
+  ] as const) {
+    assert.deepEqual(legacyTimelineOutputIssue(edge,undefined,changed),details);
+    assert.throws(() => assertProjectTimelineOutputLimits(store.db,edge,undefined,changed),
+      (error: unknown) => {
+        const failure=error as {code:string;status:number;details:typeof details & {allowed:number}};
+        assert.equal(failure.code,'TIMELINE_LIMIT');
+        assert.equal(failure.status,409);
+        assert.deepEqual([failure.details.limit,failure.details.actual,failure.details.allowed],
+          [details.limit,details.actual,details.maximum]);
+        return true;
+      });
+  }
+  assert.deepEqual(legacyTimelineOutputIssue({width:1080,height:1080},exportSettings),
+    {limit:'outputShortEdge',actual:2160,maximum:1080});
 });
 
 test('a CRF space warning survives preflight and allows an exact export request and replay', async t => {
   let availableBytes = 2 ** 40;
-  let memoryAllows = true;
   const space = () => availableBytes;
-  const f = await fixture(t, {availableBytes: space, memoryAllows: () => memoryAllows});
+  const f = await fixture(t, {availableBytes: space, memoryAllows: alwaysFits});
   const estimateInput = {...f.estimateInput, rateControl: crf};
   const baseline = await f.services.call('timeline.export.estimate', estimateInput) as TimelineExportEstimateResponse;
   // The fixture is a square image inside a portrait canvas (fitted CRF).
@@ -176,7 +190,7 @@ test('a CRF space warning survives preflight and allows an exact export request 
   assert.deepEqual(warning.details, {estimatedBytes, availableBytes, maxBytes: OUTPUT_ARTIFACT_MAX_BYTES,
     lowerBoundBytes: 8, warningThresholdBytes: estimatedBytes, location: 'output'});
 
-  const input = {...f.binding, exportSettings: crfSettings};
+  const input = {...f.binding, exportSettings: {...legacySettings,rateControl:crf}};
   const report = await f.services.call('timeline.export.preflight', input) as {status: string; issues: unknown[]; snapshotHash: string; checks: {checkedAssets: number}};
   assert.ok(isExportPreflightResponse(report, input), JSON.stringify(report));
   assert.equal(report.status, 'ready', JSON.stringify(report));
@@ -196,11 +210,6 @@ test('a CRF space warning survives preflight and allows an exact export request 
   assert.deepEqual(incomplete.issues.map(issue => issue.code), ['PREFLIGHT_BUDGET', warning.code]);
   assert.deepEqual(incomplete.issues[1], warning);
 
-  memoryAllows = false;
-  const blocked = await f.services.call('timeline.export.preflight', input) as {status: string; issues: {code: string}[]};
-  assert.equal(blocked.status, 'blocked');
-  assert.deepEqual(blocked.issues.map(issue => issue.code), ['EXPORT_4K_MEMORY_INSUFFICIENT']);
-  memoryAllows = true;
   const request = {...input, requestId: randomUUID(), purpose: 'export', preflightSnapshotHash: report.snapshotHash};
   const accepted = await f.services.call('timeline.render', request) as {status: string};
   assert.equal(accepted.status, 'queued');
@@ -392,7 +401,7 @@ test('disk guard budgets the exact unpublished remainder on a separate destinati
 
 test('runtime space failure is terminal, readable by export.get and Mio task.wait, and replays the accepted record', async t => {
   const {store, services, binding} = await fixture(t, {availableBytes: () => 2 ** 40});
-  const input = {...binding, requestId: randomUUID(), purpose: 'export', exportSettings};
+  const input = {...binding, requestId: randomUUID(), purpose: 'export', exportSettings: legacySettings};
   const queued = await services.call('timeline.render', input) as {id: string; status: string};
   assert.equal(queued.status, 'queued');
   const tools = createAgentTaskTools({store, services});
@@ -441,7 +450,7 @@ test('runtime space failure is terminal, readable by export.get and Mio task.wai
 
 test('worker shutdown during guarded admission keeps the original task queued', async t => {
   const {store, services, binding} = await fixture(t, {availableBytes: () => 2 ** 40});
-  const input = {...binding, requestId: randomUUID(), purpose: 'export', exportSettings};
+  const input = {...binding, requestId: randomUUID(), purpose: 'export', exportSettings: legacySettings};
   const queued = await services.call('timeline.render', input) as {id: string};
   const budget = new ExportDiskBudget();
   const readVolumes = () => ({staging: volume(1n, 100), output: volume(1n, 100)});
