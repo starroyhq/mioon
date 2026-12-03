@@ -120,12 +120,12 @@ export function createProjectTrash({manager, library, directories, signal, asser
         assertProjectFile(entry.projectFile);
         const historyDirectory = projectLocation(directories, input.projectId).localDir;
         const inspected = inspectClosedProjectForTrash({projectFile: entry.projectFile,
-          historyFile: id => path.join(projectLocation(directories, id).localDir, 'history.db'), assertMutationAllowed: assertAllowed, format4});
+          historyFile: id => path.join(projectLocation(directories, id).localDir, 'history.db'), assertMutationAllowed: assertAllowed, format4,
+          assertHistory: (db, id) => {if (hasPendingTimelineProcessing(db, id, 'history')) throw processingPending(id);}});
         if (inspected.identity.projectId !== input.projectId || inspected.generation.dev !== input.fileIdentity.dev
           || inspected.generation.ino !== input.fileIdentity.ino) throw sourceChanged();
         if (inspected.revision !== input.expectedRevision) throw failure('REVISION_CONFLICT', '项目版本已变化，请重新确认。');
         if (inspected.history?.hasBlockingMio) throw projectHostError('PROJECT_HOST_BUSY', {projectId: input.projectId});
-        if (inspected.history?.hasPendingProcessing) throw processingPending(input.projectId);
         const source: ProjectTrashIntent['source'] = {projectId: input.projectId, revision: inspected.revision,
           contentSequence: inspected.identity.contentSequence, contentToken: inspected.identity.contentToken, generation: inspected.generation};
         if (existing && canonicalJson(existing.source) !== canonicalJson(source)) throw sourceChanged();

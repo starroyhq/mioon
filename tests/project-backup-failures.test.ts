@@ -75,7 +75,7 @@ test('local-record deletion shares the source backup queue until a blocked recov
     assert.deepEqual(fs.readFileSync(intentFile),intent,'the admitted recovery intent is pinned by the shared queue');
     assert.equal(fs.existsSync(f.copyFile(backup.backupId)),true);assert.equal(fs.existsSync(input.projectFile),false);
     const other=randomUUID(),otherFolder=path.join(f.directories.dataDir,'records',other);fs.mkdirSync(otherFolder,{recursive:true,mode:0o700});
-    fs.writeFileSync(path.join(otherFolder,'history.db'),'independent orphan');
+    fs.writeFileSync(path.join(otherFolder,'keep'),'independent orphan without history');
     await rpc.call('local.records.delete',{projectId:other,expectedAppLibraryScope:applicationIdentity.appLibraryScope,expectedInstanceId:applicationIdentity.instanceId});
     assert.equal(fs.existsSync(otherFolder),false,'another project does not wait behind the source recovery');assert.equal(removed,false);
     gate.resolve();const restored=await restoring;await removing;
