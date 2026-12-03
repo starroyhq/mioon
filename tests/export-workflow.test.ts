@@ -14,6 +14,9 @@ type Render = (props: Record<string, unknown>) => unknown;
 const nodes=(tree: unknown): UiNode[]=>Array.isArray(tree)?tree.flatMap(nodes):tree&&typeof tree==='object'?[tree as UiNode,...nodes((tree as UiNode).props?.children)]:[];
 
 const find=(tree: unknown,id: string): UiNode=>(nodes(tree).find(node=>node.props?.['data-testid']===id) as UiNode);
+const previewAwaitingRecovery = (tree: unknown): boolean | undefined =>
+ nodes(tree).find(node => node.type === 'Provider' && node.props.value &&
+  typeof node.props.value === 'object' && 'awaitingRecovery' in node.props.value)?.props.value.awaitingRecovery;
 function harness(initial: Record<string, unknown> = {}) {
  const slots: unknown[]=[],effects:(()=>unknown)[]=[],calls:string[]=[];let visible=true,confirmation=async()=>true;const cleanups=new Map<number,()=>void>();let cursor=0,context=1,props: Record<string, unknown>={phase:'idle',children:'retained controls',onTasks:()=>calls.push('tasks'),...initial};
  const react={createElement:(type: unknown,props: Record<string, unknown>,...children: unknown[])=>({type,props:{...props,children:children.length===1?children[0]:children}}),createContext:()=>({Provider:'Provider'}),useContext:()=>context,
@@ -77,6 +80,7 @@ test('held submission stays on confirmation until the matching export receipt ar
  tree=h.render({submitting:true,exportBusy:true,pendingExport:true,pendingRecovery:'original request'});
  assert.equal(find(tree,'export-workflow').props['data-step'],3);
  assert.equal(find(tree,'export-workflow-result').props.hidden,true);
+ assert.equal(previewAwaitingRecovery(tree),false);
  tree=h.render({submitting:false,exportBusy:false,pendingExport:false,record:{id:'accepted-export',status:'queued'}});
  assert.equal(find(tree,'export-workflow').props['data-step'],4);
  assert.ok(find(tree,'export-workflow-activity'));
@@ -111,6 +115,7 @@ test('settled uncertainty displays recovery in the current step without encoding
   assert.equal(nodes(result).find(node=>node.type==='h2')?.props.children,'导出结果待确认');
   assert.ok(find(result,'recover-original'));
   assert.equal(find(result,'export-workflow-activity'),undefined);
+  assert.equal(previewAwaitingRecovery(tree),true);
  }
  const checked=h.render({exportBusy:false,pendingExport:false,pendingRecovery:null});
  assert.equal(find(checked,'export-workflow').props['data-step'],1);
@@ -133,6 +138,7 @@ test('reopening preserves the presentation of an in-flight, uncertain or acknowl
    tree=h.render(props);
    assert.equal(find(tree,'export-workflow').props['data-step'],step);
    assert.equal(Boolean(find(tree,'export-workflow-activity')),'record' in props);
+   assert.equal(previewAwaitingRecovery(tree),props===unknown);
   }
  }
  assert.deepEqual(h.calls,[]);
@@ -146,6 +152,7 @@ test('a checked discard starts a fresh review while a replacement without proof 
   const tree=h.render(verified?{phase:'idle',pendingExport:false,pendingRecovery:null}:{});
   assert.equal(find(tree,'export-workflow').props['data-step'],verified?1:4);
   assert.equal(Boolean(find(tree,'check-original')),!verified);
+  assert.equal(previewAwaitingRecovery(tree),!verified);
   assert.equal(find(tree,'export-workflow-next').props.disabled,true);
   if (verified) assert.equal(find(h.render({phase:'ready'}),'export-workflow-next').props.disabled,false);
   assert.deepEqual(h.calls,[]);

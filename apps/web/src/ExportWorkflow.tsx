@@ -16,7 +16,12 @@ type Step = 1 | 2 | 3 | 4 | 5;
 export interface ExportWorkflowRecord { readonly id: string; readonly projectId?: string; readonly status: string; readonly progress?: number; readonly url?: string; readonly assetId?: string; readonly snapshot?: unknown; readonly error?: unknown }
 const WorkflowContext = createContext<Step>(1);
 const WorkflowNavigateContext=createContext<(step:Step)=>void>(()=>{});
-const WorkflowMediaContext = createContext<{record: ExportWorkflowRecord | null; enabled: boolean; projectId?: string | null}>({record:null,enabled:false});
+const WorkflowMediaContext = createContext<{
+  record: ExportWorkflowRecord | null;
+  enabled: boolean;
+  awaitingRecovery: boolean;
+  projectId?: string | null;
+}>({record:null,enabled:false,awaitingRecovery:false});
 export function ExportWorkflowBack({disabled}: {disabled?: boolean}){const navigate=useContext(WorkflowNavigateContext),{t}=useI18n();return <WorkbenchButton variant="ghost" disabled={disabled} onClick={()=>navigate(2)} data-testid="export-workflow-back">{t('redesign.export.previous')}</WorkbenchButton>;}
 export const useExportWorkflowStep = () => useContext(WorkflowContext);
 export const useExportWorkflowMedia = () => useContext(WorkflowMediaContext);
@@ -81,7 +86,7 @@ export default function ExportWorkflow({ preview, children, phase, submitting, e
   }
   // The output downloads at its project's address; a stored url is not one.
   const downloadHref=record?mediaUrl(record.projectId||projectId,record.assetId):'',downloadable=downloadEnabled&&succeeded&&record&&downloadHref;
-  return <WorkflowContext.Provider value={step}><WorkflowNavigateContext.Provider value={choose}><WorkflowMediaContext.Provider value={{record:record??null,enabled:Boolean(downloadable),projectId:projectId??null}}><div className="export-workflow" data-testid="export-workflow" data-step={step}>
+  return <WorkflowContext.Provider value={step}><WorkflowNavigateContext.Provider value={choose}><WorkflowMediaContext.Provider value={{record:record??null,enabled:Boolean(downloadable),awaitingRecovery,projectId:projectId??null}}><div className="export-workflow" data-testid="export-workflow" data-step={step}>
     <aside className="export-workflow-preview">{preview}</aside>
     <div className="export-workflow-main">
       <ol className="export-workflow-steps" aria-label={t('redesign.export.steps')}>
