@@ -212,10 +212,11 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    const trackFn=(timeline: TimelineRecord,id: string)=>timeline.tracks.find(t=>t.id===id)!;
    validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true,exportRange:validation.exportRange});
    validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,processing:true,exportRange:validation.exportRange});
-   assertTimelineExportPlan(validation as never,savedAssets as never);
+   assertTimelineExportPlan(validation as never,savedAssets as never,format);
   }
   catch(error){
-   report.issues=[issue(error instanceof AppError&&error.code==='TIMELINE_SEGMENT_LIMIT'?error.code:'INVALID_TIMELINE_SNAPSHOT')];
+   report.issues=[error instanceof AppError&&error.code==='TIMELINE_SEGMENT_LIMIT'
+     ? {...issue(error.code),message:error.message} : issue('INVALID_TIMELINE_SNAPSHOT')];
    return report;
   }
   const remaining=limits.timeoutMs-(performance.now()-started);

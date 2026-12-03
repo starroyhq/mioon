@@ -5,6 +5,7 @@ import {volumeEnvelopeField,volumeEnvelopeSnapshotFields,isVolumeEnvelopeProcess
 import {getTimelineAudioRoleIssue,timelineAudioRoleSnapshotFields} from '../../contracts/src/timeline-audio-role.ts';
 import {isTimelineExportDuration,timelineExportRangeFields} from '@mioon/contracts/timeline-export-range';
 import {LEGACY_TIMELINE_LIMITS,TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import {timelineDeliveryNameFields} from '@mioon/contracts/timeline-delivery';
 import {projectTimelineColourPlan} from '../../contracts/src/timeline-colour.ts';
 import {isClipLayoutRect, type ClipLayout} from '../../contracts/src/timeline-clip-layout.ts';
@@ -118,9 +119,11 @@ export function freezeTimelineSnapshot(timeline: TimelineRecord,assets: Readonly
 /** Preflight and fresh enqueue share the renderer's transition and segment
  * admission. A history replay reads its existing receipt before planning. */
 export function assertTimelineExportPlan(snapshot: Parameters<typeof assertTransitionImageBudget>[0] & Parameters<typeof planTimelineExportRange>[0],
- assets: ReadonlyMap<string, ManagedAssetRecord>): void {
+ assets: ReadonlyMap<string, ManagedAssetRecord>, format?: number): void {
  assertTransitionImageBudget(snapshot);
- planTimelineExportRange(transitionPlanSnapshot(snapshot,timelineTransitionRegions(snapshot.timeline,assets)));
+ const maxSegments=supportsProjectFormatCapability(format,'timeline.render.extendedLimits')
+  ?TIMELINE_LIMITS.maxSegments:LEGACY_TIMELINE_LIMITS.maxSegments;
+ planTimelineExportRange(transitionPlanSnapshot(snapshot,timelineTransitionRegions(snapshot.timeline,assets)),maxSegments);
 }
 
 const legacySavedLimits=Object.freeze({fps:TIMELINE_LIMITS.framesPerSecond,width:1080,height:1920,tracks:TIMELINE_LIMITS.maxTracks,

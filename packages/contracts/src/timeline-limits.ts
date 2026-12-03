@@ -29,7 +29,10 @@ export const LEGACY_TIMELINE_LIMITS = Object.freeze({
   maxSegments: 2 * FORMAT5_RENDER_LIMITS.clips,
 });
 
-export const TIMELINE_SEGMENT_LIMIT_MESSAGE = `导出最多支持 ${TIMELINE_LIMITS.maxSegments} 个分段。请减少片段中的空隙或转场再试。`;
+export function timelineSegmentLimitMessage(maxSegments: number): string {
+  return `导出最多支持 ${maxSegments} 个分段。请减少片段中的空隙或转场再试。`;
+}
+export const TIMELINE_SEGMENT_LIMIT_MESSAGE = timelineSegmentLimitMessage(TIMELINE_LIMITS.maxSegments);
 
 export function isTimelineExportLimitCode(code: unknown): code is 'TIMELINE_LIMIT' | 'TIMELINE_SEGMENT_LIMIT' {
   return code === 'TIMELINE_LIMIT' || code === 'TIMELINE_SEGMENT_LIMIT';

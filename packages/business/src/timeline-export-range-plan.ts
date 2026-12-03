@@ -1,7 +1,7 @@
 import {timelineCompositionSegments} from '@mioon/contracts/timeline-segments';
 import {timelineExportOutputFrames} from '@mioon/contracts/timeline-export-range';
 import type {TimelineExportRange} from '@mioon/contracts/timeline-export-range';
-import {LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS, TIMELINE_SEGMENT_LIMIT_MESSAGE} from '@mioon/contracts/timeline-limits';
+import {LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS, timelineSegmentLimitMessage} from '@mioon/contracts/timeline-limits';
 import {AppError} from '../../contracts/src/app-error.ts';
 
 export {TIMELINE_SEGMENT_LIMIT_MESSAGE} from '@mioon/contracts/timeline-limits';
@@ -35,16 +35,16 @@ export interface TimelineExportRangePlan {
 
 /** No defaults are written to the snapshot. In particular, absent-range and
  * explicit full-span plans retain the original graph's exact argument strings. */
-export function planTimelineExportRange(snapshot: TimelineExportRangePlanInput): TimelineExportRangePlan {
+export function planTimelineExportRange(snapshot: TimelineExportRangePlanInput, maxSegments: number = TIMELINE_LIMITS.maxSegments): TimelineExportRangePlan {
   const outputFrames = timelineExportOutputFrames(snapshot);
   const {timeline} = snapshot;
   const start = snapshot.exportRange?.startFrame ?? 0;
   const end = snapshot.exportRange?.endFrame ?? timeline.durationFrames;
   const segments: TimelineExportRangeSegment[] = [];
   const composition = timelineCompositionSegments(timeline);
-  if (composition.length > TIMELINE_LIMITS.maxSegments) {
-    throw new AppError('TIMELINE_SEGMENT_LIMIT', TIMELINE_SEGMENT_LIMIT_MESSAGE, 400,
-      {maxSegments: TIMELINE_LIMITS.maxSegments, actualSegments: composition.length});
+  if (composition.length > maxSegments) {
+    throw new AppError('TIMELINE_SEGMENT_LIMIT', timelineSegmentLimitMessage(maxSegments), 400,
+      {maxSegments, actualSegments: composition.length});
   }
   for (const {beginFrame, endFrame} of composition) {
     const from = Math.max(beginFrame, start), to = Math.min(endFrame, end);

@@ -1,19 +1,20 @@
 import {AppError} from '../../contracts/src/app-error.ts';
-import {FORMAT5_RENDER_LIMITS, formatRenderLimitDuration, type TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
+import {formatRenderLimitDuration, type TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
 import {isTimelineRenderRecord} from '../../contracts/src/timeline-acknowledgement.ts';
 import {FORMAT5_TIMELINE_FORMAT} from '../../contracts/src/timeline-replacement.ts';
-import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
+import {PROJECT_FORMAT_CAPABILITIES, supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 
 export type {TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
 type RecordValue = Record<string, unknown>;
 type RenderProjection = {durationFrames?: unknown; clips?: unknown; subtitles?: unknown};
 export type Format5RenderProof = {projectId: unknown; requestId: unknown};
+const {format5Limits} = PROJECT_FORMAT_CAPABILITIES['timeline.render.extendedLimits'];
 const object = (value: unknown): value is RecordValue => value !== null && typeof value === 'object' && !Array.isArray(value);
 const count = (value: unknown): number => Array.isArray(value) ? value.length : 0;
 const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
 const violation = (limit: TimelineLimitIssue['limit'], actual: unknown): TimelineLimitIssue | null =>
-  typeof actual === 'number' && Number.isSafeInteger(actual) && actual > FORMAT5_RENDER_LIMITS[limit]
-    ? {limit, actual, maximum: FORMAT5_RENDER_LIMITS[limit]} : null;
+  typeof actual === 'number' && Number.isSafeInteger(actual) && actual > format5Limits[limit]
+    ? {limit, actual, maximum: format5Limits[limit]} : null;
 const countLabels = {clips: ['片段','个'], assets: ['素材','个'], subtitleCues: ['字幕','条']} as const;
 
 function limitMessage({limit,actual,maximum}: TimelineLimitIssue): string {
@@ -28,7 +29,7 @@ function limitMessage({limit,actual,maximum}: TimelineLimitIssue): string {
 export function timelineLimitError(issue: TimelineLimitIssue, proof?: Format5RenderProof): AppError {
   return new AppError('TIMELINE_LIMIT', limitMessage(issue), 409, {
     ...issue, requiredCapability: 'timeline.render.extendedLimits',
-    maxClips: FORMAT5_RENDER_LIMITS.clips, maxDurationFrames: FORMAT5_RENDER_LIMITS.durationFrames,
+    maxClips: format5Limits.clips, maxDurationFrames: format5Limits.durationFrames,
     ...(proof ? {mutationOutcome: 'not_applied', operation: 'timeline.render', ...proof} : {}),
   });
 }
@@ -41,9 +42,13 @@ function projectionLimit(timeline: RenderProjection, assets: number): TimelineLi
     ?? violation('timelineBytes', bytes(timeline));
 }
 
-export function assertFormat5RenderProjectionLimits(timeline: RenderProjection, assets: number, proof?: Format5RenderProof,
-  rangeEnd?: number): void {
-  const issue = violation('durationFrames', rangeEnd) ?? projectionLimit(timeline, assets);
+export function assertReleasedRenderRangeLimit(endFrame: number | undefined, proof?: Format5RenderProof): void {
+  const issue = violation('durationFrames', endFrame);
+  if (issue) throw timelineLimitError(issue, proof);
+}
+
+export function assertFormat5RenderProjectionLimits(timeline: RenderProjection, assets: number, proof?: Format5RenderProof): void {
+  const issue = projectionLimit(timeline, assets);
   if (issue) throw timelineLimitError(issue, proof);
 }
 

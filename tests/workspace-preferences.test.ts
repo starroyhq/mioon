@@ -14,6 +14,8 @@ import {projectFileIdentity} from '../packages/business/src/app-db/index.ts';
 import {parseWorkspacePreferencesState} from '../packages/business/src/workspace-preferences.ts';
 import {schemas} from '@mioon/contracts';
 import {defaultWorkspaceState, reconcileWorkspaceState, type WorkspaceState} from '../apps/web/src/workspace-state.ts';
+import {durableWorkspaceState} from '../apps/web/src/workspace-preferences.ts';
+import {LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
 import type { Store as WorkspaceStore } from '@mioon/business/store-contract';
 
 const copy = <T>(value: T): T => structuredClone(value);
@@ -22,6 +24,16 @@ const state = () => {
   delete (value.shared as unknown as Record<PropertyKey,unknown>).assetSearch;
   return value;
 };
+
+test('extended playback keeps the shared preferences in the released range', () => {
+  const playback = state();
+  playback.editing.playhead = TIMELINE_LIMITS.maxFrames;
+  assert.throws(() => parseWorkspacePreferencesState(playback), {code: 'VALIDATION_ERROR'});
+  const saved = durableWorkspaceState(playback);
+  assert.deepEqual(parseWorkspacePreferencesState(saved), saved);
+  assert.equal(saved.editing.playhead, LEGACY_TIMELINE_LIMITS.maxFrames);
+  assert.equal(playback.editing.playhead, TIMELINE_LIMITS.maxFrames);
+});
 const at = (value: unknown, path: readonly (string|number)[]) => path.reduce<unknown>((result,key)=>(result as Record<PropertyKey,unknown>)[key],value) as Record<PropertyKey,unknown>;
 const set = (value:unknown,path:readonly (string|number)[],replacement?:unknown)=>{at(value,path.slice(0,-1))[path.at(-1)!]=replacement;return value;};
 const protectedTables = ['projects', 'assets', 'shots', 'nodes', 'edges', 'jobs', 'versions', 'exports', 'timelines', 'timeline_requests', 'timeline_history', 'timeline_history_cursors', 'reference_requests', 'idempotency', 'job_events'];

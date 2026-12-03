@@ -737,7 +737,7 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
     return rpc(host.server, projectId);
   };
 
-  await t.test('last release reads the exact frame, clip, asset and subtitle limits', async () => {
+  await t.test('last release reads the exact frame, clip, asset and subtitle limits', async sub => {
     const file = fixtureProjectFile(directories.projectsDir, 'Render at limit');
     const store = newStore(file), {projectId} = store;
     const input = renderLimitInput(projectId, 'export');
@@ -774,10 +774,10 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
         'timeline.fps.change': () => read('sequence.preview', {...previewInput, formatIntent: {side: 'timeline',
           operation: {kind: 'timeline-fps', fps: 25}}}),
       };
-      for (const [name, minimum] of Object.entries(PROJECT_FORMAT_CAPABILITIES)) {
-        if (minimum <= FORMAT5_PROJECT_SCHEMA_VERSION) continue;
+      for (const [name, {minimumFormat}] of Object.entries(PROJECT_FORMAT_CAPABILITIES)) {
+        if (minimumFormat <= FORMAT5_PROJECT_SCHEMA_VERSION) continue;
         const capability = name as ProjectFormatCapability;
-        await t.test(`format 5 refuses ${capability} before writing`, async () => {
+        await sub.test(`format 5 refuses ${capability} before writing`, async () => {
           assert.equal(supportsProjectFormatCapability(FORMAT5_PROJECT_SCHEMA_VERSION, capability), false);
           const before = snapshot();
           let outcome: unknown;

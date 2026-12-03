@@ -19,7 +19,7 @@ import {createServices,hash} from '../packages/business/src/services.ts';
 import {startWorker} from '../packages/business/src/jobs.ts';
 import {setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
 import {createTimelineRecoveryBoundary,readTimelineReceipt, type TimelineRecoveryInput} from '../packages/business/src/timeline-recovery.ts';
-import {createLocalDelivery,LOCAL_DELIVERY_FILENAME} from '@mioon/business/local-delivery';
+import {createLocalDelivery,LOCAL_DELIVERY_FILENAME,safeLocalDeliveryError} from '@mioon/business/local-delivery';
 import {LOCAL_DELIVERY_LIMITS,createLocalDeliverySchemas} from '@mioon/contracts/local-delivery';
 import {schemas,isTimelineMutationResponse,hasRequestNotAppliedProof,publicValue,AppError} from '@mioon/contracts';
 
@@ -77,6 +77,20 @@ test('immutable preparation precedes dispatch; one pending reservation rejects c
   assert.equal(prepared.intent!.outcome.status,'pending');assert.deepEqual(prepared.intent!.input,input.input);assert.equal(prepared.intentRevision,1);assert.equal(f.calls.length,0);assert.equal(f.snapshot(),before);
   assert.deepEqual(f.delivery.prepare(input),prepared);assert.throws(()=>f.delivery.prepare(f.prepare(prepared)),code('LOCAL_DELIVERY_CONFLICT'));
   assert.throws(()=>f.delivery.prepare({...input,intentId:randomUUID()}),code('LOCAL_DELIVERY_CONFLICT'));assert.ok(contract.envelope.safeParse(f.get()).success);
+});
+
+test('a segment limit refusal from admission leaves no delivery intent and keeps its details', async t=>{
+  const f=await fixture(t), before=f.snapshot(), draftBefore=f.draftState();
+  const details={maxSegments:200,actualSegments:201};
+  const refusal=new AppError('TIMELINE_SEGMENT_LIMIT','导出最多支持 200 个分段。',400,details);
+  f.setGuards({assertRenderAdmission:()=>{throw refusal;}});
+  assert.throws(()=>f.delivery.prepare(f.prepare()), error=>{
+    assert.deepEqual(safeLocalDeliveryError(error),{status:400,code:'TIMELINE_SEGMENT_LIMIT',message:refusal.message,details});
+    return true;
+  });
+  assert.equal(f.snapshot(),before);
+  assert.equal(f.draftState(),draftBefore);
+  assert.equal(f.calls.length,0);
 });
 
 test('actual shared render accepts once, atomically clears only its captured draft and retains exact original receipt',async t=>{

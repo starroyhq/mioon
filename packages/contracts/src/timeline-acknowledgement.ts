@@ -19,7 +19,7 @@ import {isTimelineExportSnapshot,timelineExportSettingsSchema,TIMELINE_EXPORT_CA
 import {TIMELINE_SUBTITLE_OPERATIONS,timelineSubtitleSchemas,isTimelineSubtitleSnapshotProfile} from './timeline-subtitles.ts';
 import {timelineFormatSchemas,timelineFrameSetSchema,timelineOutputPreset} from './timeline-format.ts';
 import {TIMELINE_RELATIVE_SUBTITLE_PROFILE_ID} from './timeline-subtitle-profile.ts';
-import {FORMAT5_TIMELINE_FORMAT, isTimelineRecord, isTimelineReplacementResponse, type TimelineRecord, type TimelineRecordOptions} from './timeline-replacement.ts';
+import {FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT, isSequenceTimelineFormat, isTimelineRecord, isTimelineReplacementResponse, type TimelineRecord, type TimelineRecordOptions} from './timeline-replacement.ts';
 import {sourceFrameCount} from './source-range.ts';
 import {SUBJECT_MUTATION_OPERATIONS} from './subjects.ts';
 import {REFERENCE_MUTATION_OPERATIONS} from './reference-acknowledgement.ts';
@@ -37,24 +37,24 @@ const digest = (value: unknown): value is string => typeof value === 'string' &&
 const encoder = new TextEncoder();
 const baseFields = ['projectId', 'expectedRevision', 'requestId'];
 const baseClipFields = ['trackId', 'name', 'startFrame', 'durationFrames', 'sourceInFrame', 'rect', 'gain', 'fadeInFrames', 'fadeOutFrames', 'colour', 'audioRole', 'volumeEnvelope'];
-// Format 5 alone may carry the clip sound flags; formats 3/4 keep the closed list.
+// Native sequence formats may carry the clip sound flags.
 const format5ClipFields = ['muted', 'soundOnly'];
 const clipFieldsFor = (options: TimelineRecordOptions): string[] =>
-  options.format === FORMAT5_TIMELINE_FORMAT ? [...baseClipFields, ...format5ClipFields] : [...baseClipFields];
+  isSequenceTimelineFormat(options.format) ? [...baseClipFields, ...format5ClipFields] : [...baseClipFields];
 const provenance = ['versionId', 'shotId', 'jobId'];
 const same = (a: unknown, b: unknown): boolean => object(a) && object(b)
   ? Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(key => Object.hasOwn(b, key) && same(a[key], b[key]))
   : a === b;
 // Only this typed field compares arrays. Other legacy array semantics stay closed.
-const sameVolumeEnvelope = (a: unknown, b: unknown): boolean => {
+const sameVolumeEnvelope = (a: unknown, b: unknown, maxFrames: number): boolean => {
   if(a===null||b===null)return a===b;
-  if(!isVolumeEnvelope(a,LEGACY_TIMELINE_LIMITS.maxFrames)||!isVolumeEnvelope(b,LEGACY_TIMELINE_LIMITS.maxFrames))return false;
+  if(!isVolumeEnvelope(a,maxFrames)||!isVolumeEnvelope(b,maxFrames))return false;
   const left = a as VolumeEnvelope, right = b as VolumeEnvelope;
   return left.profileId===right.profileId && left.points.length===right.points.length &&
     left.points.every((point,index)=>point.frame===right.points[index].frame&&point.multiplier===right.points[index].multiplier);
 };
-const hasFields = (value: unknown, input: unknown, keys: readonly string[]): boolean => keys.every(key => (input as Rec)[key] === undefined ||
-  (key==='volumeEnvelope'?sameVolumeEnvelope((value as Rec)[key],(input as Rec)[key]):same((value as Rec)[key], (input as Rec)[key])));
+const hasFields = (value: unknown, input: unknown, keys: readonly string[], maxFrames: number = LEGACY_TIMELINE_LIMITS.maxFrames): boolean => keys.every(key => (input as Rec)[key] === undefined ||
+  (key==='volumeEnvelope'?sameVolumeEnvelope((value as Rec)[key],(input as Rec)[key],maxFrames):same((value as Rec)[key], (input as Rec)[key])));
 const baseInput = (input: unknown): boolean => object(input) && uuid(input.projectId) && text(input.requestId, 8, 200) && integer(input.expectedRevision, 1);
 const operationInput = (input: unknown, required: readonly string[] = [], optional: readonly string[] = []): boolean => baseInput(input) && fields(input, [...baseFields, ...required], optional);
 const patchInput = (patch: unknown, allowed: readonly string[]): boolean => object(patch) && Object.keys(patch).length > 0 && Object.keys(patch).every(key => allowed.includes(key) && patch[key] !== undefined);
@@ -95,10 +95,13 @@ function acknowledgementContracts(format: TimelineRecordOptions['format']) {
   };
 }
 const legacyContracts = acknowledgementContracts(undefined);
-const format5Contracts = acknowledgementContracts(FORMAT5_TIMELINE_FORMAT);
+const sequenceContracts = {
+  [FORMAT5_TIMELINE_FORMAT]: acknowledgementContracts(FORMAT5_TIMELINE_FORMAT),
+  [FORMAT6_TIMELINE_FORMAT]: acknowledgementContracts(FORMAT6_TIMELINE_FORMAT),
+};
 export function isTimelineMutationResponse(operation: unknown, input: unknown, value: unknown,
   options: TimelineRecordOptions = {}): boolean {
-  const contracts = options.format === FORMAT5_TIMELINE_FORMAT ? format5Contracts : legacyContracts;
+  const contracts = isSequenceTimelineFormat(options.format) ? sequenceContracts[options.format] : legacyContracts;
   const {loudnessApply: loudnessApplyContracts, shotSync: shotSyncContracts, sceneSplit: sceneSplitContracts,
     crossfade: crossfadeContracts, clipGains: clipGainsContracts, clipTransform: clipTransformContracts,
     clipTransition: clipTransitionContracts} = contracts;
@@ -122,6 +125,8 @@ export function isTimelineMutationResponse(operation: unknown, input: unknown, v
   if (operation === 'timeline.render') return operationInput(input, ['purpose'], ['preflightSnapshotHash','exportSettings','deliveryName','exportRange']) && isTimelineRenderRecord(value, input, options);
   if (request.expectedRevision === Number.MAX_SAFE_INTEGER || !isTimelineRecord(value, {...options, projectId: request.projectId}) || value.revision !== (request.expectedRevision as number) + 1) return false;
   const timeline = value as TimelineRecord;
+  const maxFrames = supportsProjectFormatCapability(options.format, 'timeline.render.extendedLimits')
+    ? TIMELINE_LIMITS.maxFrames : LEGACY_TIMELINE_LIMITS.maxFrames;
   const target = timeline.clips.find(clip => clip.id === request.clipId);
   switch (operation) {
     case 'timeline.subtitle.add':
@@ -147,8 +152,8 @@ export function isTimelineMutationResponse(operation: unknown, input: unknown, v
     case 'timeline.clip.add': {
       const clipFields = clipFieldsFor(options);
       const optionalClipFields = clipFields.filter(key => !['trackId', 'startFrame', 'durationFrames'].includes(key));
-      if (!operationInput(input, ['assetId', 'trackId', 'startFrame', 'durationFrames'], optionalClipFields) || !uuid(request.assetId) || !uuid(request.trackId) || !integer(request.startFrame, 0, LEGACY_TIMELINE_LIMITS.maxFrames) || !integer(request.durationFrames, 1, LEGACY_TIMELINE_LIMITS.maxFrames) || Object.hasOwn(request,'volumeEnvelope')&&!isVolumeEnvelope(request.volumeEnvelope,request.durationFrames)) return false;
-      return timeline.clips.some(clip => clip.assetId === request.assetId && hasFields(clip, request, clipFields) &&
+      if (!operationInput(input, ['assetId', 'trackId', 'startFrame', 'durationFrames'], optionalClipFields) || !uuid(request.assetId) || !uuid(request.trackId) || !integer(request.startFrame, 0, maxFrames) || !integer(request.durationFrames, 1, maxFrames) || Object.hasOwn(request,'volumeEnvelope')&&!isVolumeEnvelope(request.volumeEnvelope,request.durationFrames)) return false;
+      return timeline.clips.some(clip => clip.assetId === request.assetId && hasFields(clip, request, clipFields, maxFrames) &&
         clip.sourceInFrame === (request.sourceInFrame as number | undefined ?? 0) && clip.gain === (request.gain as number | undefined ?? 1) &&
         same(clip.rect, request.rect ?? {x: 0, y: 0, width: timeline.width, height: timeline.height}) &&
         provenance.every(key => !Object.hasOwn(clip, key)) &&
@@ -156,13 +161,13 @@ export function isTimelineMutationResponse(operation: unknown, input: unknown, v
     }
     case 'timeline.clip.update': {
       const clipFields = clipFieldsFor(options);
-      return operationInput(input, ['clipId', 'patch']) === true && uuid(request.clipId) && patchInput(request.patch, clipFields) && Boolean(target && hasFields(target, request.patch, Object.keys(request.patch as Rec)));
+      return operationInput(input, ['clipId', 'patch']) === true && uuid(request.clipId) && patchInput(request.patch, clipFields) && Boolean(target && hasFields(target, request.patch, Object.keys(request.patch as Rec), maxFrames));
     }
     case 'timeline.clip.remove':
     case 'timeline.clip.rippleRemove':
       return operationInput(input, ['clipId']) && uuid(request.clipId) && !target;
     case 'timeline.clip.split':
-      if (!operationInput(input, ['clipId', 'atFrame']) || !uuid(request.clipId) || !integer(request.atFrame, 0, LEGACY_TIMELINE_LIMITS.maxFrames) || !target || target.startFrame + target.durationFrames !== request.atFrame || (target.fadeOutFrames ?? 0) !== 0) return false;
+      if (!operationInput(input, ['clipId', 'atFrame']) || !uuid(request.clipId) || !integer(request.atFrame, 0, maxFrames) || !target || target.startFrame + target.durationFrames !== request.atFrame || (target.fadeOutFrames ?? 0) !== 0) return false;
       return timeline.clips.some(right => right.id !== target.id && right.startFrame === request.atFrame && splitEnvelopeMatches(target,right) &&
         ['trackId', 'assetId', 'name', 'rect', 'layout', 'gain', 'colour', 'audioRole', ...provenance].every(key => Object.hasOwn(right, key) === Object.hasOwn(target, key) && same(right[key], target[key])) &&
         (right.sourceInFrame === target.sourceInFrame + target.durationFrames || right.sourceInFrame === 0 && target.sourceInFrame === 0) &&

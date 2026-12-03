@@ -40,7 +40,7 @@ Restored workspaces retain their existing restrictions. Inherited records remain
 
 ## Resources and ownership
 
-- Maximum measured interval: 54,000 timeline frames at 30 fps, or 30 minutes, with at most 600 generated segments under the shared timeline limits.
+- Maximum measured interval at 30 fps: 18,000 frames (10 minutes) with up to 200 segments in format 5, or 54,000 frames (30 minutes) with up to 600 segments in format 6.
 - Exact audio length: 1,600 stereo sample frames per output frame, up to 86,400,000 stereo frames and 691,200,000 streamed PCM bytes.
 - Measurement budget: 120 seconds through 10 minutes and 200 segments. Add 100 ms per extra second of output (round up to a millisecond) for PCM streaming and 500 ms per extra generated segment for its probe and ownership checks. At the shared upper bounds the budget is 440 seconds, including the direct-child termination allowance. Queue admission, probes, streaming and completion share this deadline. Each probe retains its 10-second cap and the capability proof retains its tighter 15-second deadline.
 - The worker reuses its frozen relational validation while the project database generation is stable. It checks cancellation, the attempt and staged file identities per PCM block. Probe/decode boundaries and a changed generation still run full validation. Full checks run again before AAC and publication.

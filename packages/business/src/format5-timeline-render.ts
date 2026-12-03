@@ -18,7 +18,7 @@ import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
-import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, type Format5RenderProof} from './timeline-format5-render-limits.ts';
+import {assertFormat5RenderProjectionLimits, assertFormat5RenderSnapshotLimits, assertReleasedRenderRangeLimit, type Format5RenderProof} from './timeline-format5-render-limits.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import type {ProjectStore} from './project-file/store.ts';
@@ -109,9 +109,9 @@ function format5RenderShape(timeline: Format5Timeline, range: Format5ExportRange
   return {legacy, rangeTailId};
 }
 
-function assertShapeLimits(legacy: TimelineRecord, proof?: Format5RenderProof, rangeEnd?: number): void {
+function assertShapeLimits(legacy: TimelineRecord, proof?: Format5RenderProof): void {
   const assets = new Set(legacy.clips.map(clip => clip.assetId).filter(id => typeof id === 'string'));
-  assertFormat5RenderProjectionLimits(legacy, assets.size, proof, rangeEnd);
+  assertFormat5RenderProjectionLimits(legacy, assets.size, proof);
 }
 
 /** This part of export checking runs even when sources still need hashing. */
@@ -121,7 +121,8 @@ export function assertFormat5RenderShapeLimits(timeline: Format5Timeline, range:
     assertTimelineProcessingSize(timeline);
     return;
   }
-  assertShapeLimits(format5RenderShape(timeline, null).legacy, proof, range?.endFrame);
+  assertReleasedRenderRangeLimit(range?.endFrame, proof);
+  assertShapeLimits(format5RenderShape(timeline, null).legacy, proof);
 }
 
 /** Pure projection read; no file/probe work and no write. */
@@ -210,9 +211,10 @@ export function freezeFormat5RenderSnapshot(store: ProjectStore, input: {
       : '时间线还有未生成片段或待选版本的片段，不能导出。', 409, {blockers});
   }
   if (!projection.legacy.clips.length) throw new AppError('EMPTY_TIMELINE', '请先向时间线添加片段', 409);
-  const extended = supportsProjectFormatCapability(timelineRecordFormatOf(store.db), 'timeline.render.extendedLimits');
+  const format = timelineRecordFormatOf(store.db);
+  const extended = supportsProjectFormatCapability(format, 'timeline.render.extendedLimits');
   const frozen = freezeTimelineSnapshot(projection.legacy, projection.assets, input.exportSettings, input,
     options?.assertRenderLimits && !extended ? snapshot => assertFormat5RenderSnapshotLimits(snapshot, options.proof) : undefined);
-  assertTimelineExportPlan(frozen as never,projection.assets);
+  assertTimelineExportPlan(frozen as never,projection.assets,format);
   return frozen;
 }
