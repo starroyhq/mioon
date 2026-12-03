@@ -3,6 +3,7 @@ import {message} from '../../../packages/i18n/src/index.ts';
 
 const messages = {
   clips: 'export.limit.clips', assets: 'export.limit.assets', subtitleCues: 'export.limit.subtitleCues',
+  outputEdge: 'export.limit.outputEdge', outputShortEdge: 'export.limit.outputShortEdge', bitrateKbps: 'export.limit.bitrateKbps',
 } as const;
 
 export function timelineRenderLimitMessage(error: unknown) {
@@ -12,6 +13,6 @@ export function timelineRenderLimitMessage(error: unknown) {
   if (!issue) return undefined;
   const {limit,actual,maximum} = issue;
   if (limit === 'durationFrames') return message('export.limit.duration', {duration:formatRenderLimitDuration(actual)});
-  if (limit === 'clips' || limit === 'assets' || limit === 'subtitleCues') return message(messages[limit], {actual,maximum});
+  if (Object.hasOwn(messages, limit)) return message(messages[limit as keyof typeof messages], {actual,maximum});
   return message('export.limit.content');
 }

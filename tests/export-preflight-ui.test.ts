@@ -293,6 +293,39 @@ function renderPanel(props: Record<string, unknown>): RenderNode {
   return ((module.exports as {default: (props: Record<string, unknown>) => RenderNode}).default)({ canCheck: true, onCheck() {}, onExport() {}, ...props });
 }
 
+test('the first capability refusal reports output limits in the check panel without probing media', async () => {
+  const settings = {profileId: 'mp4_h264_float_checked_v2', resolution: 'short_2160', rateControl: {mode: 'crf', quality: 'standard'}};
+  for (const [details, reason] of [
+    [{limit: 'outputEdge', actual: 4096, maximum: 2520}, '导出最长边为 4096 像素，超过 2520 像素的上限，请选择较低的分辨率。'],
+    [{limit: 'outputShortEdge', actual: 2160, maximum: 1080}, '导出短边为 2160 像素，超过 1080 像素的上限，请选择较低的分辨率。'],
+    [{limit: 'bitrateKbps', actual: 8001, maximum: 8000}, '导出码率为 8001 kbps，超过 8000 kbps 的上限，请选择较低的码率。'],
+  ] as const) {
+    const error = Object.assign(new Error('Untrusted raw server output'), {
+      code: 'TIMELINE_LIMIT', status: 409, details: {...details, allowed: details.maximum},
+    });
+    const calls: string[] = [];
+    const controller = createExportPreflightController({
+      readCapabilities: async () => { calls.push('capability'); throw error; },
+      read: async () => { calls.push('media'); return report(); },
+    });
+    controller.setContext(context({exportSettings: settings}));
+    controller.setVisible(true);
+    await controller.check();
+
+    const state = controller.getState();
+    assert.deepEqual(calls, ['capability']);
+    assert.equal(state.phase, 'blocked');
+    assert.equal(state.binding, null);
+    assert.equal(state.uncheckedIntent, null);
+    assert.deepEqual(state.limitIssue, details);
+    const panel = renderPanel({state, exportSettings: settings});
+    const alerts = nodes(panel).filter(node => node.props.role === 'alert').map(textOf);
+    assert.deepEqual(alerts, [reason]);
+    assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+    assert.equal(nodes(panel).some(node => node.props['data-testid'] === 'export-capability-status'), false);
+  }
+});
+
 test('definite prepare refusals consume only the old confirmation and show their reason in the check panel', async () => {
   for (const [error, reason] of [
     [new LocalDeliveryRequestError('Synthetic limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),

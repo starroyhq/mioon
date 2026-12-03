@@ -2759,6 +2759,24 @@ export const timelineDeliveryMessages = {
     "en": "The timeline has {actual} subtitle cues, exceeding the limit of {maximum}.",
     "ja": "タイムラインの字幕数は {actual} 件で、上限の {maximum} 件を超えています。"
   },
+  "export.limit.outputEdge": {
+    "zh-Hans": "导出最长边为 {actual} 像素，超过 {maximum} 像素的上限，请选择较低的分辨率。",
+    "zh-Hant": "匯出最長邊為 {actual} 像素，超過 {maximum} 像素的上限，請選擇較低的解析度。",
+    "en": "The export’s longest edge is {actual} pixels, exceeding the {maximum}-pixel limit. Choose a lower resolution.",
+    "ja": "書き出しの長辺は {actual} ピクセルで、上限の {maximum} ピクセルを超えています。解像度を下げてください。"
+  },
+  "export.limit.outputShortEdge": {
+    "zh-Hans": "导出短边为 {actual} 像素，超过 {maximum} 像素的上限，请选择较低的分辨率。",
+    "zh-Hant": "匯出短邊為 {actual} 像素，超過 {maximum} 像素的上限，請選擇較低的解析度。",
+    "en": "The export’s shorter edge is {actual} pixels, exceeding the {maximum}-pixel limit. Choose a lower resolution.",
+    "ja": "書き出しの短辺は {actual} ピクセルで、上限の {maximum} ピクセルを超えています。解像度を下げてください。"
+  },
+  "export.limit.bitrateKbps": {
+    "zh-Hans": "导出码率为 {actual} kbps，超过 {maximum} kbps 的上限，请选择较低的码率。",
+    "zh-Hant": "匯出位元率為 {actual} kbps，超過 {maximum} kbps 的上限，請選擇較低的位元率。",
+    "en": "The export bitrate is {actual} kbps, exceeding the {maximum} kbps limit. Choose a lower bitrate.",
+    "ja": "書き出しのビットレートは {actual} kbps で、上限の {maximum} kbps を超えています。ビットレートを下げてください。"
+  },
   "export.limit.content": {
     "zh-Hans": "时间线内容超出上限，请减少片段或字幕后再试。",
     "zh-Hant": "時間軸內容超出上限，請減少片段或字幕後再試。",
