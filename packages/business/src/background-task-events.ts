@@ -1,6 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {AppError} from '../../contracts/src/app-error.ts';
-import type {BackgroundTaskKind} from '../../contracts/src/project-registry.ts';
+import type {BackgroundTaskKind as IndexedBackgroundTaskKind} from '../../contracts/src/project-registry.ts';
 
 /** A real COMMIT already happened. Never translate this into domain failure or
  * nonacceptance, and never use it as permission to repeat a remote submission. */
@@ -16,7 +16,14 @@ export function safeBackgroundTaskIndexError(error: unknown): {code: string; mes
     details: {mutationOutcome: 'unknown', ...(typeof projectId === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(projectId) ? {projectId} : {})}};
 }
 
-export type {BackgroundTaskKind};
+// Processing uses the same live notifications but belongs only to project history.
+export const MAX_ACTIVE_TIMELINE_PROCESSING_TASKS = 64;
+export type BackgroundTaskKind = IndexedBackgroundTaskKind | 'timeline-processing';
+
+export function isIndexedBackgroundTask<T extends {readonly kind: BackgroundTaskKind}>(task: T):
+  task is T & {readonly kind: IndexedBackgroundTaskKind} {
+  return task.kind !== 'timeline-processing';
+}
 export interface BackgroundTaskRef {readonly kind: BackgroundTaskKind; readonly taskId: string}
 type Listener = (changes: readonly BackgroundTaskRef[]) => void;
 interface Events {readonly pending: Map<string, BackgroundTaskRef>; readonly listeners: Set<Listener>; readonly admissions: Set<Listener>; readonly uncertainties: Set<Listener>; flushing: boolean}

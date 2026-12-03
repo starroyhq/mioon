@@ -8,6 +8,7 @@ import {createProjectStore} from '../packages/business/src/project-file/store.ts
 import {createProjectBackgroundState, pauseUnavailableBackgroundTask,markBackgroundTaskInvalid} from '../packages/business/src/background-task-state.ts';
 import {markBackgroundTaskChanged, subscribeBackgroundTaskChanges} from '../packages/business/src/background-task-events.ts';
 import type {BackgroundTaskRef} from '../packages/business/src/background-task-events.ts';
+import {BACKGROUND_TASK_INDEX_LIMITS} from '../packages/contracts/src/project-registry.ts';
 import {FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/domains/sequence.ts';
 
 function fixture(t: TestContext, initialise = true, format6 = false) {
@@ -77,6 +78,27 @@ test('format-6 processing history is projected by stable ID and only unfinished 
   });
   assert.deepEqual(state.snapshot(), [{kind: 'timeline-processing', taskId, classification: 'terminal', keepAlive: false, reason: null, taskRevision: 2}]);
   assert.equal(observed.length, 1);
+});
+
+test('processing uses its own quota when the full legacy index and history are loaded', t => {
+  const {store, job} = fixture(t, false, true);
+  store.tx(() => {
+    for (let n = 0; n < BACKGROUND_TASK_INDEX_LIMITS.project; n++) store.put('jobs', job());
+  });
+  const insert = store.db.prepare(`INSERT INTO timeline_processing_tasks
+    (id,projectId,demandKey,kind,state,revision,requestId,input,updatedAt)
+    VALUES (?,?,?,'reverse','queued',1,?,'{}','2026-12-03T00:00:00.000Z')`);
+  const enqueue = (number: number) => {
+    const taskId = randomUUID();
+    insert.run(taskId, store.projectId, String(number).padStart(64, '0'), randomUUID());
+    markBackgroundTaskChanged(store.db, 'timeline-processing', taskId);
+  };
+  store.tx(() => enqueue(1));
+  const state = createProjectBackgroundState(store);
+  store.tx(() => enqueue(2));
+  assert.equal(state.snapshot().filter(task => task.kind === 'timeline-processing').length, 2);
+  assert.equal(state.snapshot().filter(task => task.kind === 'job').length, BACKGROUND_TASK_INDEX_LIMITS.project);
+  assert.throws(() => store.tx(() => store.put('jobs', job())), {code: 'BACKGROUND_TASK_INDEX_LIMIT'});
 });
 
 test('post-COMMIT uncertainty pauses every affected live identity, survives due reads and never resurrects terminal work', t => {

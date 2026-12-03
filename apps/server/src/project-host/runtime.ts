@@ -1,3 +1,4 @@
+import {isIndexedBackgroundTask} from '../../../../packages/business/src/background-task-events.ts';
 import {handleMioRulesHttp} from '../mio-rules-http.ts';
 import {AppError} from '@mioon/contracts';
 import {parseTimelinePreviewMediaQuery, TIMELINE_PREVIEW_MEDIA_QUERY} from '@mioon/contracts/timeline-preview-media';
@@ -154,7 +155,7 @@ export async function composeHostedProject(context: ProjectHostContext, library:
   releaseCoverForCleanup = removeCoverObserver;
   cover.refresh();
   const unfinishedTasks = (): readonly UnfinishedTask[] => {
-    return project.backgroundTasks.snapshot().filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind,
+    return project.backgroundTasks.snapshot().filter(isIndexedBackgroundTask).filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind,
       taskId: task.taskId, phase: task.keepAlive ? 'active' : 'blocked', reason: task.reason, sourceHistory, taskRevision: task.taskRevision}));
   };
   async function handle({req, res, url, route, signal, rpcBody}: ProjectRequest): Promise<boolean> {

@@ -478,6 +478,18 @@ test('command-line cleanup failure preserves the original startup error', async 
   assert.equal(runtime.records.warnings[0], 'CLI_RUNTIME_CLEANUP_FAILED: Unable to finish local command-line runtime cleanup.');
 });
 
+test('closing the last native window quits on Windows but keeps the Mac backend running', async t => {
+  const runtime = await harness(t);
+  await runtime.initial(); await runtime.success();
+  runtime.get("process.platform = 'darwin'");
+  runtime.app.emit('window-all-closed');
+  assert.equal(runtime.records.quits, 0);
+  runtime.get("process.platform = 'win32'");
+  runtime.app.emit('window-all-closed');
+  assert.equal(runtime.records.quits, 1);
+  await until(() => runtime.records.finished === 1);
+});
+
 test('approved quit waits for command-line sessions before stopping the HTTP utility', async t => {
   const closing = deferred();
   const runtime = await harness(t, {closeCliRuntime: () => closing.promise});

@@ -68,11 +68,11 @@ test('real frozen v3 DDL has its retained independent digest and upgrades only t
   } finally {library.close();}
 });
 
-test('frozen v4 preserves archived index and accepts the independent timeline processing kind after upgrade', t => {
+test('frozen v4 preserves archived index and refuses processing kinds without changing its bytes', t => {
   const f = seed(t, 4), before = inspect(f.file, retained);
   assert.equal(createHash('sha256').update(JSON.stringify(inspect(f.file, readAppSchema))).digest('hex'), '2ed1111e2e87865ef3f400f2615393b52040e6679d60632a30afa9d60baa37eb');
   assert.deepEqual(inspect(f.file, readAppSchema), expectedAppSchema(4));
-  const indexed = inspect(f.file, db => db.prepare('SELECT rowid,* FROM background_task_index').all());
+  const bytes = digest(f.file), indexed = inspect(f.file, db => db.prepare('SELECT rowid,* FROM background_task_index').all());
   const library = openAppLibrary({dataDir: f.dataDir});
   try {
     assert.deepEqual(readAppSchema(library.db), expectedAppSchema());
@@ -80,11 +80,15 @@ test('frozen v4 preserves archived index and accepts the independent timeline pr
     assert.deepEqual(retained(library.db), before);
     assert.deepEqual(library.db.prepare('SELECT rowid,* FROM background_task_index').all(), indexed);
     assert.deepEqual(library.taskIndex.listProject(f.projectId), [{...f.entry, ...f.archived}]);
-    const processing = {...f.entry, kind: 'timeline-processing' as const, sourceHistory: f.archived.sourceHistory,
+    const processing = {...f.entry, taskId: randomUUID(), kind: 'timeline-processing' as const, sourceHistory: f.archived.sourceHistory,
       phase: 'active' as const, reason: null, revision: 1, taskRevision: 1};
-    library.taskIndex.upsert(processing);
-    assert.deepEqual(library.taskIndex.listProject(f.projectId).find(task => task.kind === 'timeline-processing'), processing);
+    assert.throws(() => library.taskIndex.upsert(processing as never));
+    assert.throws(() => library.db.prepare('INSERT INTO background_task_index VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(processing.projectId, processing.kind, processing.taskId, processing.sourceHistory, processing.phase,
+        processing.reason, processing.revision, processing.taskRevision, JSON.stringify(processing)));
+    assert.deepEqual(library.taskIndex.listProject(f.projectId), [{...f.entry, ...f.archived}]);
   } finally {library.close();}
+  assert.equal(digest(f.file), bytes);
 });
 
 test('an unknown v4 structure is refused without a migration write', t => {
@@ -139,14 +143,14 @@ for (const scope of ['project', 'application'] as const) test(`legacy task rows 
 });
 
 const points = ['after-rename', 'after-create', 'after-copy', 'after-drop', 'after-version', 'before-commit', 'after-commit'] as const;
-function isPoint(sql: string, point: typeof points[number], version: 3 | 4): boolean {
+function isPoint(sql: string, point: typeof points[number], version: 3): boolean {
   return point === 'after-rename' ? sql.startsWith('ALTER TABLE background_task_index RENAME')
     : point === 'after-create' ? sql.startsWith('CREATE TABLE background_task_index(')
       : point === 'after-copy' ? sql.startsWith('INSERT INTO background_task_index(rowid,')
         : point === 'after-drop' ? sql === `DROP TABLE background_task_index_v${version}`
           : point === 'after-version' ? sql === `UPDATE schema_version SET version=${version + 1} WHERE version=${version}` : sql === 'COMMIT';
 }
-for (const version of [3, 4] as const) for (const point of points) test(`application v${version}→${version + 1} failure ${point} leaves a whole old or upgraded profile`, t => {
+for (const version of [3] as const) for (const point of points) test(`application v${version}→${version + 1} failure ${point} leaves a whole old or upgraded profile`, t => {
   const f = seed(t, version), before = inspect(f.file, retained), exec = DatabaseSync.prototype.exec;
   let upgrading = false, hit = false;
   const mock = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string): void {
@@ -157,7 +161,7 @@ for (const version of [3, 4] as const) for (const point of points) test(`applica
   });
   assert.throws(() => openAppLibrary({dataDir: f.dataDir}), {code: 'APP_LIBRARY_INVALID'}); mock.mock.restore(); assert.equal(hit, true);
   inspect(f.file, db => {
-    const retainedVersion = point === 'after-commit' ? version === 3 ? 4 : APP_LIBRARY_SCHEMA_VERSION : version;
+    const retainedVersion = point === 'after-commit' ? APP_LIBRARY_SCHEMA_VERSION : version;
     assert.equal(db.prepare('SELECT version FROM schema_version').get()!.version, retainedVersion);
     assert.deepEqual(readAppSchema(db), expectedAppSchema(retainedVersion));
     assert.deepEqual(retained(db), before); assert.equal(db.prepare('SELECT data FROM background_task_index').get()!.data, f.index);
@@ -165,7 +169,7 @@ for (const version of [3, 4] as const) for (const point of points) test(`applica
   const next = openAppLibrary({dataDir: f.dataDir}); try {assert.deepEqual(readAppSchema(next.db), expectedAppSchema());} finally {next.close();}
 });
 
-for (const version of [3, 4] as const) for (const point of ['after-copy', 'after-version', 'before-commit', 'after-commit'] as const)
+for (const version of [3] as const) for (const point of ['after-copy', 'after-version', 'before-commit', 'after-commit'] as const)
   test(`application v${version}→${version + 1} SIGKILL ${point} preserves source records and recovers exactly`, t => {
     const f = seed(t, version), before = inspect(f.file, retained), module = new URL('../packages/business/src/app-db/schema.ts', import.meta.url).href;
     const script = `import {DatabaseSync} from 'node:sqlite';
@@ -186,7 +190,7 @@ for (const version of [3, 4] as const) for (const point of ['after-copy', 'after
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, f.file, point], {env: testEnv(), stdio: 'ignore', timeout: 30_000});
     assert.equal(result.signal, 'SIGKILL');
     inspect(f.file, db => {
-      const retainedVersion = point === 'after-commit' ? version === 3 ? 4 : APP_LIBRARY_SCHEMA_VERSION : version;
+      const retainedVersion = point === 'after-commit' ? APP_LIBRARY_SCHEMA_VERSION : version;
       assert.equal(db.prepare('SELECT version FROM schema_version').get()!.version, retainedVersion);
       assert.deepEqual(readAppSchema(db), expectedAppSchema(retainedVersion));
       assert.deepEqual(retained(db), before); assert.equal(db.prepare('SELECT data FROM background_task_index').get()!.data, f.index);

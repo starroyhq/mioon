@@ -10,7 +10,7 @@ import {processingInputWithClipSchema as inputWithClipSchema, processingReasonSc
 import type {ProcessingInput, ProcessingInputWithClip, ProcessingTaskRow, ProcessingTaskState as TaskState,
   ProcessingTaskResult as TaskResult} from '../../../contracts/src/timeline-processing-storage.ts';
 import {compileTimeMap, restoreTimeMap, timeMapPlanInfo} from '../../../contracts/src/timeline-time-map.ts';
-import {markBackgroundTaskChanged} from '../background-task-events.ts';
+import {markBackgroundTaskChanged, MAX_ACTIVE_TIMELINE_PROCESSING_TASKS} from '../background-task-events.ts';
 import {pauseUnavailableBackgroundTask, markBackgroundTaskInvalid} from '../background-task-state.ts';
 import {verifiedManagedHash, sameManagedFile, validateManagedSource} from '../managed-media.ts';
 import type {ManagedFileIdentity} from '../managed-media.ts';
@@ -46,7 +46,6 @@ type Task = Omit<ProcessingTaskRow, 'input' | 'result'> & {
 };
 type PreviewDemand = ProcessingDemand & {readonly opticalTaskId?: string; readonly offFallback?: ProcessingDemand};
 const activeState = (state: TaskState) => state === 'queued' || state === 'running';
-const maxOutstanding = 64;
 // Allow the current browser player to finish loading and seeking the optical
 // preview while it still reads the already-issued off preview.
 const opticalHandoffGraceMs = 15_000;
@@ -242,7 +241,7 @@ export function createTimelineProcessingService(store: ProjectStore, options: Pr
     const live = withPreviewVariants(demands);
     reconcilePins(live);
     const launches: Task[] = [];
-    let slots = maxOutstanding - running.size;
+    let slots = MAX_ACTIVE_TIMELINE_PROCESSING_TASKS - running.size;
     store.tx(() => {
       for (const demand of live) {
         const prior = taskForKey(demand.demandKey);
@@ -291,8 +290,8 @@ export function createTimelineProcessingService(store: ProjectStore, options: Pr
     assertEffect(ownerSignal);
     cache.reap(projectId, () => assertEffect(ownerSignal));
     const prior = db.prepare(`SELECT * FROM main.timeline_processing_tasks
-      WHERE projectId=? AND state IN ('queued','running') ORDER BY id LIMIT ?`).all(projectId, maxOutstanding + 1);
-    if (prior.length > maxOutstanding) throw new AppError('SPEED_PROCESSING_UNAVAILABLE', '待查证的变速任务过多。', 409);
+      WHERE projectId=? AND state IN ('queued','running') ORDER BY id LIMIT ?`).all(projectId, MAX_ACTIVE_TIMELINE_PROCESSING_TASKS + 1);
+    if (prior.length > MAX_ACTIVE_TIMELINE_PROCESSING_TASKS) throw new AppError('SPEED_PROCESSING_UNAVAILABLE', '待查证的变速任务过多。', 409);
     store.tx(() => {
       for (const row of prior) {
         const task = decode(row);
@@ -711,7 +710,7 @@ export function createTimelineProcessingService(store: ProjectStore, options: Pr
     }
     const demand = currentDemands().find(value => value.demandKey === initial.demandKey);
     if (!demand) throw stale();
-    if (running.has(initial.id) || activeState(initial.state) || item(initial).status === 'ready' || running.size >= maxOutstanding) {
+    if (running.has(initial.id) || activeState(initial.state) || item(initial).status === 'ready' || running.size >= MAX_ACTIVE_TIMELINE_PROCESSING_TASKS) {
       throw new AppError('SPEED_PROCESSING_BUSY', '当前任务不能重试。', 409);
     }
     assertEffect(ownerSignal);
