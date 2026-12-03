@@ -24,6 +24,8 @@ import {errorView} from './helpers/test-error.ts';
 import {schemaObjects, withoutForeignKeys, withoutProcessTargetRevisions} from './helpers/project-database.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 
 interface RecoveryInput {projectId: string; name: string; providerId: string; model: string; prompt: string;
   options: Record<string, unknown>; requestId: string; [key: string]: unknown}
@@ -93,6 +95,80 @@ async function fixture(t: import('node:test').TestContext, {autoRun = true, gene
   return f;
 }
 const state = (f: RecoveryFixture, id: string, expected: string) => until(async () => {const value = await f.get(id); return value.state === expected && value;}, `${id} -> ${expected}`);
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`image companion conflict on ${format} is terminal and readable after downgrade`, {
+  timeout: 120_000,
+}, async t => {
+  const volume = await mountProjectVolumeFixture(t, format);
+  if (!volume) return;
+  const projectFile = path.join(volume.mount, 'Film.mioon');
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const options = {projectFile, locate: () => ({localDir: path.join(volume.root, 'local'),
+    cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'temp')})};
+  const app = path.join(volume.root, 'app'), request = inputFor(projectId);
+  const bytes = await png();
+  const metadata = {...await validatePng(bytes), isMock: true, providerRequestId: null, usage: null};
+  const store = openServerTestStore(options, app);
+  let visible = '', companion = '', edited!: Buffer, generated = 0;
+  const services = createServices(store, new Map(), {env: {}, imageOptions: {
+    generate: async (_input, {beforeDispatch}) => {generated++;beforeDispatch?.();return {bytes, metadata};},
+    fault(point) {
+      if (point !== 'after_media_publication') return;
+      companion = nativeAppleDoubleFixture(visible, 'external edit during image registration');
+      edited = readFileSync(companion);
+      throw Error('Stop before image registration');
+    },
+  }});
+  setProjectOutputPublicationTestHooks(store, {fault(point, proof, workingFile) {
+    if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+    if (point === 'after_visible_create') visible = path.join(volume.mount, proof.relativePath);
+  }});
+  const trigger = (opened: typeof store) => opened.db.prepare(
+    "SELECT sql FROM main.sqlite_schema WHERE name='image_task_state_transitions'").get()?.sql;
+  const originalTrigger = trigger(store);
+  let ack!: ReturnType<typeof imageTaskResponseSchema.parse>, failed!: typeof ack;
+  const assertPreserved = (opened: typeof store) => {
+    assert.deepEqual(readFileSync(visible), bytes);
+    assert.deepEqual(readFileSync(companion), edited);
+    assert.equal(opened.list('assets').length, 0);
+    assert.equal(count(opened.db, 'image_versions'), 0);
+    assert.equal(trigger(opened), originalTrigger);
+  };
+  try {
+    await services.call('project.create', {name: 'Companion conflict'});
+    ack = imageTaskResponseSchema.parse(await services.call('image.generate', request));
+    failed = await until(async () => {
+      const value = imageTaskResponseSchema.parse(await services.call('image.task.get', {projectId, taskId: ack.id}));
+      return value.state === 'failed' && value;
+    }, 'companion conflict');
+    assert.equal(failed.errorCode, 'OUTPUT_COMPANION_CONFLICT');
+    assert.equal(failed.versionId, null);
+    assert.equal(generated, 1);
+    assert.equal(imageGroupResponseSchema.parse(await services.call('image.group.get', {projectId, groupId: ack.groupId})).activeTaskId, null);
+    await assert.rejects(services.call('image.task.recoverResult', {projectId, taskId: ack.id,
+      expectedRevision: failed.revision, requestId: randomUUID()}), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    assertPreserved(store);
+  } finally {await services.drain();store.close();}
+
+  const verify = async (open: typeof openServerTestStore, assemble: typeof createServices) => {
+    const opened = open(options, app), reader = assemble(opened, new Map());
+    try {
+      assert.deepEqual(await reader.call('image.task.get', {projectId, taskId: ack.id}), failed);
+      assert.deepEqual(await reader.call('image.generate', request), ack);
+      assertPreserved(opened);
+    } finally {await reader.drain();opened.close();}
+  };
+  for (const tag of ['v0.5.0', 'v0.5.1'] as const) await t.test(tag, async () => {
+    const root = path.join(volume.root, tag);
+    mkdirSync(root);
+    const release = prepareDowngradeRelease(root, tag);
+    const {openServerTestStore: open} = await release.load('packages/business/src/project-file/test-store.ts') as
+      {openServerTestStore: typeof openServerTestStore};
+    const {createServices: assemble} = await release.load('packages/business/src/services.ts') as {createServices: typeof createServices};
+    await verify(open, assemble);
+  });
+  await verify(openServerTestStore, createServices);
+});
 
 test('a v0.5.0 exFAT image residue is preserved when recovering an exact stage or ending a lost result', {timeout: 120_000}, async t => {
   const volume = await mountProjectVolumeFixture(t, 'exFAT');

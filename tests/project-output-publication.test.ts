@@ -17,7 +17,7 @@ import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {canonicalJson} from '../packages/business/src/project-versions/document.ts';
 import {detectFatProjectVolume,requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
-import {appleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {appleDoubleFixture, nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 import {mockProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -899,23 +899,26 @@ for (const format of ['exFAT', 'FAT32'] as const) test(`publication protects orp
 }, async t => {
   const volume = await mountProjectVolumeFixture(t, format);
   if (!volume) return;
-  for (const scenario of ['orphan before install', 'rewritten during rollback'] as const) await t.test(scenario, async sub => {
+  for (const scenario of ['orphan before install', 'appeared at public location', 'rewritten before proof', 'rewritten during rollback'] as const) await t.test(scenario, async sub => {
     const f = fixture(sub, 'exports', volume.mount);
     const payload = mp4HeaderFixture('AppleDouble rollback');
     const input = videoExport(f, 'Protected', payload);
     let file = '', companion = '', companionBytes: Buffer | undefined, companionIdentity: ReturnType<typeof outputFileIdentity> | undefined;
-    const clear = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+    const clear = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
       file = path.join(f.projectDir, proof.relativePath);
-      if (point === (scenario === 'orphan before install' ? 'after_final' : 'after_visible_create')) companion = appleDoubleFixture(file);
-      if (point === 'after_install' && scenario === 'rewritten during rollback') {
-        rewriteAppleDoubleFixture(companion);
-        companionBytes = readFileSync(companion);
-        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
-        throw Error('Stop before database commit');
-      }
+      if (point === 'after_target_identity' && (scenario === 'rewritten before proof' || scenario === 'rewritten during rollback'))
+        nativeAppleDoubleFixture(workingFile!, 'before install');
       if (point === 'after_final' && scenario === 'orphan before install') {
+        companion = appleDoubleFixture(file);
         companionBytes = readFileSync(companion);
         companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+      }
+      if (point === 'after_visible_create' && (scenario === 'rewritten before proof' || scenario === 'appeared at public location') ||
+          point === 'after_install' && scenario === 'rewritten during rollback') {
+        companion = nativeAppleDoubleFixture(file, 'external value written after install');
+        companionBytes = readFileSync(companion);
+        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+        if (point === 'after_install') throw Error('Stop before database commit');
       }
     }});
     try {

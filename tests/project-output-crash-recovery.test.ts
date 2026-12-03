@@ -268,7 +268,7 @@ for (const format of ['APFS', 'exFAT', 'FAT32'] as const) test(`AppleDouble afte
       mimeType: 'image/png', sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length,
     };
     const child = spawnSync(process.execPath, [fileURLToPath(new URL('./fixtures/project-output-crash-worker.ts', import.meta.url)),
-      JSON.stringify({root, projectFile, publication, point: scenario.point, companion: true})],
+      JSON.stringify({root, projectFile, publication, point: scenario.point, companion: format === 'APFS' ? 'manual' : 'native'})],
     {env: testEnv(), stdio: 'pipe', encoding: 'utf8', timeout: 30_000});
     assert.equal(child.error, undefined);
     assert.equal(child.signal, 'SIGKILL', child.stderr);

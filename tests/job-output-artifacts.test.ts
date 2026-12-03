@@ -39,6 +39,7 @@ import {testEnv} from './helpers/test-env.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
 import {failProjectMountRead,mountProjectVolumeFixture,projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 
 const row=(value:unknown):Record<string,unknown>=>{assert.ok(value&&typeof value==='object'&&!Array.isArray(value));return value as Record<string,unknown>;};
 async function sourceFile(root:string,duration=0.2):Promise<string>{const file=path.join(root,'source.mp4');await run('ffmpeg',['-hide_banner','-loglevel','error','-n','-f','lavfi','-i',`color=c=blue:s=144x256:r=30:d=${duration}`,'-an','-c:v','libx264','-preset','ultrafast','-threads','1','-pix_fmt','yuv420p',file],{timeout:30000});return file;}
@@ -269,9 +270,13 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
    assert.equal(pending.status,'downloading');
    if(condition==='missing')await unlink(legacy.stageFile);
    if(condition==='wrong-size')await writeFile(legacy.stageFile,payload.subarray(0,-1));
+   const occupied = [];
    if(condition==='attempt-limit'){
-    const draft=row(JSON.parse(await readFile(legacy.receiptFile,'utf8')));
-    await writeFile(legacy.receiptFile,JSON.stringify({...draft,attempt:16}));
+    for(let slot=1;slot<=16;slot++){
+     const file=legacy.target.replace(/-1\.mp4$/u,`-${slot}.mp4`);
+     if(slot>1)await writeFile(file,Buffer.from(`occupied slot ${slot}`),{flag:'wx'});
+     occupied.push({file,bytes:await readFile(file),ino:statSync(file,{bigint:true}).ino});
+    }
    }
    if(condition==='previously-failed'){
     const draft=row(JSON.parse(await readFile(legacy.receiptFile,'utf8')));
@@ -326,20 +331,84 @@ test('a legacy exFAT video residue is preserved while the original task uses onl
    assert.equal(row(await services.call('generation.submit',request)).id,jobId);
    legacy.assertOriginalFile();
    if(condition==='attempt-limit'){
+    const originalArtifact=outputArtifactSchema.parse(JSON.parse(await readFile(path.join(path.dirname(legacy.stageFile),'complete.json'),'utf8')));
+    const exhausted=await readFile(legacy.receiptFile);
+    const exhaustedReceipt=legacyProjectOutputPublicationReceiptSchema.parse(JSON.parse(exhausted.toString()));
+    assert.equal(exhaustedReceipt.attempt,16);
+    assert.equal(path.join(projectDir,exhaustedReceipt.proof.relativePath),occupied[15]?.file);
     assert.equal(row(await services.call('job.reconcile',{jobId})).status,'downloading');
     await worker.tick();
     assert.equal(row(await services.call('job.get',{jobId})).status,'failed');
-    await unlink(legacy.target);
+    assert.deepEqual(await readFile(legacy.receiptFile),exhausted);
+    assert.deepEqual(await readFile(legacy.stageFile),payload);
+    const freed=occupied[3]!;
+    await unlink(freed.file);
     assert.equal(row(await services.call('job.reconcile',{jobId})).status,'downloading');
+    await worker.stop();worker=undefined;
+    await services.drain();store.close();
+    store=open();services=createServices(store,providers);
+    worker=startWorker(store,services,providers);
     await worker.tick();
     const recovered=row(await services.call('job.get',{jobId}));
     assert.equal(recovered.status,'succeeded',JSON.stringify(recovered.error));
+    assert.equal(recovered.versionId,originalArtifact.versionId);
     assert.equal(row(store.get('versions',String(recovered.versionId))).assetId,originalProof.assetId);
-    assert.deepEqual(await readFile(legacy.target),payload);
+    const receipt=legacyProjectOutputPublicationReceiptSchema.parse(JSON.parse(await readFile(legacy.receiptFile,'utf8')));
+    assert.equal(receipt.attempt,4);
+    assert.equal(receipt.proof.publicationId,originalProof.publicationId);
+    assert.equal(path.join(projectDir,receipt.proof.relativePath),freed.file);
+    assert.deepEqual(await readFile(freed.file),payload);
+    assert.equal(existsSync(legacy.stageFile),false);
+    for(const item of occupied.filter(item=>item!==freed)){
+     assert.deepEqual(await readFile(item.file),item.bytes);
+     assert.equal(statSync(item.file,{bigint:true}).ino,item.ino);
+    }
     assert.deepEqual(calls,{submit:1,poll:1,download:1,reconcile:0});
+    assert.deepEqual(await services.call('job.reconcile',{jobId}),recovered);
+    assert.equal(row(await services.call('generation.submit',request)).id,jobId);
    }
   }finally{await worker?.stop();await services.drain();store.close();}
  });
+});
+
+test('a video companion conflict is disclosed and retains both files on exFAT', {timeout: 120_000}, async t => {
+ const volume=await mountProjectVolumeFixture(t,'exFAT');
+ if(!volume)return;
+ const source=await sourceFile(volume.root),payload=await readFile(source);
+ const projectFile=path.join(volume.mount,'Film.mioon');createProjectFile(projectFile);
+ const store=openServerTestStore({projectFile,locate:()=>({localDir:path.join(volume.root,'local'),cacheDir:path.join(volume.root,'cache'),
+  tempDir:path.join(volume.root,'temp')})},path.join(volume.root,'app'));
+ const calls={submit:0,poll:0,download:0,reconcile:0};
+ const provider:Provider={id:'ark',capabilities:{models:['fixture'],inputModes:['text'],aspectRatios:['9:16'],durations:[4],configured:true,enabled:true,mock:false},
+  submit:async()=>{calls.submit++;return{providerJobId:'synthetic-result'};},poll:async()=>{calls.poll++;return{status:'succeeded'};},reconcile:async()=>{calls.reconcile++;return null;},
+  download:async(_id,destination)=>{calls.download++;await copyFile(source,destination);}};
+ const providers=new Map([['ark',provider]]),services=createServices(store,providers);
+ let worker:ReturnType<typeof startWorker>|undefined,visible='',companion='',edited!:Buffer;
+ try{
+  const project=row(await services.call('project.create',{name:'Video companion conflict'}));
+  const shot=row(await services.call('shot.create',{projectId:project.id,title:'Synthetic',prompt:'Blue rectangle',duration:4}));
+  const request={shotId:shot.id,expectedRevision:shot.revision,providerId:'ark',requestId:randomUUID()};
+  const accepted=row(await services.call('generation.submit',request)),jobId=String(accepted.id);
+  setProjectOutputPublicationTestHooks(store,{fault(point,proof,workingFile){
+   if(point==='after_target_identity')nativeAppleDoubleFixture(workingFile!,'before install');
+   if(point==='after_visible_create'){
+    visible=path.join(volume.mount,proof.relativePath);
+    companion=nativeAppleDoubleFixture(visible,'external write on video');
+    edited=readFileSync(companion);
+   }
+  }});
+  worker=startWorker(store,services,providers);await worker.tick();await worker.tick();
+  const failed=row(await services.call('job.get',{jobId}));
+  assert.equal(failed.status,'failed');
+  assert.equal(failed.phase,'output_publication_failed');
+  assert.deepEqual(failed.error,{code:'OUTPUT_COMPANION_CONFLICT',message:'保存位置已有同名文件的附加信息，已保留现有文件。',retryable:false});
+  assert.deepEqual(await services.call('job.reconcile',{jobId}),failed);
+  assert.equal(row(await services.call('generation.submit',request)).id,jobId);
+  assert.deepEqual(calls,{submit:1,poll:1,download:1,reconcile:0});
+  assert.deepEqual(readFileSync(visible),payload);
+  assert.deepEqual(readFileSync(companion),edited);
+  assert.equal(store.list('assets').length,0);assert.equal(store.list('versions').length,0);
+ }finally{await worker?.stop();await services.drain();store.close();}
 });
 
 for (const format of ['APFS', 'exFAT', 'FAT32'] as const) {

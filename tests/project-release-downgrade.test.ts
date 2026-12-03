@@ -9,7 +9,7 @@ import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
-import {appleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 import {projectOutputCompanionSchema} from '../packages/contracts/src/project-output-publication.ts';
 import {png, pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
@@ -705,8 +705,9 @@ test('private AppleDouble proof on exFAT survives both published project readers
   try {
     ensureProjectRow(store, {name: 'Companion downgrade'});
     writeFileSync(stageFile, bytes, {mode: 0o600});
-    const stop = currentPublications.setProjectOutputPublicationTestHooks(store, {fault(point, proof) {
-      if (point === 'after_visible_create') companion = appleDoubleFixture(path.join(volume.mount, proof.relativePath));
+    const stop = currentPublications.setProjectOutputPublicationTestHooks(store, {fault(point, proof, workingFile) {
+      if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+      if (point === 'after_visible_create') companion = path.join(volume.mount, path.dirname(proof.relativePath), '._' + path.basename(proof.relativePath));
     }});
     try {output = await currentPublications.publishProjectOutput(store, input);} finally {stop();}
   } finally {unregister();store.close();}

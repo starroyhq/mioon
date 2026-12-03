@@ -36,6 +36,8 @@ export interface ProjectOutputOptions {
   readonly beforeEffect?: () => void;
   /** Optional worker fence for steady-state byte I/O. Boundaries always use beforeEffect. */
   readonly beforeChunk?: () => void;
+  /** The video worker is resuming a sealed result after an explicit job.reconcile. */
+  readonly retryGenerationNames?: boolean;
 }
 type CheckOutput = (phase?: 'chunk') => void;
 export interface ProjectOutputInput {
@@ -644,8 +646,11 @@ export async function readPublishedProjectOutput(store: ProjectStore, input: {ow
     throw error;
   }
 }
+const publicationAttemptLimit = 16;
+const attemptsExhausted = (receipt: Receipt): boolean =>
+  receipt.attempt >= publicationAttemptLimit || receipt.abandoned.length >= publicationAttemptLimit;
 function assertAttemptsRemain(receipt: Receipt): void {
-  if (receipt.attempt >= 16 || receipt.abandoned.length >= 16)
+  if (attemptsExhausted(receipt))
     throw new UnrecoverableProjectOutput('attempt-limit', receipt.proof.targetKind === 'exports');
 }
 function nextAttempt(store: ProjectStore, receipt: Receipt, input: ProjectOutputInput, options: ProjectOutputOptions, abandon = true): Receipt {
@@ -852,6 +857,22 @@ function privateOutputCopyPath(store: ProjectStore, receipt: Receipt): string {
   return path.join(store.projectDir, privateOutputDirectory,
     receipt.proof.publicationId + '-' + receipt.attempt + '.' + extensions[receipt.proof.mimeType]);
 }
+/** attempt names a slot in the current pass. Only explicit local video recovery
+ * revisits previously occupied slots. Leave any visible or private file alone. */
+function firstFreeGenerationReceipt(store: ProjectStore, input: ProjectOutputInput, receipt: Receipt, privateMedia: boolean): Receipt {
+  for (let attempt = 1; attempt <= publicationAttemptLimit; attempt++) {
+    const relativePath = outputPath(input, receipt.proof.publicationId, attempt);
+    const file = path.join(store.projectDir, relativePath);
+    if (lstatSync(file, {throwIfNoEntry: false}) || privateMedia && hasAppleDouble(file)) continue;
+    const working = privateOutputCopyPath(store, {...receipt, attempt});
+    if (privateMedia && (lstatSync(working, {throwIfNoEntry: false}) || hasAppleDouble(working))) continue;
+    const result: Receipt = {...receipt, proof: {...receipt.proof, relativePath}, attempt,
+      mode: 'link', phase: 'intent', targetIdentity: null, finalStats: null, abandoned: []};
+    delete result.failure;
+    return result;
+  }
+  throw new UnrecoverableProjectOutput('attempt-limit');
+}
 /** A hard-link install interrupted before unlink may leave both names.
  * Only the exact pair associated with this private receipt may be collapsed. */
 function reconcilePrivateInstallLink(store: ProjectStore, receipt: Receipt, file: string, check: () => void): void {
@@ -1014,12 +1035,20 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
           }
         };
         beforeInstall();
+        // A public companion could change as soon as the install is visible.
+        // Capture the private bytes first; rename can change the FAT inode.
+        const hadCompanion = protectCompanion && hasAppleDouble(workingFile);
+        const privateCompanion = hadCompanion ? captureAppleDouble(workingFile) : null;
         const mode = installOutputFile(workingFile, file, receipt.directoryIdentity, proof.sizeBytes, beforeInstall);
         installed = true;
         fault('after_visible_create');
         if (protectCompanion) {
           const companion = captureAppleDouble(file);
-          if (companion) writeCompanionRecord(store, receipt, companion);
+          if (privateCompanion && companion?.size === privateCompanion.size && companion.sha256 === privateCompanion.sha256) {
+            writeCompanionRecord(store, receipt, companion);
+          } else if (hadCompanion || companion || hasAppleDouble(file)) {
+            stopForCompanion(store, receipt);
+          }
         }
         const installedBeforeHook = fileMetadata(file, publicationCheck);
         assertFileFacts(installedBeforeHook, expected, 'registration');
@@ -1057,7 +1086,7 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
       let companionConflict: AppError | undefined;
       // A failed DB acknowledgement alone cannot authorize removal.
       try {
-        if (installed && (!register || !committedOutput(store, proof))) {
+        if (installed && !isProjectOutputCompanionConflict(error) && (!register || !committedOutput(store, proof))) {
           await removeVerifiedInstalledOutput(store, receipt, file, candidateIdentity, 2n, {});
         }
       } catch (failure) {
@@ -1087,15 +1116,28 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   const privateMedia = input.targetKind !== 'exports' && (receipt?.privateCopy === true || await outputNeedsPrivateCopy(store));
   if (input.targetKind !== 'exports') fence(store, options);
   let stageInfo: BigIntStats | undefined;
+  let retryNames = Boolean(options.retryGenerationNames && input.owner.kind === 'generation' && input.targetKind === 'generated' &&
+    input.mimeType === 'video/mp4' && receipt && receipt.phase !== 'registered' && attemptsExhausted(receipt));
+  const retryAtFreeName = async (current: Receipt): Promise<Receipt> => {
+    retryNames = false;
+    if (!unregisteredOutput(store, current)) invalid();
+    const result = firstFreeGenerationReceipt(store, input, current, privateMedia);
+    stageInfo = await verifiedRecoveryStage(store, current, options, stageInfo?.mtimeNs);
+    writeReceipt(store, result, options);
+    return result;
+  };
   if (receipt) {
     if (receipt.proof.targetKind !== input.targetKind || receipt.proof.sha256 !== input.sha256 || receipt.proof.sizeBytes !== input.sizeBytes || receipt.proof.mimeType !== input.mimeType || input.publicationId && receipt.proof.publicationId !== input.publicationId) conflict();
     checkReceiptDirectories(store, receipt, options);
     assertCompanionNotBlocked(store, receipt);
     if (receipt.failure) {
       if (!unregisteredOutput(store, receipt)) assertRecoverableReceipt(receipt);
-      assertAttemptsRemain(receipt);
-      stageInfo = await verifiedRecoveryStage(store, receipt, options);
-      receipt = nextAttempt(store, receipt, input, options);
+      if (retryNames) receipt = await retryAtFreeName(receipt);
+      else {
+        assertAttemptsRemain(receipt);
+        stageInfo = await verifiedRecoveryStage(store, receipt, options);
+        receipt = nextAttempt(store, receipt, input, options);
+      }
     }
   } else {
     const stageRelativePath = path.relative(store.tempDir, input.stageFile).split(path.sep).join('/');
@@ -1131,8 +1173,12 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
   while (true) {
     const current = receipt, check: CheckOutput = phase => checkReceiptDirectories(store, current, options, phase), file = path.join(store.projectDir, current.proof.relativePath);
     check(); const existing = lstatSync(file, {throwIfNoEntry: false, bigint: true});
+    const identity = current.targetIdentity ?? (current.mode === 'link' ? current.stageIdentity : null);
+    if (retryNames && (!existing || !identity || !sameOutputIdentity(identity, outputFileIdentity(existing)))) {
+      receipt = await retryAtFreeName(current);
+      continue;
+    }
     if (existing) {
-      const identity = current.targetIdentity ?? (current.mode === 'link' ? current.stageIdentity : null);
       if (identity && sameOutputIdentity(identity, outputFileIdentity(existing))) {
         try {
           const result = await verifiedFinal(store, current, options, true);
@@ -1152,6 +1198,10 @@ async function executePublication(store: ProjectStore, input: ProjectOutputInput
           if (legacyFatCopy) {
             stageInfo = await verifiedRecoveryStage(store, current, options);
             if (await reclaimLegacyOutputPrefix(store, stagePath(store, current), stageInfo, file, existing, current, check, options)) continue;
+          }
+          if (retryNames) {
+            receipt = await retryAtFreeName(current);
+            continue;
           }
           assertAttemptsRemain(current);
           stageInfo ??= await verifiedRecoveryStage(store, current, options);
