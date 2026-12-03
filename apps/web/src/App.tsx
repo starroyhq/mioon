@@ -3166,13 +3166,20 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       }
       if (result.status === 'accepted') {
         const token = localDeliveryRef.current!.controller.capture();
-        await localDeliveryRef.current!.controller.recover(token);
+        if (localDeliveryRef.current!.controller.getState().intent?.intentId === intentId) {
+          await localDeliveryRef.current!.controller.recover(token);
+        }
         if (currentProject.current === projectId) {
           await refresh(projectId);
           setDeliveryAttempt({projectId, id: result.exportId});
           setShowExports(false);
           setPendingExportCheck(null);
         }
+        return;
+      }
+      if (result.status === 'discarded') {
+        if (!localDeliveryRef.current!.controller.getState().retainedPreparation) exportPreflight.controller.resetReview();
+        setPendingExportCheck(null);
         return;
       }
       if (result.status === 'not_executed') {
@@ -3196,7 +3203,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     const intentId = before.retainedPreparation?.intentId ?? before.intent?.intentId;
     if (!projectId || !intentId) return;
     await controller.load();
-    if (currentProject.current === projectId && controller.getState().intent?.intentId === intentId) {
+    const current = controller.getState();
+    if (currentProject.current === projectId && (current.retainedPreparation?.intentId ?? current.intent?.intentId) === intentId) {
       await runPendingExportCheck(intentId);
     }
   }
@@ -3226,7 +3234,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
   }
   async function discardPendingExport(): Promise<void> {
     const ok = await localDeliveryRef.current!.controller.discardIntent();
-    if (ok) { pendingExportCheckFlight.current = null; setPendingExportCheck(null); }
+    if (ok) { pendingExportCheckFlight.current = null; setPendingExportCheck(null); exportPreflight.controller.resetReview(); }
   }
   function exportCheckContext(): Record<string, unknown> & {scope: string} {
     return { scope: `${currentProject.current}:${projectEpoch.current}`, projectId: projectSessionReady() && dataRef.current!.project?.id === currentProject.current ? currentProject.current : null,
@@ -3288,6 +3296,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     const running = Boolean(attempt && (!record || ['queued', 'running', 'pending', 'submitting'].includes(String(record.status))));
     if (!showDelivery) {
       if ((!wasOpen && !attempt) || running) return;
+      const review = exportPreflight.controller.getState();
+      if (review.attempted || review.submissionRejected) return;
       resetExportAttemptView();
       return;
     }
@@ -4542,8 +4552,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
           canExecute: () => isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey()),
           nameCapture: deliveryCapture, outputLocale: locale,
           onPrepareRejected: error => {
-            if (!exportInput || !isCurrent(captured) || deliveryPanelChoice !== panelIntent.current ||
-                sample && sampleContextKey !== sampleExportContextKey()) return;
+            if (!exportInput || !isCurrent(captured) ||
+                sample && (deliveryPanelChoice !== panelIntent.current || sampleContextKey !== sampleExportContextKey())) return;
             presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, error) && !sample;
           },
         })
@@ -4551,7 +4561,7 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       if (sample) setExportPreviewAttempt(previous => (previous?.input.requestId === input.requestId ? { ...previous, submitting: false, ...(result && isTimelineRenderRecord(result, input) ? { exportId: result.id as string, receipt: result } : {}) } : previous) as typeof previous);
       if (!result && !presentedRefusal && purpose === 'export' && isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey())) {
         const state = localDeliveryRef.current?.controller.getState?.();
-        if (!sample && !state?.pending && exportInput && deliveryPanelChoice === panelIntent.current) {
+        if (!sample && !state?.pending && exportInput) {
           const outcome = state?.intent?.input.requestId === input.requestId ? state.intent.outcome : null;
           const code = outcome?.status === 'not_applied' ? outcome.code : state?.draftFailure?.code ?? state?.intentFailure?.code;
           presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, {code});

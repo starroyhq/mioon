@@ -55,6 +55,7 @@ export const localDeliveryCheckResultSchema=z.discriminatedUnion('status',[
     errorCode:z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/).optional()}).strict(),
   z.object({status:z.literal('executing'),projectId:id,intentId:id}).strict(),
   z.object({status:z.literal('not_executed'),projectId:id,intentId:id}).strict(),
+  z.object({status:z.literal('discarded'),projectId:id,intentId:id}).strict(),
   retainedLimit.extend({projectId:id,intentId:id}),
   z.object({status:z.literal('unavailable'),projectId:id,intentId:id}).strict(),
 ]);

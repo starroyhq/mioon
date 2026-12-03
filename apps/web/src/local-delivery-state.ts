@@ -314,13 +314,24 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
     /** Read-only status check for the retained intent. It never renders, and
      * the caller decides how to present `accepted`/`not_executed`/`unavailable`. */
     async checkIntent(token = capture()): Promise<LocalDeliveryCheckResult | null> {
-      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope?.intent || preparationUnconfirmed() || !transport.check) return null;
-      const intent = copy(envelope.intent);
+      if (!isCurrent(token) || operation || saving || draftRetryFlight || !loaded || !envelope || !transport.check) return null;
+      const previous = envelope, retained = uncertain.get(previous.projectId);
+      const intentId = retained?.intentId ?? previous.intent?.intentId;
+      if (!intentId) return null;
       try {
-        const result = await transport.check({ ...authority(envelope), projectId: envelope.projectId, intentId: intent.intentId });
-        if (!isCurrent(token) || result.projectId !== envelope?.projectId || result.intentId !== intent.intentId) return null;
+        const result = await transport.check({ ...authority(previous), projectId: previous.projectId, intentId });
+        if (!isCurrent(token) || envelope !== previous || result.projectId !== previous.projectId || result.intentId !== intentId) return null;
+        // An empty GET or a new occupant can never prove the original
+        // outcome. The server must check the matching tombstone and receipt.
+        if (retained && uncertain.get(previous.projectId) === retained && previous.intent?.intentId !== intentId &&
+            previous.intentRevision > retained.expectedIntentRevision + 1 &&
+            (result.status === 'discarded' || result.status === 'accepted')) {
+          uncertain.delete(previous.projectId);
+          emit({intentUncertain: false, intentFailure: null, intentError: '', intentErrorDisplay: undefined});
+          schedule();
+        }
         return result;
-      } catch { return { status: 'unavailable', projectId: envelope?.projectId ?? context.projectId ?? '', intentId: intent.intentId }; }
+      } catch { return { status: 'unavailable', projectId: previous.projectId, intentId }; }
     },
     /** Clear the retained intent with its CAS revision. Drafts, receipts,
      * exports and files remain untouched; only the companion slot changes. */
@@ -379,7 +390,9 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         sync(); if (!belongs(owner)) return null;
         const next = validateEnvelope(result, previous.projectId);
         if (!next.intent || next.intent.intentId !== intentId || !sameRenderRequest(next.intent, preparedInput) || next.intent.timelineId !== preparedInput.timelineId || next.intent.baseRevision !== preparedInput.baseRevision || !sameLocalDeliveryValue(next.intent.draft, preparedInput.draft)) throw localDeliveryProtocolError();
-        receive(next, previous, 'intent'); uncertain.delete(previous.projectId); emit({ intentUncertain: false });
+        // Keep the original prepare through the execution ACK. A later read
+        // can hide the intent after a peer discards it while the ACK was lost.
+        receive(next, previous, 'intent');
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId || context.timelineRevision !== token.baseRevision || canExecute?.() === false) return null;
         return await executeOriginal(next, token, false, nameCapture ?? null);
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, uncertain.has(previous.projectId)); return null; }

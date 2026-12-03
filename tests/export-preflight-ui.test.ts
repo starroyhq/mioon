@@ -321,6 +321,33 @@ test('definite prepare refusals consume only the old confirmation and show their
   }
 });
 
+test('retained confirmation shows late 409, 400 and limit refusals after dialog close and reopen', async () => {
+  for (const error of [
+    new LocalDeliveryRequestError('Conflict', 'LOCAL_DELIVERY_CONFLICT', 409),
+    new LocalDeliveryRequestError('Validation', 'LOCAL_DELIVERY_VALIDATION', 400),
+    new LocalDeliveryRequestError('Limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),
+  ]) {
+    const ctrl = createExportPreflightController({read: async () => report()});
+    ctrl.setContext(context());
+    ctrl.setVisible(true);
+    await ctrl.check();
+    const binding = ctrl.getState().binding;
+    assert.ok(binding);
+    assert.equal(ctrl.takeExportBinding(binding), binding);
+    ctrl.setVisible(false);
+    assert.equal(ctrl.rejectSubmission(binding, error), true);
+    ctrl.setVisible(true);
+    const state = ctrl.getState();
+    const panel = renderPanel({state});
+    assert.equal(panel.props.submissionRejected, true);
+    assert.ok(nodes(panel).some(node => node.props.role === 'alert' && textOf(node).includes(state.error)));
+    assert.equal(Boolean(findNode(panel, 'preflight-check').props.disabled), false);
+    assert.equal(ctrl.takeExportBinding(binding), null);
+    await ctrl.check();
+    assert.ok(ctrl.getState().binding);
+  }
+});
+
 test('confirmation consumes its binding before prepare settles and shows the disabled submitting control', async () => {
   const f = fixture(), binding = (await f.ready()).binding;
   assert.equal(f.controller.takeExportBinding(binding), binding);

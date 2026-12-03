@@ -264,7 +264,9 @@ export function createExportPreflightController({ read, readCapabilities, getCon
     },
     rejectSubmission(input, error): boolean {
       if (getContext) controller.setContext(getContext());
-      if (!visible || input !== submission) return false;
+      // A closed dialog still owns its in-flight submission. Reject only the
+      // exact binding under the current context so reopening can show it.
+      if (input !== submission) return false;
       submission = null;
       const code = errorCode(error);
       const limitIssue = code === 'TIMELINE_LIMIT' ? readTimelineLimitIssue(property(error, 'details')) : null;

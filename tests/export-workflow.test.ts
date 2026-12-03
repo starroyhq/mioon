@@ -114,6 +114,42 @@ test('settled uncertainty displays recovery in the current step without encoding
  assert.equal(find(checked,'export-workflow').props['data-step'],1);
 });
 
+test('reopening preserves the presentation of an in-flight, uncertain or acknowledged export', () => {
+ const h=harness({phase:'ready'});
+ let tree=h.render();
+ for (const step of [2,3]) {
+  find(tree,'export-workflow-next').props.onClick();
+  assert.equal(find(h.render(),'export-workflow').props['data-step'],step);
+  tree=h.render();
+ }
+ const recovery={type:'button',props:{'data-testid':'check-original'}};
+ const held={submitting:true,exportBusy:true,pendingExport:true,pendingRecovery:recovery};
+ const unknown={submitting:false,exportBusy:false,pendingExport:true,pendingRecovery:recovery};
+ for (const [props,step] of [[held,3],[unknown,4],[{...unknown,record:{id:'original',status:'queued'}},4]] as const) {
+  for (const visible of [false,true]) {
+   h.setVisible(visible);
+   tree=h.render(props);
+   assert.equal(find(tree,'export-workflow').props['data-step'],step);
+   assert.equal(Boolean(find(tree,'export-workflow-activity')),'record' in props);
+  }
+ }
+ assert.deepEqual(h.calls,[]);
+});
+
+test('a checked discard starts a fresh review while a replacement without proof stays in recovery', () => {
+ const recovery={type:'button',props:{'data-testid':'check-original'}};
+ for (const verified of [false,true]) {
+  const h=harness({phase:'ready',pendingExport:true,pendingRecovery:recovery});
+  assert.equal(find(h.render(),'export-workflow').props['data-step'],4);
+  const tree=h.render(verified?{phase:'idle',pendingExport:false,pendingRecovery:null}:{});
+  assert.equal(find(tree,'export-workflow').props['data-step'],verified?1:4);
+  assert.equal(Boolean(find(tree,'check-original')),!verified);
+  assert.equal(find(tree,'export-workflow-next').props.disabled,true);
+  if (verified) assert.equal(find(h.render({phase:'ready'}),'export-workflow-next').props.disabled,false);
+  assert.deepEqual(h.calls,[]);
+ }
+});
+
 test('a failed receipt maps its bounded code to plain language without exposing the code',()=>{
   const record={id:'blocked-export',projectId:PROJECT,status:'failed',error:{code:'EXPORT_BLOCKED',message:'PRIVATE path /Users/private',retryable:true}};
   const h=harness({projectId:PROJECT,record,submitting:true,phase:'ready'});const tree=h.render();

@@ -266,7 +266,8 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
    * the companion, update the project database or change the workspace lock. */
   function check(value:unknown):LocalDeliveryCheckResult{
     const args=parse(schemas.check,value);writable(args);const disk=read(),row=slot(disk,args.projectId);
-    if(!row.intent||row.intent.intentId!==args.intentId||row.intent.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
+    if(!row.intent||row.intent.intentId!==args.intentId)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
+    const discarded=row.intent.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE;
     if(flights.get(args.projectId)?.intentId===args.intentId)return {status:'executing',projectId:args.projectId,intentId:args.intentId};
     if(!guards.readExportReceipt)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
     try{
@@ -275,7 +276,9 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
       // An accepted local outcome must have a receipt; otherwise the local row
       // and project database disagree and the query cannot be trusted.
       if(row.intent.outcome.status==='accepted')return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
-      return {status:'not_executed',projectId:args.projectId,intentId:args.intentId};
+      // A discard tombstone can also mask an accepted export. Only return
+      // proof of non-execution after looking up its exact original receipt.
+      return {status:discarded?'discarded':'not_executed',projectId:args.projectId,intentId:args.intentId};
     }catch(error){
       if(timelineLimit(error)){
         const failed=readIntentFailure(row);

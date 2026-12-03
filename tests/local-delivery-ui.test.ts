@@ -280,9 +280,9 @@ test('checking and discarding must target the original unknown preparation', asy
   assert.ok(original);
   f.write(pendingSupport());
   await f.controller.load();
-  assert.equal(await f.controller.checkIntent(), null);
+  assert.equal((await f.controller.checkIntent())?.intentId, original.intentId);
   assert.equal(await f.controller.discardIntent(), false);
-  assert.equal(f.calls.some(call => call.method === 'check' || call.method === 'discardIntent'), false);
+  assert.equal(f.calls.some(call => call.method === 'discardIntent'), false);
   assert.equal(f.state().retainedPreparation?.intentId, original.intentId);
   f.write({...pendingSupport(), intentRevision: 2, intent: {...pendingSupport().intent!, intentId: original.intentId, input: original.input}});
   await f.controller.load();
@@ -291,6 +291,52 @@ test('checking and discarding must target the original unknown preparation', asy
   assert.equal(f.state().retainedPreparation, null);
   assert.equal(f.state().pending, false);
   assert.equal(f.controller.canPrepare(), true);
+});
+
+test('an advanced empty slot releases unknown preparation only with exact discard proof', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.prepare = () => { throw new LocalDeliveryRequestError('unknown', 'LOCAL_DELIVERY_CONFLICT', 409, undefined, 'unknown'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write({...empty(), intentRevision: 2});
+  await f.controller.load();
+  assert.equal(f.controller.canPrepare(), false);
+  for (const response of [
+    {status:'unavailable', projectId, intentId:original.intentId},
+    {status:'discarded', projectId, intentId:id(71)},
+  ]) {
+    f.overrides.check = () => response;
+    await f.controller.checkIntent();
+    assert.equal(f.state().pending, true);
+    assert.equal(f.controller.canPrepare(), false);
+  }
+  const retryCount = f.calls.filter(c => c.method === 'prepare').length;
+  assert.equal(await f.controller.recover(), null);
+  assert.equal(f.calls.filter(c => c.method === 'prepare').length, retryCount);
+  f.overrides.check = () => ({status:'discarded', projectId, intentId:original.intentId});
+  assert.equal((await f.controller.checkIntent())?.status, 'discarded');
+  assert.equal(f.state().pending, false);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.submit({...f.input(), requestId:'fresh-request'}));
+  const next = f.calls.findLast(c => c.method === 'prepare')!.input;
+  assert.equal(next.expectedIntentRevision, 2);
+  assert.notEqual(next.intentId, original.intentId);
+});
+
+test('loss of execute response survives a peer clearing the accepted intent', async t => {
+  const f = fixture(t); await f.controller.load();
+  f.overrides.execute = () => { throw new Error('reply lost'); };
+  assert.equal(await f.controller.submit(f.input()), null);
+  const original = f.state().retainedPreparation;
+  assert.ok(original);
+  f.write({...empty(), intentRevision: 3});
+  await f.controller.load();
+  assert.equal(f.state().pending, true);
+  f.overrides.check = () => ({status:'accepted',projectId,intentId:original.intentId,exportId:id(15),exportStatus:'succeeded'});
+  assert.equal((await f.controller.checkIntent())?.status, 'accepted');
+  assert.equal(f.state().pending, false);
+  assert.deepEqual(f.calls.map(c => c.method), ['get','prepare','execute','get','check']);
 });
 
 test('a prepared intent with a different locale cannot authorize export dispatch', async t => {
