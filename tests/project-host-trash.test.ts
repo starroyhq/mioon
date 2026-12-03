@@ -129,7 +129,7 @@ test('closed-project trash commits one B1 receipt; identical concurrent calls an
 
 for (const mode of ['before-effect', 'after-effect'] as const) test(`unconfirmed native ${mode} blocks the original key, new keys and a new service without unregistering`, async t => {
   const f = fixture(t), input = f.input(), before = f.snapshot();
-  f.setNative(async request => {if (mode === 'after-effect') await f.move(request); throw Error('synthetic lost OS acknowledgement');});
+  f.setNative(async request => {if (mode === 'after-effect') await f.move(request); throw Object.assign(Error('synthetic permission failure without OS acknowledgement'), {code: 'EACCES'});});
   await assert.rejects(f.trash.trash(input), {code: 'PROJECT_TRASH_UNCONFIRMED'});
   assert.deepEqual(f.appRows(), before.rows); assert.equal(f.records.read(input.requestId)?.phase, 'dispatched');
   assert.equal(f.osCalls.length, mode === 'after-effect' ? 1 : 0);
@@ -143,6 +143,24 @@ for (const mode of ['before-effect', 'after-effect'] as const) test(`unconfirmed
   else assert.equal(readFileSync(input.projectFile).toString('base64'), before.source);
   assert.deepEqual(tree(projectLocation(f.directories, input.projectId).localDir), before.records);
 });
+
+test('history access lost after recording dispatch is still a definite refusal before the native move',
+  {skip: process.platform === 'win32' || process.getuid?.() === 0}, async t => {
+    const f = fixture(t), input = f.input(), before = f.snapshot();
+    const history = path.join(projectLocation(f.directories, input.projectId).localDir, 'history.db');
+    const mode = lstatSync(history).mode & 0o777;
+    f.setBoundary(phase => {if (phase === 'dispatched') fs.chmodSync(history, 0);});
+    try {
+      await assert.rejects(f.trash.trash(input), {code: 'PROJECT_HOST_BUSY', status: 409,
+        details: {projectId: input.projectId, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'}});
+    } finally {fs.chmodSync(history, mode);}
+    assert.equal(f.records.read(input.requestId)?.phase, 'not-started');
+    assert.equal(f.dispatches, 0);
+    assert.deepEqual(f.snapshot(), before);
+    f.setBoundary(() => {});
+    assert.equal((await f.trash.trash(input)).trashed, true);
+    assert.equal(f.dispatches, 1);
+  });
 
 test('only a trusted pre-OS refusal is retryable under the original key', async t => {
   const f = fixture(t), input = f.input(), before = f.snapshot();

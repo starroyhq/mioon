@@ -4,12 +4,11 @@ import {lstatSync, readdirSync, renameSync} from 'node:fs';
 import type {Dirent} from 'node:fs';
 import {lstat, readdir, rm} from 'node:fs/promises';
 import path from 'node:path';
-import {validatePrivateDirectory} from '@mioon/contracts/private-storage';
 import {isProjectId, PROJECT_RECORDS_DIRECTORY} from '../../../contracts/src/project-file.ts';
 import {localRecordsEntrySchema} from '../../../contracts/src/project-registry.ts';
 import type {LocalRecordsEntry, ProjectFileIdentity, RecentProject} from '../../../contracts/src/project-registry.ts';
 import {isSuperJournalInUse, superJournalsIn} from '../project-file/index.ts';
-import {inspectClosedHistoryProcessing} from '../project-file/closed-copy.ts';
+import {inspectClosedHistoryProcessing, processingHistoryUnverified} from '../project-file/closed-copy.ts';
 import {FORMAT4_RESTORE_ACTIVE} from '../project-file/format4-backup.ts';
 import {appLibraryError} from './errors.ts';
 import {sameProjectFileIdentity} from './identity.ts';
@@ -60,25 +59,14 @@ const TOMBSTONE = /^\.deleting-[0-9a-f-]{36}-[0-9a-f-]{36}$/u;
 /** Nested folders counted at most (backups/ and imports/ are one level down). */
 const MAX_SIZE_DEPTH = 16;
 
-/** Whether a super-journal beside the local records may still be needed to roll
- * back an interrupted commit (the kernel's isSuperJournalInUse). One that
- * cannot be read counts as needed. Only meaningful while the project is not
- * open anywhere, which holds for records whose project file cannot be found. */
+function readSuperJournalInUse(localDir: string): boolean {
+  return superJournalsIn(localDir).some(file => lstatSync(file).isFile() && isSuperJournalInUse(file));
+}
+
+/** Listing conservatively flags journals whose state cannot be read. */
 export function hasSuperJournalInUse(localDir: string): boolean {
-  let superJournals: string[];
-  try {
-    superJournals = superJournalsIn(localDir);
-  } catch {
-    return true;
-  }
-  for (const superJournal of superJournals) {
-    try {
-      if (lstatSync(superJournal).isFile() && isSuperJournalInUse(superJournal)) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
+  try {return readSuperJournalInUse(localDir);}
+  catch {return true;}
 }
 
 /** Bytes of the regular files in a folder and its subfolders, from lstat;
@@ -159,8 +147,8 @@ export function createLocalRecords({dataDir, registry, identity, isProjectOpen, 
   };
   const folderOf = (projectId: string): string | null => {
     const folder = path.join(recordsDir, projectId);
-    const info = lstatSync(folder, {throwIfNoEntry: false});
-    return info?.isDirectory() ? folder : null;
+    try {return lstatSync(folder, {throwIfNoEntry: false})?.isDirectory() ? folder : null;}
+    catch {throw processingHistoryUnverified(projectId, 'LOCAL_RECORDS_IN_USE');}
   };
 
   return {
@@ -198,16 +186,15 @@ export function createLocalRecords({dataDir, registry, identity, isProjectOpen, 
       if (folder === null) throw appLibraryError('LOCAL_RECORDS_NOT_FOUND', {projectId});
       const entry = registry.get(projectId);
       if (isProjectOpen(projectId) || (entry !== null && atRegisteredPlace(entry)) || isProjectBackgroundBusy(projectId)) throw appLibraryError('LOCAL_RECORDS_IN_USE', {projectId});
-      if (lstatSync(path.join(folder, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw appLibraryError('LOCAL_RECORDS_IN_USE', {projectId});
-      if (hasSuperJournalInUse(folder)) throw appLibraryError('LOCAL_RECORDS_SUPER_JOURNAL', {projectId});
-      validatePrivateDirectory(folder);
-      // A cold history can own an interrupted processing attempt without an
-      // application index entry. Keep both the attempt and unreadable evidence.
-      let pending: boolean;
-      try {pending = inspectClosedHistoryProcessing(folder, projectId);}
-      catch {throw new AppError('LOCAL_RECORDS_IN_USE', '无法确认本机记录里的变速处理状态，请先重新打开项目。', 409,
-        {projectId, reason: 'PROCESSING_HISTORY_UNVERIFIED'});}
-      if (pending) throw new AppError('LOCAL_RECORDS_IN_USE', '本机记录里有未查证的变速任务，请先重新打开项目。', 409,
+      let blocked: 'restore' | 'super-journal' | 'processing' | null;
+      try {
+        if (lstatSync(path.join(folder, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) blocked = 'restore';
+        else if (readSuperJournalInUse(folder)) blocked = 'super-journal';
+        else blocked = inspectClosedHistoryProcessing(folder, projectId) ? 'processing' : null;
+      } catch {throw processingHistoryUnverified(projectId, 'LOCAL_RECORDS_IN_USE');}
+      if (blocked === 'restore') throw appLibraryError('LOCAL_RECORDS_IN_USE', {projectId});
+      if (blocked === 'super-journal') throw appLibraryError('LOCAL_RECORDS_SUPER_JOURNAL', {projectId});
+      if (blocked === 'processing') throw new AppError('LOCAL_RECORDS_IN_USE', '本机记录里有未查证的变速任务，请先重新打开项目。', 409,
         {projectId, reason: 'PROCESSING_TASK_PENDING'});
       // Renamed first, so a removal that stops halfway never leaves a records
       // folder the kernel would open again; list() and delete() sweep the rest.
