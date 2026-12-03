@@ -1,9 +1,10 @@
 import {validateVolumeEnvelope, volumeEnvelopeFieldsAfterEdit, VOLUME_ENVELOPE_PROFILE} from './timeline-volume-envelope.ts';
 import type {VolumeEnvelope, VolumeEnvelopeClip} from './timeline-volume-envelope.ts';
+import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS} from './timeline-limits.ts';
 export type TimelineVolumeEnvelope = VolumeEnvelope;
 export type TimelineVolumeEnvelopeClip = VolumeEnvelopeClip;
 export const VOLUME_ENVELOPE_PROCESSING_PROFILE = VOLUME_ENVELOPE_PROFILE;
-export const VOLUME_ENVELOPE_PROCESSING_SNAPSHOT_BYTES = 256 * 1024;
+export const VOLUME_ENVELOPE_PROCESSING_SNAPSHOT_BYTES = FORMAT5_RENDER_LIMITS.snapshotBytes;
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 /** Bounded ordinary-data processing projection, not Node ingress or authority. */
 export function volumeEnvelopeField(clip: unknown): {volumeEnvelope?: VolumeEnvelope|null} {
@@ -24,17 +25,19 @@ export function volumeEnvelopeSnapshotFields(timeline: {clips: readonly unknown[
 }
 /** Exact dispatch, with a complete-wrapper budget only for the new field path.
  * Historical snapshots keep their original validation and byte behavior. */
-export function isVolumeEnvelopeProcessingSnapshot(snapshot: unknown): boolean {
+export function isVolumeEnvelopeProcessingSnapshot(snapshot: unknown, retainedFormat5Render = false): boolean {
   if (!object(snapshot)) return false;
   if (!object(snapshot.timeline) || !Array.isArray(snapshot.timeline.clips)) return !Object.hasOwn(snapshot, 'volumeEnvelopeProfile');
   const clips = snapshot.timeline.clips;
   if (!clips.some(clip => object(clip) && Object.hasOwn(clip, 'volumeEnvelope')))
     return !Object.hasOwn(snapshot, 'volumeEnvelopeProfile');
-  if (clips.length > 100) return false;
+  const maxClips = retainedFormat5Render ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips : FORMAT5_RENDER_LIMITS.clips;
+  if (clips.length > maxClips) return false;
   try {
     const expected = volumeEnvelopeProcessingProfile(clips);
     if (Object.hasOwn(snapshot, 'volumeEnvelopeProfile') !== (expected !== undefined) || snapshot.volumeEnvelopeProfile !== expected) return false;
-    return new TextEncoder().encode(JSON.stringify(snapshot)).byteLength <= VOLUME_ENVELOPE_PROCESSING_SNAPSHOT_BYTES;
+    const maxBytes = retainedFormat5Render ? FORMAT5_RENDER_LIMITS.recordBytes : VOLUME_ENVELOPE_PROCESSING_SNAPSHOT_BYTES;
+    return new TextEncoder().encode(JSON.stringify(snapshot)).byteLength <= maxBytes;
   } catch {return false;}
 }
 /** Trusted bounded reader adapter. Missing profile is derived; an explicitly

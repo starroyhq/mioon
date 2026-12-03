@@ -5,6 +5,8 @@ import type {LocalDeliveryRenderInput,LocalDeliveryDraftValue,LocalDeliverySlot,
 import {outputLocaleSchema,type OutputLocale} from '../../contracts/src/output-locale.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {createLocalDraftRepository, LocalDraftRepositoryError} from './local-draft-repository.ts';
+import {AppError} from '../../contracts/src/app-error.ts';
+import type {TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
 
 export const LOCAL_DELIVERY_FILENAME='local-delivery-v1.json';
 const messages={
@@ -26,7 +28,9 @@ export class LocalDeliveryError extends Error{
   constructor(code:ErrorCode){super(messages[code][1]);this.code=code;this.status=messages[code][0];}
 }
 function fail(code:ErrorCode):never{throw new LocalDeliveryError(code);}
-export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode;message:string}{
+const timelineLimit=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='TIMELINE_LIMIT'&&error.status===409;
+export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode|'TIMELINE_LIMIT';message:string;details?:unknown}{
+  if(timelineLimit(error))return {status:error.status,code:'TIMELINE_LIMIT',message:error.message,details:error.details};
   const safe=error instanceof LocalDeliveryError?error:new LocalDeliveryError('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');
   return {status:safe.status,code:safe.code,message:safe.message};
 }
@@ -36,6 +40,7 @@ const canonical=(value:unknown):string=>JSON.stringify(value,(_key,item:unknown)
 const same=(a:unknown,b:unknown):boolean=>canonical(a)===canonical(b);
 const sha=(value:unknown):string=>createHash('sha256').update(canonical(value)).digest('hex');
 type StoredIntent=NonNullable<LocalDeliverySlot['intent']>;
+type RetainedLimitOutcome={status:'failed';code:'TIMELINE_LIMIT';details:TimelineLimitIssue};
 const terminal=(intent:StoredIntent|null):boolean=>intent!==null&&intent.outcome.status!=='pending';
 const localeScopePrefix='output-locale:delivery:';
 const localeScopes=outputLocaleSchema.options.map(locale=>localeScopePrefix+locale);
@@ -59,10 +64,13 @@ function parse<T>(schema:{safeParse(input:unknown):{success:true;data:T}|{succes
 }
 export interface LocalDeliveryGuards{
   ownsLock():boolean;
+  assertRenderAdmission?(input:LocalDeliveryRenderInput):void;
   /** Existing bounded ownership reader, never timeline.get's initializing path. */
   readTimeline(projectId:string):unknown;
   /** Original hash checked, ownership-validated shared receipt, publicValue only. */
   readReceipt(input:LocalDeliveryRenderInput):unknown|null;
+  /** Supplies bound historical evidence without admitting it for replay. */
+  readRetainedLimit?(input:LocalDeliveryRenderInput):{receipt:unknown;issue:TimelineLimitIssue}|null;
   isRenderInput(value:unknown):boolean;
   isRenderResponse(input:LocalDeliveryRenderInput,value:unknown):boolean;
   isNotApplied(input:LocalDeliveryRenderInput,error:unknown):boolean;
@@ -91,7 +99,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
   const flights=new Map<string,{intentId:string;revision:number;promise:Promise<LocalDeliveryExecution>}>();
   const readDigests=new WeakMap<LocalDeliveryDisk,string>(),uncertain=new Map<string,string>();
   let draining=false,drainPromise:Promise<void>|undefined;
-  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError)throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
+  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
   function owned():void{if(signal?.aborted)fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');if(guards.ownsLock()!==true)fail('LOCAL_DELIVERY_OWNER_REQUIRED');}
   function active():boolean{owned();return true;}
   function identity():string{return repository.scope();}
@@ -139,6 +147,17 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
     }
     return saved;
   }
+  function readIntentFailure(row:LocalDeliverySlot):RetainedLimitOutcome|null{
+    try{evidence(row);return null;}catch(error){
+      const intent=row.intent;
+      if(!timelineLimit(error)||!intent||intent.outcome.status==='not_applied')throw error;
+      const retained=guards.readRetainedLimit?.(clone(intent.input)),saved=retained?.receipt;
+      if(!retained||!object(saved)||saved.status!=='queued'||!object(saved.snapshot)||
+        !object(saved.snapshot.timeline)||saved.snapshot.timeline.id!==intent.timelineId||
+        intent.outcome.status==='accepted'&&(saved.id!==intent.outcome.exportId||sha(saved)!==intent.outcome.responseSha256))fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');
+      return {status:'failed',code:'TIMELINE_LIMIT',details:retained.issue};
+    }
+  }
   function preparedLocale(projectId:string,intent:StoredIntent):OutputLocale|undefined{
     const rows=store.db.prepare(`SELECT scope FROM idempotency WHERE scope IN (${localeScopeParameters}) AND requestId=? AND requestHash=? AND resourceId=? LIMIT 2`)
       .all(...localeScopes,projectId,intentDigest(intent),intent.intentId);
@@ -150,10 +169,11 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
     store.db.prepare(`DELETE FROM idempotency WHERE scope IN (${localeScopeParameters}) AND requestId=?`).run(...localeScopes,projectId);
   }
   function response(row:LocalDeliverySlot):LocalDeliveryEnvelope{
-    owned();const visible=row.intent?.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE?{...row,intent:null}:row;const current=timeline(row.projectId);evidence(visible);owned();
+    owned();const visible=row.intent?.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE?{...row,intent:null}:row;
+    const current=timeline(row.projectId),failed=readIntentFailure(visible);owned();
     const shown=uncertain.get(row.projectId)===visible.intent?.intentId&&visible.intent?{...visible,intent:{...visible.intent,outcome:{status:'pending' as const}}}:visible;
     const outputLocale=shown.intent?preparedLocale(row.projectId,shown.intent):undefined;
-    const intent=outputLocale&&shown.intent?{...shown.intent,outputLocale}:shown.intent;
+    const intent=shown.intent?{...shown.intent,...(outputLocale?{outputLocale}:{}),outcome:failed??shown.intent.outcome}:null;
     return clone({supported:true,workspaceScope:identity(),instanceId,...shown,intent,draftTargetStatus:target(visible.draft,current),intentTargetStatus:target(visible.intent,current)});
   }
   function confirmSaved():void{
@@ -240,23 +260,32 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
         uncertain.delete(args.projectId);return {envelope:response(next),response:outcome.status==='accepted'?clone(result):null};
       }
       return {envelope:response(latest.row),response:null};
-    }catch(error){if(error instanceof LocalDeliveryError)throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}
+    }catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}
   }
   /** Strict read-only lookup for one retained intent. It does not render, write
    * the companion, update the project database or change the workspace lock. */
   function check(value:unknown):LocalDeliveryCheckResult{
     const args=parse(schemas.check,value);writable(args);const disk=read(),row=slot(disk,args.projectId);
-    if(!row.intent||row.intent.intentId!==args.intentId||row.intent.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
+    if(!row.intent||row.intent.intentId!==args.intentId)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
+    const discarded=row.intent.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE;
     if(flights.get(args.projectId)?.intentId===args.intentId)return {status:'executing',projectId:args.projectId,intentId:args.intentId};
     if(!guards.readExportReceipt)return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
     try{
       const saved=guards.readExportReceipt(row.intent.input);
-      if(saved)return {status:'accepted',projectId:args.projectId,intentId:args.intentId,...saved};
+      if(saved)return {status:'accepted',projectId:args.projectId,intentId:args.intentId,...saved,...(discarded?{discarded:true as const}:{})};
       // An accepted local outcome must have a receipt; otherwise the local row
       // and project database disagree and the query cannot be trusted.
       if(row.intent.outcome.status==='accepted')return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
-      return {status:'not_executed',projectId:args.projectId,intentId:args.intentId};
-    }catch{return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};}
+      // A discard tombstone can also mask an accepted export. Only return
+      // proof of non-execution after looking up its exact original receipt.
+      return {status:discarded?'discarded':'not_executed',projectId:args.projectId,intentId:args.intentId};
+    }catch(error){
+      if(timelineLimit(error)){
+        const failed=readIntentFailure(row);
+        if(failed)return {projectId:args.projectId,intentId:args.intentId,...failed};
+      }
+      return {status:'unavailable',projectId:args.projectId,intentId:args.intentId};
+    }
   }
   /** Clear one intent by CAS revision. This writes only the local delivery
    * companion slot; it never touches the draft, receipts, exports or files. */
@@ -302,37 +331,38 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
     removeProject(projectId:string):void{guarded(()=>{mutation();owned();if(!/^[a-f0-9-]{36}$/iu.test(projectId))fail('LOCAL_DELIVERY_VALIDATION');const disk=read();if(flights.has(projectId)||uncertain.has(projectId)||disk.entries.some(row=>row.projectId===projectId&&row.intent&&row.intent.outcome.status==='pending'))fail('LOCAL_DELIVERY_CONFLICT');const entries=disk.entries.filter(row=>row.projectId!==projectId);if(entries.length===disk.entries.length)return;disk.entries=entries;persist(disk,undefined,()=>clearPreparedLocale(projectId));confirmSaved();});},
     get(value:unknown):LocalDeliveryEnvelope{return guarded(()=>{admission();if(!active())return unsupported;const {projectId}=parse(schemas.project,value);return response(slot(read(),projectId));});},
     put(value:unknown):LocalDeliveryEnvelope{return guarded(()=>{
-      mutation();if(!active())return unsupported;const args=parse(schemas.put,value);writable(args);const disk=read(),row=slot(disk,args.projectId),current=timeline(args.projectId);evidence(row);
+      mutation();if(!active())return unsupported;const args=parse(schemas.put,value);writable(args);const disk=read(),row=slot(disk,args.projectId),current=timeline(args.projectId);readIntentFailure(row);
       const nextDraft={draftId:args.draftId,timelineId:args.timelineId,baseRevision:args.baseRevision,raw:args.raw};
       if(row.draftRevision===args.expectedDraftRevision+1&&row.draft&&same(nextDraft,{draftId:row.draft.draftId,timelineId:row.draft.timelineId,baseRevision:row.draft.baseRevision,raw:row.draft.raw})){confirmSaved();return response(row);}
       if(row.draftRevision!==args.expectedDraftRevision||row.draftRevision===Number.MAX_SAFE_INTEGER)fail('LOCAL_DELIVERY_CONFLICT');
       if(row.draft?(row.draft.draftId!==args.draftId||row.draft.timelineId!==args.timelineId||row.draft.baseRevision!==args.baseRevision):target(nextDraft,current)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');
-      const next={...row,draftRevision:row.draftRevision+1,draft:{...nextDraft,updatedAt:new Date().toISOString()}};replace(disk,next);persist(disk,()=>{const actual=timeline(args.projectId);evidence(row);if(!row.draft&&target(nextDraft,actual)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');});return response(next);
+      const next={...row,draftRevision:row.draftRevision+1,draft:{...nextDraft,updatedAt:new Date().toISOString()}};replace(disk,next);persist(disk,()=>{const actual=timeline(args.projectId);readIntentFailure(row);if(!row.draft&&target(nextDraft,actual)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');});return response(next);
     });},
     discard(value:unknown):LocalDeliveryEnvelope{return guarded(()=>{
-      mutation();if(!active())return unsupported;const args=parse(schemas.discard,value);writable(args);const disk=read(),row=slot(disk,args.projectId);timeline(args.projectId);evidence(row);
+      mutation();if(!active())return unsupported;const args=parse(schemas.discard,value);writable(args);const disk=read(),row=slot(disk,args.projectId);timeline(args.projectId);readIntentFailure(row);
       // Tombstones retain revision but not draftId. Without the exact deleted
       // identity, a repeated DELETE must reread rather than manufacture an ACK.
       if(!row.draft||row.draft.draftId!==args.draftId||row.draftRevision!==args.expectedDraftRevision||row.draftRevision===Number.MAX_SAFE_INTEGER)fail('LOCAL_DELIVERY_CONFLICT');
-      const next={...row,draftRevision:row.draftRevision+1,draft:null};replace(disk,next);persist(disk,()=>{timeline(args.projectId);evidence(row);});return response(next);
+      const next={...row,draftRevision:row.draftRevision+1,draft:null};replace(disk,next);persist(disk,()=>{timeline(args.projectId);readIntentFailure(row);});return response(next);
     });},
     prepare(value:unknown):LocalDeliveryEnvelope{return guarded(()=>{
-      mutation();if(!active())return unsupported;const args=parse(schemas.prepare,value);writable(args);const disk=read(),row=slot(disk,args.projectId),current=timeline(args.projectId);evidence(row);
+      mutation();if(!active())return unsupported;const args=parse(schemas.prepare,value);writable(args);const disk=read(),row=slot(disk,args.projectId),current=timeline(args.projectId),failed=readIntentFailure(row);
       const {projectId,outputLocale}=args;
       const intent={intentId:args.intentId,timelineId:args.timelineId,baseRevision:args.baseRevision,draft:args.draft,input:args.input};
       if(row.intentRevision===args.expectedIntentRevision+1&&row.intent&&same(intent,{intentId:row.intent.intentId,timelineId:row.intent.timelineId,baseRevision:row.intent.baseRevision,draft:row.intent.draft,input:row.intent.input})
         &&preparedLocale(projectId,row.intent)===outputLocale){confirmSaved();return response(row);}
       const priorIntent=row.intent?.outcome.status==='not_applied'&&row.intent.outcome.code===DISCARDED_INTENT_CODE?null:row.intent;
-      if(row.intentRevision!==args.expectedIntentRevision||(priorIntent?.intentId??null)!==args.expectedIntentId||row.intentRevision===Number.MAX_SAFE_INTEGER||priorIntent&&!terminal(priorIntent)||flights.has(args.projectId)||uncertain.has(args.projectId))fail('LOCAL_DELIVERY_CONFLICT');
+      if(row.intentRevision!==args.expectedIntentRevision||(priorIntent?.intentId??null)!==args.expectedIntentId||row.intentRevision===Number.MAX_SAFE_INTEGER||priorIntent&&!terminal(priorIntent)&&!failed||flights.has(args.projectId)||uncertain.has(args.projectId))fail('LOCAL_DELIVERY_CONFLICT');
       if(disk.entries.some(item=>item.intent&&(item.intent.intentId===args.intentId||item.intent.input.requestId===args.input.requestId)))fail('LOCAL_DELIVERY_CONFLICT');
       if(target(intent,current)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');
       if(args.draft&&(!row.draft||row.draftRevision!==args.draft.revision||row.draft.draftId!==args.draft.draftId||row.draft.timelineId!==args.timelineId||row.draft.baseRevision!==args.baseRevision||!same(row.draft.raw,args.draft.raw)))fail('LOCAL_DELIVERY_CONFLICT');
+      guards.assertRenderAdmission?.(args.input);
       const savedIntent:StoredIntent={...intent,createdAt:new Date().toISOString(),outcome:{status:'pending'}};
       const next:LocalDeliverySlot={...row,intentRevision:row.intentRevision+1,intent:savedIntent};
       // Persist the language with the intent, using a separate receipt so the
       // installed reader can still parse the original strict draft row.
       replace(disk,next);
-      persist(disk,()=>{const actual=timeline(projectId);evidence(row);if(target(intent,actual)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');},()=>{
+      persist(disk,()=>{const actual=timeline(projectId);if(!same(failed,readIntentFailure(row))||target(intent,actual)!=='matching')fail('LOCAL_DELIVERY_CONFLICT');},()=>{
         clearPreparedLocale(projectId);
         if(outputLocale)store.db.prepare('INSERT INTO idempotency(scope,requestId,requestHash,resourceId) VALUES(?,?,?,?)')
           .run(localeScopePrefix+outputLocale,projectId,intentDigest(savedIntent),savedIntent.intentId);

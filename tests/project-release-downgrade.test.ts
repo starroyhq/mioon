@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
-import {hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
+import {format5RenderLimitRoundTrip, hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
 import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
@@ -888,6 +888,14 @@ test('a ranged export with a black tail survives a round trip through the last s
   t.after(() => rmSync(root, {recursive: true, force: true}));
   const release = prepareDowngradeRelease(root);
   await rangeRecordRoundTrip(t, release, root);
+});
+
+test('format-5 render limits preserve released readers and recover historical oversized rows', {
+  timeout: 180_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-render-limit-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  await format5RenderLimitRoundTrip(t, prepareDowngradeRelease(root), root);
 });
 
 test('ordinary APFS publications survive round trips through released v0.5.0 and v0.5.1', {
