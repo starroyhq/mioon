@@ -4490,9 +4490,9 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
       return;
     }
     if (sample && (purpose !== 'export' || uncheckedIntent || dirtyRef.current || timelineFormatRef.current?.controller.hasUnsaved() || !isExportPreviewRange(sampleExportContext().exportRange as never, dataRef.current!.timeline.durationFrames))) return;
-    let exportInput;
+    let exportInput: Record<string, unknown> | null = null;
+    const selectedPreflight = sample ? sampleExportPreflight : exportPreflight;
     if (purpose === 'export') {
-      const selectedPreflight = sample ? sampleExportPreflight : exportPreflight;
       selectedPreflight.controller.setContext(sample ? sampleExportContext() : exportCheckContext());
       if (isBusy('timeline:render:export')) { notify(msg('export.preflight.submitting')); return; }
       // A saved receipt must be recovered explicitly from the task panel. A new
@@ -4516,11 +4516,20 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
     const captured = context();
     const sampleContextKey = sample ? sampleExportContextKey() : null;
     if (sample) setExportPreviewAttempt({ scope: exportCheckContext().scope, timelineId: dataRef.current!.timeline.id, contextKey: sampleContextKey, input: structuredClone(input), submitting: true, exportId: null, receipt: null });
+    let presentedRefusal = false;
     const result = (purpose === 'export'
-      ? await localDeliveryRef.current!.controller.submit(input as never, { canExecute: () => isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey()), nameCapture: deliveryCapture, outputLocale: locale })
+      ? await localDeliveryRef.current!.controller.submit(input as never, {
+        canExecute: () => isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey()),
+        nameCapture: deliveryCapture, outputLocale: locale,
+        onPrepareRejected: error => {
+          if (!exportInput || !isCurrent(captured) || deliveryPanelChoice !== panelIntent.current ||
+              sample && sampleContextKey !== sampleExportContextKey()) return;
+          presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, error) && !sample;
+        },
+      })
       : await run(`timeline:render:${purpose}`, 'timeline.render', input)) as {id?: string; [key: string]: unknown} | null | undefined;
     if (sample) setExportPreviewAttempt(previous => (previous?.input.requestId === input.requestId ? { ...previous, submitting: false, ...(result && isTimelineRenderRecord(result, input) ? { exportId: result.id as string, receipt: result } : {}) } : previous) as typeof previous);
-    if (!result && purpose === 'export' && isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey())) {
+    if (!result && !presentedRefusal && purpose === 'export' && isCurrent(captured) && (!sample || sampleContextKey === sampleExportContextKey())) {
       const state = localDeliveryRef.current?.controller.getState?.();
       notify(state?.intentErrorDisplay ?? state?.draftErrorDisplay ?? msg('recovery.notice.unconfirmed'), 'error');
     }

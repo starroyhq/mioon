@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
 import { createExportPreflightController, preflightErrorMessage, preflightIssueMessage } from '../apps/web/src/export-preflight-state.ts';
+import { LocalDeliveryRequestError } from '../apps/web/src/local-delivery-client.ts';
 import { rpc } from '../apps/web/src/api.ts';
 import * as rangeState from '../apps/web/src/export-range-state.ts';
 import * as rangeContracts from '@mioon/contracts/timeline-export-range';
@@ -291,6 +292,34 @@ function renderPanel(props: Record<string, unknown>): RenderNode {
   Function('module', 'exports', 'require', transformSync(panelSource, { loader: 'tsx', format: 'cjs' }).code)(module, module.exports, (name: string) => name === './i18n/I18nProvider.tsx' ? i18nTestModule() : name === 'react' ? react : name.endsWith('export-preflight-state.ts') ? preflightState : name.endsWith('export-delivery-state.ts') ? deliveryHistory : name.endsWith('export-settings-state.ts') ? exportSettings : name.endsWith('export-range-state.ts') ? rangeState : name.endsWith('icons.tsx') ? { __esModule: true, default: 'Icon' } : { Button: 'Button' });
   return ((module.exports as {default: (props: Record<string, unknown>) => RenderNode}).default)({ canCheck: true, onCheck() {}, onExport() {}, ...props });
 }
+
+test('definite prepare refusals consume only the old confirmation and show their reason in the check panel', async () => {
+  for (const [error, reason] of [
+    [new LocalDeliveryRequestError('Synthetic limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),
+      /时间线有 101 个片段，超过 100 个的上限/u],
+    [new LocalDeliveryRequestError('Synthetic conflict', 'LOCAL_DELIVERY_CONFLICT', 409),
+      /本地记录或工作区身份发生冲突/u],
+  ] as const) {
+    const controller = createExportPreflightController({read: async () => report()});
+    controller.setContext(context());
+    controller.setVisible(true);
+    await controller.check();
+    const binding = controller.getState().binding;
+    assert.ok(binding);
+    assert.equal(controller.takeExportBinding(binding), binding);
+    assert.equal(controller.rejectSubmission(binding, error), true);
+    const state = controller.getState(), panel = renderPanel({state});
+    assert.equal(state.attempted, false);
+    assert.equal(panel.props.submissionRejected, true);
+    assert.ok(nodes(panel).some(node => node.props.role === 'alert' && reason.test(textOf(node))));
+    assert.equal(Boolean(findNode(panel, 'preflight-check').props.disabled), false);
+    assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+    await controller.check();
+    assert.ok(controller.getState().binding);
+    assert.equal(controller.rejectSubmission(binding, error), false);
+    assert.equal(controller.getState().submissionRejected, false);
+  }
+});
 
 test('primary settings precede optional recovery while recovery needing attention remains open',()=>{
   const normal=renderPanel({recovery:'local recovery controls',recoveryRequired:false,loudness:'real loudness controls'});

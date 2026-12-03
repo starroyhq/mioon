@@ -338,7 +338,9 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, false); return false; }
       finally { operation = null; if (belongs(owner)) { emit({ busy: false }); schedule(); } }
     },
-    async submit(input: LocalDeliveryRenderInput, {canExecute, nameCapture, outputLocale}: {canExecute?: () => boolean; nameCapture?: unknown; outputLocale?: Locale} = {}): Promise<unknown | null> {
+    async submit(input: LocalDeliveryRenderInput, {canExecute, nameCapture, outputLocale, onPrepareRejected}: {
+      canExecute?: () => boolean; nameCapture?: unknown; outputLocale?: Locale; onPrepareRejected?: (error: unknown) => void;
+    } = {}): Promise<unknown | null> {
       if (!canPrepare() || !context.projectId || !context.timelineId || !context.timelineRevision || !isRenderInput(input) || input.projectId !== context.projectId || input.expectedRevision !== context.timelineRevision || input.purpose !== 'export' ||
           (context.deliveryName === '' ? Object.hasOwn(input, 'deliveryName') : input.deliveryName !== context.deliveryName)) return null;
       const token = capture(), owner = generation;
@@ -349,12 +351,24 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         timelineId: context.timelineId!, baseRevision: context.timelineRevision!, draft, input: exact, ...(outputLocale ? {outputLocale} : {}) };
       if (!schemas.prepare.safeParse(preparedInput).success) { intentFailure(localDeliveryProtocolError()); return null; }
       const lock = {}; operation = lock; readSerial++; uncertain.set(previous.projectId, copy(preparedInput)); emit({ busy: true, intentPhase: 'preparing', intentUncertain: true, intentError: '', intentErrorDisplay: undefined, intentFailure: null });
+      let rereadConflict = false;
       try {
         let result: LocalDeliveryEnvelope;
         try { result = await transport.prepare(preparedInput); }
         catch (error) {
-          sync(); if (belongs(owner) && localDeliveryFailure(error).kind === 'refused') uncertain.delete(previous.projectId);
-          if (belongs(owner)) intentFailure(error, uncertain.has(previous.projectId)); return null;
+          sync();
+          if (!belongs(owner)) return null;
+          const {kind} = localDeliveryFailure(error);
+          // This is the first prepare for a fresh intent ID. A confirmed
+          // refusal releases only its fence, never one from a retry.
+          if (kind !== 'unknown') {
+            uncertain.delete(previous.projectId);
+            rereadConflict = kind === 'conflict';
+            if (rereadConflict) loaded = false;
+            onPrepareRejected?.(error);
+          }
+          intentFailure(error, uncertain.has(previous.projectId));
+          return null;
         }
         sync(); if (!belongs(owner)) return null;
         const next = validateEnvelope(result, previous.projectId);
@@ -363,7 +377,13 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId || context.timelineRevision !== token.baseRevision || canExecute?.() === false) return null;
         return await executeOriginal(next, token, false, nameCapture ?? null);
       } catch (error) { sync(); if (belongs(owner)) intentFailure(error, uncertain.has(previous.projectId)); return null; }
-      finally { if (operation === lock) operation = null; if (belongs(owner)) { emit({ busy: false }); schedule(); } }
+      finally {
+        if (operation === lock) operation = null;
+        if (belongs(owner)) {
+          if (rereadConflict) await load();
+          if (belongs(owner)) { emit({ busy: false }); schedule(); }
+        }
+      }
     },
     async recover(token = capture()): Promise<unknown | null> {
       if (!isCurrent(token) || !context.visible || !context.connected || context.busy || !loaded || !envelope || operation || saving || draftRetryFlight) return null;

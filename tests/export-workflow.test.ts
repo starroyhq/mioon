@@ -64,6 +64,27 @@ test('pending and completed exports show their bound result without automaticall
  assert.deepEqual(h.calls,['tasks']);
 });
 
+test('a refused submission returns to Check and a lost response stays on the unknown result', () => {
+ const checkAction={type:'button',props:{'data-testid':'retry-check'}};
+ const h=harness({phase:'ready',checkAction});
+ let tree=h.render();
+ for (const step of [2,3]) {
+  find(tree,'export-workflow-next').props.onClick();
+  tree=h.render();
+  assert.equal(find(tree,'export-workflow').props['data-step'],step);
+ }
+ tree=h.render({attempted:true,pendingExport:true,exportBusy:false});
+ assert.equal(find(tree,'export-workflow').props['data-step'],4);
+ assert.equal(nodes(find(tree,'export-workflow-result')).find(node=>node.type==='h2')?.props.children,'导出结果待确认');
+ for (const phase of ['blocked','error']) {
+  h.render({phase:'ready',attempted:true,pendingExport:true,submissionRejected:false});
+  tree=h.render({phase,attempted:false,pendingExport:false,submissionRejected:true});
+  assert.equal(find(tree,'export-workflow').props['data-step'],1);
+  assert.equal(find(tree,'export-workflow-result').props.hidden,true);
+  assert.equal(find(tree,'retry-check').props.disabled,undefined);
+ }
+});
+
 test('a failed receipt maps its bounded code to plain language without exposing the code',()=>{
   const record={id:'blocked-export',projectId:PROJECT,status:'failed',error:{code:'EXPORT_BLOCKED',message:'PRIVATE path /Users/private',retryable:true}};
   const h=harness({projectId:PROJECT,record,attempted:true,phase:'ready'});const tree=h.render();

@@ -145,7 +145,8 @@ test('named request binds exact durable raw and accepted response cleans only ex
 });
 
 test('lost prepare ACK forbids dispatch and later empty GET cannot erase reservation uncertainty', async t => {
-  const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new Error('lost'); }; assert.equal(await f.controller.submit(f.input()), null);
+  const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new Error('lost'); };
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: () => assert.fail('lost reply is not a refusal')}), null);
   assert.equal(f.state().intentUncertain, true); assert.equal(f.state().pending, true); assert.equal(f.calls.some(c => c.method === 'execute'), false);
   await f.controller.load(); assert.equal(f.state().pending, true); assert.equal(f.controller.canPrepare(), false); await f.controller.submit(f.input()); assert.equal(f.calls.filter(c => c.method === 'prepare').length, 1);
   f.set({ scope: 'project:2', projectId: id(20), timelineId: id(21) }); f.set({ scope: 'project:3', projectId, timelineId }); await f.controller.load(); assert.equal(f.state().intentUncertain, true);
@@ -154,6 +155,25 @@ test('lost prepare ACK forbids dispatch and later empty GET cannot erase reserva
 test('confirmed prepare capacity rejection releases only this unaccepted reservation', async t => {
   const f = fixture(t); await f.controller.load(); f.overrides.prepare = () => { throw new LocalDeliveryRequestError('full', 'LOCAL_DELIVERY_CAPACITY', 507); }; await f.controller.submit(f.input());
   assert.equal(f.state().intentFailure!.kind, 'refused'); assert.equal(f.state().intentUncertain, false); assert.equal(f.state().pending, false); assert.equal(f.controller.canPrepare(), true); assert.equal(f.calls.some(c => c.method === 'execute'), false);
+});
+
+test('a rejected fresh prepare releases the request and rereads the competing intent before a new attempt', async t => {
+  const f = fixture(t);
+  await f.controller.load();
+  f.overrides.prepare = () => {
+    f.write({...f.stored(), intentRevision: 2});
+    throw new LocalDeliveryRequestError('conflict', 'LOCAL_DELIVERY_CONFLICT', 409);
+  };
+  const refusals: unknown[] = [];
+  assert.equal(await f.controller.submit(f.input(), {onPrepareRejected: error => {refusals.push(error);}}), null);
+  assert.equal((refusals[0] as LocalDeliveryRequestError).code, 'LOCAL_DELIVERY_CONFLICT');
+  assert.equal(f.state().intentUncertain, false);
+  assert.equal(f.state().pending, false);
+  assert.equal(f.state().retainedPreparation, null);
+  assert.deepEqual(f.calls.map(call => call.method), ['get', 'prepare', 'get']);
+  delete f.overrides.prepare;
+  assert.ok(await f.controller.submit({...f.input(), requestId: 'new-request'}));
+  assert.equal(f.calls.findLast(call => call.method === 'prepare')?.input.expectedIntentRevision, 2);
 });
 
 test('newer name, timeline, hidden tab, or parent navigation during prepare wins over late ACK', async t => {
@@ -200,6 +220,25 @@ test('client uses fixed same-origin endpoints and classifies only exact refusal 
   assert.equal(localDeliveryFailure(new LocalDeliveryRequestError('full', 'LOCAL_DELIVERY_CAPACITY', 507)).kind, 'refused'); assert.equal(localDeliveryFailure(new LocalDeliveryRequestError('full', 'LOCAL_DELIVERY_CAPACITY', 500)).kind, 'unknown');
   assert.equal(localDeliveryFailure(new LocalDeliveryRequestError('stale', 'LOCAL_DELIVERY_STALE_INSTANCE', 409)).kind, 'conflict');
   const invalid = createLocalDeliveryClient({ isRenderInput: inputValid, fetcher: (async () => new Response(JSON.stringify({ ok: true, data: empty(), extra: true }), { status: 200 })) as unknown as typeof fetch }); await assert.rejects(invalid.get(projectId), { code: 'LOCAL_DELIVERY_PROTOCOL_UNKNOWN' });
+});
+
+test('prepare keeps explicit unknown outcomes even when their code normally means a definite refusal', async () => {
+  for (const [code, details, kind] of [
+    ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100}, 'refused'],
+    ['LOCAL_DELIVERY_CONFLICT', {}, 'conflict'],
+    ['OTHER_REFUSAL', {mutationOutcome:'not_applied'}, 'refused'],
+    ['TIMELINE_LIMIT', {limit:'clips',actual:101,maximum:100,mutationOutcome:'unknown'}, 'unknown'],
+    ['LOCAL_DELIVERY_CONFLICT', {mutationOutcome:'unknown'}, 'unknown'],
+  ] as const) {
+    const client = createLocalDeliveryClient({isRenderInput: inputValid, fetcher: async () =>
+      Response.json({ok:false,error:{code,message:'Synthetic result',details,retryable:false}},{status:409})});
+    // The transport validates the project address before reading the response.
+    const envelope = empty();
+    const input: LocalDeliveryPrepare = {projectId,workspaceScope:envelope.workspaceScope,instanceId:envelope.instanceId,
+      timelineId,baseRevision:4,expectedIntentRevision:0,expectedIntentId:null,intentId:id(5),draft:null,
+      input:{projectId,expectedRevision:4,requestId:'wire-request',purpose:'export'}};
+    await assert.rejects(client.prepare(input), error => localDeliveryFailure(error).kind === kind);
+  }
 });
 
 

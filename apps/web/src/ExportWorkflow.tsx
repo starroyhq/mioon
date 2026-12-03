@@ -26,6 +26,7 @@ export function ExportWorkflowSection({ steps, children, className = '' }: { ste
 }
 export interface ExportWorkflowProps {
   preview?: ReactNode; children: ReactNode; resultDetails?: ReactNode; phase: string; attempted?: boolean; exportBusy?: boolean; pendingExport?: boolean;
+  submissionRejected?: boolean;
   checkAction?:ReactNode; settingsEstimate?:ReactNode;
   /** Replaces the settings step's Next button, e.g. when the settings choose a different kind of export. */
   nextAction?:ReactNode;
@@ -35,7 +36,7 @@ export interface ExportWorkflowProps {
 }
 /** This shell retains presentation only. App owns the exact preflight binding,
  * fixed export identity, observations, cancellation and durable receipt. */
-export default function ExportWorkflow({ preview, children, phase, attempted, exportBusy, pendingExport, record, projectId, activity, output, resultDetails, onTasks, downloadEnabled = true, fileRecoveryEnabled=true, reviewVersion = 0, onCancel, cancelBusy, onClose, onHistory, onReexport,checkAction,settingsEstimate,nextAction }: ExportWorkflowProps) {
+export default function ExportWorkflow({ preview, children, phase, attempted, exportBusy, pendingExport, submissionRejected, record, projectId, activity, output, resultDetails, onTasks, downloadEnabled = true, fileRecoveryEnabled=true, reviewVersion = 0, onCancel, cancelBusy, onClose, onHistory, onReexport,checkAction,settingsEstimate,nextAction }: ExportWorkflowProps) {
   const { t, formatNumber } = useI18n(), confirm = useConfirmation(), visible=useWorkspaceVisibility();
   const [step, setStep] = useState<Step>(1), [confirming,setConfirming]=useState(false);
   const owner=useMemo(()=>({}),[projectId,record?.id,visible]);
@@ -53,7 +54,7 @@ export default function ExportWorkflow({ preview, children, phase, attempted, ex
   const stage=stages.find(value=>value===observed?.stage)??(record?.status==='queued'?'queued':null), stageIndex=stages.findIndex(value=>value===stage);
   useEffect(()=>{setStep(1);},[projectId]);
   useEffect(() => { if (active) setStep(succeeded ? 5 : 4); }, [active, succeeded, record?.id]);
-  useEffect(() => { if (!active && phase === 'checking') setStep(1); }, [active, phase]);
+  useEffect(() => { if (!active && (phase === 'checking' || submissionRejected)) setStep(1); }, [active, phase, submissionRejected]);
   useEffect(() => { if (previousReview.current !== reviewVersion) { previousReview.current = reviewVersion; setStep(1); } }, [reviewVersion]);
   useEffect(() => { if (!active && phase === 'stale' && step === 3) setStep(2); }, [active, phase, step]);
   const checked = phase === 'ready' || phase === 'incomplete';
