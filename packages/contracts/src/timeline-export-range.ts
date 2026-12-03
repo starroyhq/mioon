@@ -37,6 +37,14 @@ export function isTimelineExportRangeWithinDuration(value: unknown, durationFram
   return !own(value, 'exportRange') || duration(durationFrames) && value.exportRange!.endFrame <= durationFrames;
 }
 
+/** A selected export can extend past the last retained clip with black and
+ * silence. Any extension ends exactly at the requested output boundary. */
+export function isTimelineExportDuration(lastClipEnd: number, durationFrames: number, exportRange: unknown): boolean {
+  if (durationFrames === lastClipEnd) return true;
+  const range = timelineExportRangeSchema.safeParse(exportRange);
+  return durationFrames > lastClipEnd && range.success && durationFrames === range.data.endFrame;
+}
+
 export function isTimelineExportRangeSnapshot(
   snapshot: unknown,
   options: {purpose?: unknown; input?: unknown} = {},

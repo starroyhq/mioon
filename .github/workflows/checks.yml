@@ -376,6 +376,18 @@ jobs:
             printf '```\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Test Final Cut Pro package recovery and released readers on macOS
+        timeout-minutes: 8
+        env:
+          MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES: '1'
+          MIOON_REQUIRE_FCP_RELEASE_051: '1'
+        run: |
+          scratch="$(mktemp -d /private/tmp/mioon-fcp-recovery-ci.XXXXXX)"
+          trap 'rmdir "$scratch/home" "$scratch/tmp" "$scratch" 2>/dev/null || true' EXIT
+          mkdir -m 700 "$scratch/home" "$scratch/tmp"
+          export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
+          node --test --test-concurrency=1 --test-reporter=tap tests/fcp-export.test.ts
+
       - name: Measure speed interpolation phase prototype on macOS arm64
         id: interp
         if: github.event_name == 'pull_request'
@@ -406,7 +418,10 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Test project publication on macOS FAT disk images
+      - name: Set up verified media tools for macOS publication tests
+        uses: ./.github/actions/macos-media-toolchain
+
+      - name: Test project publication on macOS APFS and FAT volumes
         id: project-volumes
         timeout-minutes: 10
         env:
@@ -417,11 +432,24 @@ jobs:
           trap 'rmdir "$scratch/home" "$scratch/tmp" "$scratch" 2>/dev/null || true' EXIT
           mkdir -m 700 "$scratch/home" "$scratch/tmp"
           export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
-          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|unknown mount table' \
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='exFAT|FAT32|APFS|unknown mount table|macOS network volumes' \
             tests/project-output-publication.test.ts tests/project-output-crash-recovery.test.ts \
             tests/project-copy-startup-recovery.test.ts tests/project-template-server.test.ts
           node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a v0\.5\.0 exFAT (image|import) residue' \
             tests/image-generation-recovery.test.ts tests/referenced-asset-unpublished.test.ts
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern='^a legacy exFAT video residue|unknown mount table on .* retains accepted media' tests/job-output-artifacts.test.ts
+
+      - name: Test persisted records through the last macOS release
+        id: project-downgrade
+        timeout-minutes: 10
+        env:
+          MIOON_REQUIRE_PROJECT_VOLUME_FIXTURES: '1'
+        run: |
+          scratch="$(mktemp -d /private/tmp/mioon-release-compat-ci.XXXXXX)"
+          trap 'rmdir "$scratch/home" "$scratch/tmp" "$scratch" 2>/dev/null || true' EXIT
+          mkdir -m 700 "$scratch/home" "$scratch/tmp"
+          export HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp"
+          node --test --test-concurrency=1 --test-reporter=tap tests/project-release-downgrade.test.ts
 
       - name: Test the reviewed macOS desktop group
         id: desktop
@@ -436,12 +464,13 @@ jobs:
           INTERP_RESULT: ${{ steps.interp.outcome }}
           DESKTOP_RESULT: ${{ steps.desktop.outcome }}
           PROJECT_VOLUMES_RESULT: ${{ steps.project-volumes.outcome }}
+          PROJECT_DOWNGRADE_RESULT: ${{ steps.project-downgrade.outcome }}
         run: |
           mkdir -p artifacts/checks-macos
           {
             node --version
             pnpm --version
-            printf 'typecheck=%s\nportable-tests=%s\nhelper-tests=%s\nspeed-interp=%s\ndesktop-tests=%s\nproject-volumes=%s\n' "$TYPECHECK_RESULT" "$TEST_RESULT" "$HELPER_RESULT" "$INTERP_RESULT" "$DESKTOP_RESULT" "$PROJECT_VOLUMES_RESULT"
+            printf 'typecheck=%s\nportable-tests=%s\nhelper-tests=%s\nspeed-interp=%s\ndesktop-tests=%s\nproject-volumes=%s\nproject-downgrade=%s\n' "$TYPECHECK_RESULT" "$TEST_RESULT" "$HELPER_RESULT" "$INTERP_RESULT" "$DESKTOP_RESULT" "$PROJECT_VOLUMES_RESULT" "$PROJECT_DOWNGRADE_RESULT"
           } > artifacts/checks-macos/status.log
           cat artifacts/checks-macos/status.log >> "$GITHUB_STEP_SUMMARY"
 

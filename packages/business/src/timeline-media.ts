@@ -30,6 +30,7 @@ import {assertTimelineTransformCapability} from './timeline-transform-capability
 import {segmentTransition,timelineTransitionRegions,transitionFilters,transitionPictureRange,transitionPlanSnapshot,type TransitionLayer} from './timeline-transition-filter.ts';
 import {assertTimelineTransitionCapability} from './timeline-transition-capability.ts';
 import {timelinePremultipliedOverlayInputTag} from './timeline-premultiplied-overlay.ts';
+import type {TimelineExportRange} from '@mioon/contracts/timeline-export-range';
 import type {Stats} from 'node:fs';
 import type {FileHandle} from 'node:fs/promises';
 import type {ManagedAssetRecord,TimelineClipRecord,TimelineRecord} from './timeline-inputs.ts';
@@ -39,8 +40,7 @@ interface RenderColourPlan {profileId: string;clips: RenderColourPlanClip[]}
 interface RenderDelivery {exportSettings?: {resolution: string};effective: {profileId?: string;width: number;height: number;scaling?: string}}
 interface TimelineSnapshotLike {
  timeline: TimelineRecord;assets: ManagedAssetRecord[];
- colourPlan?: RenderColourPlan;delivery?: RenderDelivery;subtitleProfile?: unknown;
- exportRange?: {startFrame: number;endFrame: number};
+ colourPlan?: RenderColourPlan;delivery?: RenderDelivery;subtitleProfile?: unknown;exportRange?: TimelineExportRange;
 }
 interface RenderAsset extends ManagedAssetRecord {path?: string;videoStreamIndex?: number|string|null;audioStreamIndex?: number|string|null;colourProbe?: unknown;colourImageEvidence?: unknown}
 interface RenderTimelineOptions {
@@ -132,7 +132,7 @@ export async function renderTimeline(snapshot: TimelineSnapshotLike,assets: Map<
  // Nothing binds an opacity render: a snapshot with an opacity field is refused before any media work.
  getTimelineOpacityRenderBinding(snapshot as never,assets as never);
  checkMediaEffect(beforeEffect,signal);
- const timeline=snapshot.timeline,tracks=validateTimeline(timeline,assets);
+ const timeline=snapshot.timeline,tracks=validateTimeline(timeline,assets,{exportRange:snapshot.exportRange});
  // Transitions add segment edges and reach into neighbouring clips' ranges.
  const transitions=timelineTransitionRegions(timeline as never,assets as never);
  validateSubtitleSnapshotProfile(snapshot);

@@ -117,7 +117,7 @@ export function createProjectCopies({manager, library, directories, assertProjec
       const directory = work(intent);
       if (lstatSync(directory, {throwIfNoEntry: false})) {
         validatePrivateDirectory(directory);
-        if (readdirSync(directory).some(name => !['source', 'local', 'cache', 'tmp', 'fat-builder'].includes(name))) return;
+        if (!records.authorizeWorkCleanup(intent, ['source', 'local', 'cache', 'tmp', 'fat-builder'])) return;
         rmSync(directory, {recursive: true});
       }
       if (cleanStage && intent.stageDirectory && sameCopyIdentity(copyIdentity(intent.stageDirectory), intent.stageDirectoryIdentity)) {

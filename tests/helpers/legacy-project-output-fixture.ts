@@ -27,11 +27,15 @@ export function leaveLegacyPublication(store: ProjectStore, proof: ProjectOutput
   const targetIdentity = sameOutputIdentity(empty, identity) ? {...empty, ino: String(BigInt(identity.ino) - 1n)} : empty;
   const legacy = {...intent, targetIdentity, mode: 'copy', phase: 'copying'};
   writeFileSync(receiptFile, JSON.stringify(legacy));
-  const assertRetained = (failed = true) => {
-    assert.deepEqual(readReceipt(), failed ? {...legacy, failure: 'target-identity'} : legacy);
+  const stageFile = path.join(store.tempDir, intent.stageRelativePath);
+  const assertOriginalFile = () => {
     assert.deepEqual(outputFileIdentity(lstatSync(target, {bigint: true})), identity);
     assert.deepEqual(readFileSync(target), bytes);
   };
-  assertRetained(false);
-  return {assertRetained};
+  const assertRetained = () => {
+    assert.deepEqual(readReceipt(), legacy);
+    assertOriginalFile();
+  };
+  assertRetained();
+  return {target, receiptFile, stageFile, assertOriginalFile, assertRetained};
 }

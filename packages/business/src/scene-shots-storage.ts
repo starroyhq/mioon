@@ -93,7 +93,8 @@ export function createSceneShotsStorage(store: {readonly root: string}): SceneSh
   const entry=receipt.keyframes[index];if(!entry)throw failure();
   // Do not weaken the single-link private reader after a crash between link
   // publication and registration. The durable publication proves the final.
-  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:scenePublicationOwner(task),assetId:entry.assetId},{maxBytes,signal,beforeEffect:check}):null;check();
+  const published=isProjectStore(store)?await readPublishedProjectOutput(store,{owner:scenePublicationOwner(task),assetId:entry.assetId},
+   {maxBytes,signal,beforeEffect:check,allowPreparationReplay:true}):null;check();
   const bytes=published??staged(task.id,index);if(bytes.length!==entry.byteLength||digest(bytes)!==entry.sha256)throw failure();return bytes;
  }
  async function publish(task: SceneShotsStorageTask,receipt: SceneShotsReceipt,index: number,check: ()=>void,{signal}: {signal?: AbortSignal}={}): Promise<ScenePublishedResult> {

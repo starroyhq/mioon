@@ -18,6 +18,7 @@ const register=(output:PublishedProjectOutput):void=>{
  store.put('assets',{id:input.publication.assetId,projectId:store.projectId,name:'Crash output.png',mimeType:'image/png',width:64,height:64,...stored,provenance:atomicExport?'export':'generated',createdAt:'2026-11-03T00:00:00.000Z'});
 };
 const output=await publishProjectOutput(store,input.publication,{},atomicExport?register:undefined);
+if(input.point==='before_database_commit')crash();
 if(!atomicExport)store.tx(()=>{assertPublishedProjectOutput(store,output.publication);register(output);});
 if(input.point==='after_database_commit')crash();
 await markProjectOutputRegistered(store,output.publication);
