@@ -6,6 +6,7 @@
  * refuses placeholders / pending too-short versions through the TSb export
  * ticket rules before any media metadata is frozen.
  */
+import {createHash} from 'node:crypto';
 import {AppError} from '../../contracts/src/app-error.ts';
 import type {Format5Cue, Format5Timeline} from '../../contracts/src/project-format5.ts';
 import {getFormat5TimelineIssue} from '../../contracts/src/project-format5.ts';
@@ -56,6 +57,20 @@ function exportRange(input: {exportRange?: unknown}): {startFrame: number; endFr
   return input.exportRange as {startFrame: number; endFrame: number};
 }
 
+function deriveRangeTailId(timeline: Format5Timeline, endFrame: number, omittedClipId: string): string {
+  // The frozen clips are a subset of the saved clips before this frame is added.
+  const usedIds = new Set(timeline.clips.map(clip => clip.id.toLowerCase()));
+  for (let attempt = 0; ; attempt++) {
+    const identity = ['format5-export-range-tail', timeline.id, timeline.revision, endFrame, omittedClipId, attempt];
+    const bytes = createHash('sha256').update(JSON.stringify(identity)).digest().subarray(0, 16);
+    bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const id = [bytes.subarray(0, 4), bytes.subarray(4, 6), bytes.subarray(6, 8), bytes.subarray(8, 10), bytes.subarray(10)]
+      .map(part => part.toString('hex')).join('-');
+    if (!usedIds.has(id)) return id;
+  }
+}
+
 /** Pure projection read; no file/probe work and no write. */
 export function readFormat5RenderProjection(store: ProjectStore, range: Format5ExportRange | null = null): Format5RenderProjection | null {
   const timeline = readFormat5TimelineRecord(store.db, 'project');
@@ -74,16 +89,15 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
     const donor = legacyClips.find(clip => typeof clip.assetId === 'string');
     if (omitted && donor) {
       // Released readers require a real source on each clip and the duration
-      // to equal the last clip end. Reuse an already-frozen source for one
-      // frame outside the half-open range. The worker renders the preceding
-      // gap as black/silence without reading this frame or changing the editor.
+      // to equal the last clip end. Add one frame only for those readers.
+      // exportRange determines the rendered content and excludes this frame.
       const {trackId, assetId, name, sourceInFrame, rect, layout, colour, soundOnly, versionId, shotId, jobId} = donor;
-      legacyClips.push({id: omitted.id, trackId, assetId, name, startFrame: selectedEnd, durationFrames: 1,
+      rangeTailId = deriveRangeTailId(timeline, selectedEnd, omitted.id);
+      legacyClips.push({id: rangeTailId, trackId, assetId, name, startFrame: selectedEnd, durationFrames: 1,
         sourceInFrame, rect, gain: 0,
         ...(layout === undefined ? {} : {layout}), ...(colour === undefined ? {} : {colour}),
         ...(soundOnly === undefined ? {} : {soundOnly}), ...(versionId === undefined ? {} : {versionId}),
         ...(shotId === undefined ? {} : {shotId}), ...(jobId === undefined ? {} : {jobId})});
-      rangeTailId = omitted.id;
     }
   }
   const durationFrames = rangeTailId === undefined ? cueEnd : cueEnd + 1;

@@ -12,6 +12,7 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {mediaEnvironment, mediaExecutable} from '../packages/business/src/media-environment.ts';
 import {run} from '../packages/business/src/media-runtime.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
+import {sequenceExportBindingHash} from '../packages/business/src/timeline-preflight.ts';
 import {createClient} from '../packages/client/src/index.ts';
 import {exportPreflightResponseSchema} from '../packages/contracts/src/export-preflight.ts';
 import {projectApiPath, projectRpcPath} from '../packages/contracts/src/project-file.ts';
@@ -45,8 +46,12 @@ for (const {route, prepared, endFrame, issue} of cases) {
       finally {await rm(root, {recursive: true, force: true});}
     });
     const file = path.join(root, 'source.mp4');
+    const hasPlaceholderOutsideRange = !prepared && !issue;
+    const audio = hasPlaceholderOutsideRange
+      ? ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2', '-c:a', 'aac']
+      : ['-an'];
     await run('ffmpeg', ['-v', 'error', '-nostdin', '-n', '-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=30:d=2',
-      '-an', '-c:v', 'libx264', '-preset', 'ultrafast', '-threads:v', '1', '-pix_fmt', 'yuv420p', file],
+      ...audio, '-c:v', 'libx264', '-preset', 'ultrafast', '-threads:v', '1', '-pix_fmt', 'yuv420p', file],
     {timeout: 30_000, maxStdoutBytes: 0, maxStderrBytes: 65_536});
     const bytes = await readFile(file);
     let inspect!: InspectProject;
@@ -76,7 +81,6 @@ for (const {route, prepared, endFrame, issue} of cases) {
     }
     await apply('sequence.board.edit', {kind: 'board-root-create', name: 'Synthetic sequence', position: {x: 0, y: 0}});
     await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId, trackId: null, startFrame: 0});
-    const hasPlaceholderOutsideRange = !prepared && !issue;
     if (hasPlaceholderOutsideRange) {
       await apply('sequence.board.edit', {kind: 'board-shot-append', name: 'Unfinished shot'});
     }
@@ -208,15 +212,26 @@ for (const {route, prepared, endFrame, issue} of cases) {
       assert.equal(checked.status, 'ready', JSON.stringify(checked));
       assert.equal(checked.summary?.clipCount, 1);
       assert.equal(checked.summary?.durationFrames, 45);
+      assert.ok(checked.snapshotHash);
+      assert.equal((await check(0, 45)).snapshotHash, checked.snapshotHash);
       const renderInput = {...request, purpose: 'export', requestId: randomUUID(), preflightSnapshotHash: checked.snapshotHash};
       const queued = await rpc<ExportRecord & {snapshot: {timeline: {durationFrames: number;
-        clips: {assetId: string; startFrame: number; durationFrames: number}[]}; assets: {id: string}[]}}>('timeline.render', renderInput);
+        clips: {id: string; assetId: string; startFrame: number; durationFrames: number}[]}; assets: {id: string}[]}}>('timeline.render', renderInput);
       assert.equal(queued.snapshot.timeline.durationFrames, 46);
       assert.deepEqual(queued.snapshot.timeline.clips.map(clip => [clip.assetId, clip.startFrame, clip.durationFrames]),
         [[assetId, 0, 30], [assetId, 45, 1]]);
+      const [kept, compatibility] = queued.snapshot.timeline.clips;
+      assert.equal(kept?.id, saved.clips[0]?.id);
+      assert.ok(compatibility);
+      assert.match(compatibility.id, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+      assert.ok(!saved.clips.some(clip => clip.id.toLowerCase() === compatibility.id));
       assert.deepEqual(queued.snapshot.assets.map(asset => asset.id), [assetId]);
       const final = await finishExport(queued.id);
       assert.equal(final.status, 'succeeded', JSON.stringify(final.error));
+      const storedSnapshot = inspect(projectId, db => db.prepare(
+        "SELECT json_extract(data, '$.snapshot') AS snapshot FROM main.exports WHERE id=?").get(queued.id)?.snapshot);
+      assert.equal(typeof storedSnapshot, 'string');
+      assert.equal(sequenceExportBindingHash(JSON.parse(String(storedSnapshot))), checked.snapshotHash);
       assert.ok(final.assetId);
       const output = inspect(projectId, db => db.prepare(
         "SELECT json_extract(data, '$.reference.path') AS relative FROM project.assets WHERE id=?").get(final.assetId));
@@ -233,6 +248,12 @@ for (const {route, prepared, endFrame, issue} of cases) {
         ['-v', 'info', '-nostdin', '-i', file, '-vf', 'blackdetect=d=0.4:pix_th=0.1', '-an', '-f', 'null', '-'],
         {env: mediaEnvironment(), timeout: 15_000, maxBuffer: 16_384});
       assert.match(black.stderr, /black_start:1(?:\.0+)? black_end:1\.4[0-9]+/u);
+      const silence = await execute(mediaExecutable('ffmpeg'),
+        ['-v', 'info', '-nostdin', '-i', file, '-af', 'silencedetect=n=-60dB:d=0.4', '-vn', '-f', 'null', '-'],
+        {env: mediaEnvironment(), timeout: 15_000, maxBuffer: 16_384});
+      const silenceStart = Number(silence.stderr.match(/silence_start: ([\d.]+)/u)?.[1]);
+      assert.ok(silenceStart >= 0.99 && silenceStart <= 1.01, silence.stderr);
+      assert.match(silence.stderr, /silence_end: 1\.5[\d]* /u);
       assert.deepEqual((await read()).timeline, saved);
 
       // Replace the checked bytes at their original locator. Both the accepted
