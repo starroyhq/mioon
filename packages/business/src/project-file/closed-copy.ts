@@ -2,7 +2,7 @@ import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readSync,r
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {backup,DatabaseSync} from 'node:sqlite';
-import {ensurePrivateDirectory,validateManagedFile} from '../../../contracts/src/private-storage.ts';
+import {ensurePrivateDirectory,validateManagedFile,validatePrivateDirectory} from '../../../contracts/src/private-storage.ts';
 import {AppError} from '../../../contracts/src/app-error.ts';
 import {isProjectId} from '../../../contracts/src/project-file.ts';
 import {AGENT_TASK_STATUSES} from '../../../contracts/src/agent-tasks-v2.ts';
@@ -54,6 +54,7 @@ interface ClosedProjectTrashHistory {
  readonly seenContentSequence:number;
  readonly seenContentToken:string|null;
  readonly hasBlockingMio:boolean;
+ readonly hasPendingProcessing:boolean;
 }
 export interface ClosedProjectTrashInspection {
  readonly projectFile:string;
@@ -97,7 +98,7 @@ function historyHeader(file:string,expected:BigIntStats):void {
   if(header[18]!==1||header[19]!==1)throw invalid('history');
  }finally{closeSync(fd);}
 }
-function validateHistory(db:DatabaseSync,schema:string,identity:ProjectBackupIdentity,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
+function validateHistory(db:DatabaseSync,schema:string,identity:Pick<ProjectBackupIdentity,'projectId'|'formatVersion'>,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'|'hasPendingProcessing'> {
  if(pragma(db,`${schema}.application_id`)!==HISTORY_APPLICATION_ID||pragma(db,`${schema}.journal_mode`)!=='delete'||pragma(db,`${schema}.encoding`)!=='UTF-8')throw invalid('history');
  const versions=db.prepare(`SELECT version FROM ${schema}.schema_version`).all();
  if(versions.length!==1||typeof versions[0].version!=='number')throw invalid('history');
@@ -130,6 +131,14 @@ export function hasBlockingMioRun(db:DatabaseSync,projectId:string,schema:'main'
  return db.prepare(`SELECT 1 FROM ${schema}.${table} WHERE projectId=? AND status IN ('accepted','running','paused','awaiting_approval','awaiting_answer','interrupted') LIMIT 1`).get(projectId)!==undefined;
 }
 
+/** Closed callers have already checked the exact history manifest. Live callers
+ * have a validated store, but may be on a format without a processing table. */
+export function hasPendingTimelineProcessing(db:DatabaseSync,projectId:string,schema:'main'|'history'='main'):boolean {
+ if(!db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type='table' AND name='timeline_processing_tasks'`).get())return false;
+ return db.prepare(`SELECT 1 FROM ${schema}.timeline_processing_tasks
+  WHERE projectId IS NOT ? OR state IS NULL OR state NOT IN ('ready','failed','cancelled') LIMIT 1`).get(projectId)!==undefined;
+}
+
 const trashGeneration=(info:BigIntStats):ProjectTrashFileGeneration=>{
  const size=Number(info.size);
  if(!Number.isSafeInteger(size)||size<0)throw invalid('project','metadata');
@@ -151,6 +160,36 @@ function trashSuperJournals(directory:string,database:'project'|'history'):void 
   }
   if(isSuperJournalInUse(journal))throw invalid(database,'hot-journal');
  }
+}
+
+/** Orphan records have no portable project to pair with. Prove their history
+ * stands alone, without recovering journals or opening a writer. */
+export function inspectClosedHistoryProcessing(directory:string,projectId:string):boolean {
+ const file=path.join(directory,'history.db');
+ if(!validatePrivateDirectory(directory,{allowMissing:true}))return false;
+ assertNoFormat4Restore(directory,projectId);
+ if(lstatSync(path.join(directory,'history-switch-active.json'),{throwIfNoEntry:false}))throw invalid('history','unusable');
+ trashSuperJournals(directory,'history');
+ if(!lstatSync(file,{throwIfNoEntry:false})){
+  for(const suffix of ['-journal','-wal','-shm'])if(lstatSync(file+suffix,{throwIfNoEntry:false}))throw invalid('history','hot-journal');
+  return false;
+ }
+ validateManagedFile(file,{root:directory});
+ const before=metadata(file,'history');
+ journals(file,'history');
+ historyHeader(file,before);
+ const connection=openClosedProjectSnapshotConnection({projectFile:file});
+ let pending:boolean;
+ try{
+  const db=connection.db;
+  db.exec('BEGIN');
+  validateHistory(db,'main',{projectId,formatVersion:FORMAT6_PROJECT_SCHEMA_VERSION},{allowFormat6:true});
+  pending=hasPendingTimelineProcessing(db,projectId);
+  db.exec('COMMIT');
+ }finally{connection.close();}
+ checkTrashGeneration(file,before,'history');
+ journals(file,'history');
+ return pending;
 }
 
 /** Closed-source inspection only: no writable opener, upgrades, snapshots or
@@ -189,7 +228,7 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
   if(project===null||typeof project!=='object'||Array.isArray(project)||!('id' in project)||project.id!==identity.projectId
    ||!('revision' in project)||typeof project.revision!=='number'||!Number.isSafeInteger(project.revision)||project.revision<1)throw invalid('project','metadata');
   let historyResult:ClosedProjectTrashHistory|null=null;
-  if(historyBefore){active='history';historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history')};}
+  if(historyBefore){active='history';historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history'),hasPendingProcessing:hasPendingTimelineProcessing(db,identity.projectId,'history')};}
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
   checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');

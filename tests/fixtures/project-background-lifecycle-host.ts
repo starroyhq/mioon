@@ -1,3 +1,4 @@
+import {isIndexedBackgroundTask} from '../../packages/business/src/background-task-events.ts';
 import assert from 'node:assert/strict';
 import {writeFile} from 'node:fs/promises';
 import {openAppLibrary} from '../../packages/business/src/app-db/index.ts';
@@ -59,7 +60,7 @@ export function createBackgroundLifecycleHost({dataDir, remote}: {dataDir: strin
         interrupt() {},
         drain: async () => {await worker?.stop(); await services.drain();},
         dispose() {state.dispose();},
-        unfinishedTasks: () => state.snapshot().filter(item => item.classification !== 'terminal').map(item => ({kind: item.kind, taskId: item.taskId,
+        unfinishedTasks: () => state.snapshot().filter(isIndexedBackgroundTask).filter(item => item.classification !== 'terminal').map(item => ({kind: item.kind, taskId: item.taskId,
           sourceHistory: source, phase: item.keepAlive ? 'active' : 'blocked', reason: item.reason, taskRevision: item.taskRevision})),
       };
     }});
