@@ -11,11 +11,11 @@ import {MCP_USER_ONLY_OPERATIONS,isMcpOperationAllowed} from '../apps/mcp/src/to
 
 const registries:readonly Readonly<Record<string,unknown>>[]=[schemas,publicOperationSchemas,canvasEditingSchemas,generationImageServiceSchemas,trustedAssetMediaSchemas];
 const backend=new Set(registries.flatMap(registry=>Object.keys(registry)));
-/** Format-5-only tools are real Mio tools inside format-5 projects, so the
- * backend audit evaluates the union of the native/format-4 and format-5
- * catalogs instead of treating a shared operation as uncovered. */
-const mioToolOperations=():Set<string>=>new Set([...listAgentTaskTools(true),...listAgentTaskTools(false,true)]
-  .map(tool=>tool.operation));
+/** Audit the union of tool catalogs available to each project format.
+ * Some operations are exposed only after the project upgrades. */
+const mioToolOperations=():Set<string>=>new Set([
+ ...listAgentTaskTools(true),...listAgentTaskTools(false,true),...listAgentTaskTools(true,true,true),
+].map(tool=>tool.operation));
 function classify(operations:ReadonlySet<string>):string[]{
  const tools=mioToolOperations();
  return [...operations].filter(operation=>!tools.has(operation)&&!Object.hasOwn(MIO_USER_ONLY_OPERATIONS,operation)&&!Object.hasOwn(MIO_DEFERRED_OPERATIONS,operation)&&!Object.hasOwn(MIO_WRAPPED_OPERATIONS,operation)).sort();
