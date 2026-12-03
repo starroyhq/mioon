@@ -71,6 +71,10 @@ export function createLocalDeliveryClient({ isRenderInput, fetcher = (...args) =
         reject(new LocalDeliveryRequestError('本地交付请求超时，结果仍待确认。中断连接不会取消保存或原导出请求。', 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN'));
         controller.abort();
       }, deadline); })]);
+    } catch (error) {
+      // A delayed timer can lose the race to the wall-clock deadline check.
+      if (error instanceof LocalDeliveryRequestError && error.code === 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN') controller.abort();
+      throw error;
     } finally { if (timer) clearTimeout(timer); }
   }
   async function perform(method: 'GET' | 'PUT' | 'DELETE' | 'POST', path: string, input: unknown, signal: AbortSignal, limit: number, expiresAt: number): Promise<unknown> {

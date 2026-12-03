@@ -393,6 +393,20 @@ test('client whole-request deadline includes hanging body and cancels the reader
   await assert.rejects(client.get(projectId), { code: 'LOCAL_DELIVERY_TIMEOUT_UNKNOWN', kind: 'unknown' }); assert.equal(signal!.aborted, true); assert.equal(cancelled, 1);
 });
 
+test('client aborts transport when the wall-clock deadline wins before the timer callback', async t => {
+  t.mock.timers.enable({apis:['Date'],now:0});
+  const seen: {signal?: AbortSignal | null} = {};
+  let cancelled = 0;
+  const client = createLocalDeliveryClient({isRenderInput:inputValid,timeoutMs:1000,fetcher:async (_url,init)=>{
+    seen.signal = init?.signal;
+    t.mock.timers.setTime(1001);
+    return new Response(new ReadableStream({cancel(){cancelled++;}}));
+  }});
+  await assert.rejects(client.get(projectId),{code:'LOCAL_DELIVERY_TIMEOUT_UNKNOWN',kind:'unknown'});
+  assert.equal(seen.signal?.aborted,true);
+  assert.equal(cancelled,1);
+});
+
 test('client bounds normal and execution bodies before JSON parsing, including streamed oversize', async () => {
   for (const execution of [false, true]) {
     let cancelled = 0; const limit = execution ? LOCAL_DELIVERY_LIMITS.executeResponseBytes : LOCAL_DELIVERY_LIMITS.httpBytes;
