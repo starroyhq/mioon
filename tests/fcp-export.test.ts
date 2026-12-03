@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
+import fs from 'node:fs';
 import {existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, readdirSync, renameSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createFcpExportServices} from '../packages/business/src/fcp-export.ts';
+import {captureAppleDouble} from '../packages/business/src/apple-double.ts';
+import {clearFcpPackage, createFcpCleanupJournals} from '../packages/business/src/fcp-export-cleanup.ts';
 import {createProjectStore, openProjectStore} from '../packages/business/src/project-file/store.ts';
 import {createProjectAssetReferenceServices} from '../packages/business/src/project-asset-references.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
@@ -17,6 +21,8 @@ import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {fcpExportSchemas} from '../packages/contracts/src/fcp-export.ts';
 import type {FcpExportGetOutput, FcpExportOperation} from '../packages/contracts/src/fcp-export.ts';
+import type {FcpContentProof} from '../packages/contracts/src/fcp-export-recovery.ts';
+import {appleDoubleFixture} from './helpers/apple-double-fixture.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {findFcpReleaseRevision, prepareFcpRelease} from './helpers/fcp-release-fixture.ts';
@@ -394,6 +400,101 @@ const forensicIdentity = (file: string) => {
   const {dev, ino, birthtimeNs, size} = lstatSync(file, {bigint: true});
   return {dev, ino, birthtimeNs, size};
 };
+
+function cleanupIdentity(file: string) {
+  const {dev, ino, birthtimeNs} = forensicIdentity(file);
+  return {path: file, device: String(dev), inode: String(ino), stamp: `${dev}:${ino}:${birthtimeNs}`};
+}
+
+test('FCP writes the exact legacy AppleDouble proof and cleanup journal, then recovers from those bytes', {
+  skip: process.platform !== 'darwin' ? 'AppleDouble capture requires macOS' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-fcp-cleanup-record-'));
+  t.after(() => rmSync(root, {force: true, recursive: true}));
+  const local = path.join(root, 'local'), parent = path.join(root, 'Export'), bundle = path.join(parent, 'Fixture.fcpxmld');
+  for (const dir of [local, parent, bundle]) mkdirSync(dir, {mode: 0o700});
+  const leaf = path.join(bundle, 'Info.fcpxml');
+  const body = Buffer.from('Mioon FCP cleanup fixture\n');
+  writeFileSync(leaf, body);
+  const companion = appleDoubleFixture(bundle);
+  const allocation = {parent: cleanupIdentity(parent), bundle: cleanupIdentity(bundle)};
+  const leafStamp = cleanupIdentity(leaf).stamp, companionStamp = cleanupIdentity(companion).stamp;
+  assert.equal(allocation.parent.device, allocation.bundle.device);
+
+  const tokens: Record<string, string> = {
+    PARENT_PATH: parent, BUNDLE_PATH: bundle, DEVICE: allocation.parent.device,
+    PARENT_INODE: allocation.parent.inode, BUNDLE_INODE: allocation.bundle.inode,
+    PARENT_STAMP: allocation.parent.stamp, BUNDLE_STAMP: allocation.bundle.stamp,
+    COMPANION_STAMP: companionStamp, LEAF_STAMP: leafStamp,
+  };
+  // The baseline was captured with the legacy writer. Only host paths and inode metadata vary.
+  const legacyBytes = (name: string) => readFileSync(new URL(`./fixtures/output-publication/${name}-v1.json`, import.meta.url), 'utf8')
+    .replace(/"@([A-Z_]+)@"/gu, (_token, key: string) => {
+      assert.ok(Object.hasOwn(tokens, key));
+      return JSON.stringify(tokens[key]);
+    });
+  const proof = captureAppleDouble(bundle);
+  assert.ok(proof);
+  assert.equal(proof.stamp, companionStamp);
+  assert.equal(JSON.stringify(proof), legacyBytes('fcp-apple-double-proof'));
+
+  const projectId = '11111111-1111-4111-8111-111111111111';
+  const exportId = '22222222-2222-4222-8222-222222222222';
+  const journals = createFcpCleanupJournals(local, projectId);
+  const expected = legacyBytes('fcp-cleanup-journal');
+  journals.write({version: 1, projectId, exportId, allocation, bundleCompanion: proof, media: null, mediaCompanion: null,
+    files: [{file: 'Info.fcpxml', stamp: leafStamp, size: body.length, sha256: createHash('sha256').update(body).digest('hex'), companion: null}]});
+  const file = path.join(local, 'fcpxml-recovery-v1', `${exportId}.json`);
+  assert.deepEqual(readFileSync(file), Buffer.from(expected));
+  const recovered = journals.read(exportId);
+  assert.ok(recovered);
+  assert.equal(await clearFcpPackage(recovered.allocation, recovered, async () => assert.fail('No copied source')), 'cleared');
+  assert.equal(existsSync(bundle), false);
+});
+
+test('FCP recovery retains a package without opening companions identified as held databases', {
+  skip: process.platform !== 'darwin' ? 'AppleDouble capture requires macOS' : false,
+}, async t => {
+  const f = await fixture(t);
+  const bundle = path.join(f.directory, 'Held.fcpxmld');
+  mkdirSync(bundle);
+  const companion = appleDoubleFixture(bundle);
+  const bytes = readFileSync(companion);
+  const proof = captureAppleDouble(bundle);
+  assert.ok(proof);
+  const allocation = {parent: cleanupIdentity(f.directory), bundle: cleanupIdentity(bundle)};
+  const journal = {version: 1 as const, projectId: f.projectId, exportId: randomUUID(), allocation,
+    bundleCompanion: proof, media: null, mediaCompanion: null, files: []};
+  const noSource = async () => assert.fail('An empty package has no copied source');
+
+  for (const heldFile of [f.projectFile, f.library.databaseFile]) {
+    // Give the small synthetic companion a live identity at lstat without moving or opening either database.
+    const held = lstatSync(heldFile, {bigint: true});
+    held.size = BigInt(bytes.length);
+    const stat = fs.lstatSync, open = fs.openSync;
+    let companionOpens = 0;
+    const mockedStat = t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof fs.lstatSync>) =>
+      args[0] === companion && args[1]?.bigint ? held : stat(...args));
+    const mockedOpen = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      if (args[0] === companion) companionOpens++;
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const heldProof: FcpContentProof = {...proof, stamp: `${held.dev}:${held.ino}:${held.birthtimeNs}`};
+      assert.equal(await clearFcpPackage(allocation, {...journal, bundleCompanion: heldProof}, noSource), 'retained');
+      assert.equal(companionOpens, 0);
+    } finally {
+      mockedOpen.mock.restore();
+      mockedStat.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(existsSync(bundle));
+    assert.deepEqual(readFileSync(companion), bytes);
+  }
+  assert.equal(await clearFcpPackage(allocation, journal, noSource), 'cleared');
+  assert.equal(existsSync(bundle), false);
+});
 
 for (const format of ['local volume', 'FAT32', 'exFAT'] as const) test(`FCP package recovery on ${format} preserves foreign contents across SIGKILL`, {
   timeout: 180_000, skip: process.platform === 'win32' ? 'Uses POSIX SIGKILL and disk images' : false,
