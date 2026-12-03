@@ -1,3 +1,5 @@
+import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS, TIMELINE_LIMITS} from './timeline-limits.ts';
+import {supportsProjectFormatCapability} from './project-format-capabilities.ts';
 import {isTimelineExportDuration} from './timeline-export-range.ts';
 import {isVolumeEnvelope} from './timeline-volume-envelope-processing.ts';
 import {isClipAudioRole} from './timeline-audio-role.ts';
@@ -7,7 +9,6 @@ import {timelineOutputPreset} from './timeline-format.ts';
 import {isClipTransform} from './timeline-clip-transform.ts';
 import {isClipLayoutRect, type ClipLayout} from './timeline-clip-layout.ts';
 import {isClipTransition} from './timeline-clip-transition.ts';
-import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS} from './timeline-limits.ts';
 // Saved timeline acknowledgements are complete records, never patches. These
 // guards do not normalize records or claim a historical response is current.
 // Project-owned media/version lineage remains the backend's responsibility.
@@ -33,8 +34,12 @@ export interface TimelineRecord {
  * callers state the storage format they are validating. Formats 3 and 4 keep
  * rejecting `muted` / `soundOnly` exactly like before the format-5 card. */
 export const FORMAT5_TIMELINE_FORMAT = 5;
+export const FORMAT6_TIMELINE_FORMAT = 6;
+export function isSequenceTimelineFormat(format: unknown): format is typeof FORMAT5_TIMELINE_FORMAT | typeof FORMAT6_TIMELINE_FORMAT {
+  return format === FORMAT5_TIMELINE_FORMAT || format === FORMAT6_TIMELINE_FORMAT;
+}
 export interface TimelineRecordOptions {projectId?: unknown; format?: unknown; exportRange?: unknown; retainedFormat5Render?: true}
-const acceptsFormat5ClipFlags = (options: TimelineRecordOptions): boolean => options.format === FORMAT5_TIMELINE_FORMAT;
+const acceptsFormat5ClipFlags = (options: TimelineRecordOptions): boolean => isSequenceTimelineFormat(options.format);
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
 const integer = (value: unknown, min: number, max: number): value is number => Number.isSafeInteger(value) && (value as number) >= min && (value as number) <= max;
@@ -59,10 +64,11 @@ const format5ClipFlags = ['muted', 'soundOnly'];
 
 export function isTimelineRecord(value: unknown, {projectId, ...options}: TimelineRecordOptions = {}): value is TimelineRecord {
   const clipFlags = acceptsFormat5ClipFlags(options) ? format5ClipFlags : [];
+  const extended = supportsProjectFormatCapability(options.format, 'timeline.render.extendedLimits');
   // Only readers of historical format-5 renders may opt into native bounds.
   const retained = options.format === FORMAT5_TIMELINE_FORMAT && options.retainedFormat5Render === true;
-  const maxFrames = retained ? FORMAT5_LIMITS.durationFrames : FORMAT5_RENDER_LIMITS.durationFrames;
-  const maxClips = retained ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips : FORMAT5_RENDER_LIMITS.clips;
+  const maxFrames = retained ? FORMAT5_LIMITS.durationFrames : extended ? TIMELINE_LIMITS.maxFrames : FORMAT5_RENDER_LIMITS.durationFrames;
+  const maxClips = retained ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips : extended ? TIMELINE_LIMITS.maxClips : FORMAT5_RENDER_LIMITS.clips;
   if (!fields(value, timelineFields, ['subtitles']) || !uuid(value.id) || !uuid(value.projectId) ||
       (projectId !== undefined && value.projectId !== projectId) || !integer(value.revision, 1, Number.MAX_SAFE_INTEGER) ||
       !timelineOutputPreset(value) ||
@@ -81,7 +87,8 @@ export function isTimelineRecord(value: unknown, {projectId, ...options}: Timeli
     if (!fields(clip, clipFields, [...provenance, 'fadeInFrames', 'fadeOutFrames', 'colour', 'audioRole', 'volumeEnvelope', 'transform', 'transitionIn', 'layout', ...clipFlags]) ||
         !uuid(clip.id) || ids.has(clip.id) || !uuid(clip.trackId) || !tracks.has(clip.trackId) || !uuid(clip.assetId) || !text(clip.name, 200) ||
         !integer(clip.startFrame, 0, maxFrames) || !integer(clip.durationFrames, 1, maxFrames) ||
-        clip.startFrame + clip.durationFrames > maxFrames || !integer(clip.sourceInFrame, 0, Number.MAX_SAFE_INTEGER - maxFrames) ||
+        clip.startFrame + clip.durationFrames > maxFrames ||
+        !integer(clip.sourceInFrame, 0, Number.MAX_SAFE_INTEGER - (extended ? clip.durationFrames : maxFrames)) ||
         !Number.isFinite(clip.gain) || (clip.gain as number) < 0 || (clip.gain as number) > 2 ||
         Object.hasOwn(clip, 'audioRole') && !isClipAudioRole(clip.audioRole) ||
         Object.hasOwn(clip, 'volumeEnvelope') && !isVolumeEnvelope(clip.volumeEnvelope,clip.durationFrames) ||
@@ -104,10 +111,12 @@ export function isTimelineRecord(value: unknown, {projectId, ...options}: Timeli
   }
   if (!isTimelineExportDuration(duration, value.durationFrames, options.exportRange) ||
       Object.hasOwn(value, 'subtitles') && getTimelineSubtitleIssue(value.subtitles, value.durationFrames, {
-        cues: retained ? FORMAT5_LIMITS.subtitleCues : FORMAT5_RENDER_LIMITS.subtitleCues, durationFrames: maxFrames,
+        cues: retained ? FORMAT5_LIMITS.subtitleCues : extended ? TIMELINE_LIMITS.maxRenderedSubtitleCues : FORMAT5_RENDER_LIMITS.subtitleCues,
+        durationFrames: maxFrames,
       })) return false;
   // Structural caps bound serialization before checking the retained row cap.
-  return encoder.encode(JSON.stringify(value)).byteLength <= (retained ? FORMAT5_LIMITS.timelineBytes : TIMELINE_RESPONSE_BYTES);
+  const maxBytes = retained ? FORMAT5_LIMITS.timelineBytes : extended ? TIMELINE_LIMITS.maxRenderRecordBytes : TIMELINE_RESPONSE_BYTES;
+  return encoder.encode(JSON.stringify(value)).byteLength <= maxBytes;
 }
 
 export function isTimelineReplacementResponse(value: unknown, input: unknown, options: TimelineRecordOptions = {}): boolean {

@@ -24,6 +24,7 @@ import {schemas} from '../packages/contracts/src/index.ts';
 import {operationEffects} from '../packages/contracts/src/operation-effects.ts';
 import {TIMELINE_RELATIVE_SUBTITLE_PROFILE_ID, TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-subtitle-profile.ts';
 import {mediaReferenceFixture} from './helpers/media-reference-fixtures.ts';
+import {LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS} from '../packages/contracts/src/timeline-limits.ts';
 import {authorizeTestScope, createTestAuthorizations} from './helpers/agent-authorizations.ts';
 import {defaultTestAgentConfiguration} from './helpers/agent-preset-configurations.ts';
 import {putTestAgentConfiguration, testAgentExecution} from './helpers/agent-settings-fixture.ts';
@@ -327,6 +328,21 @@ test('Mio puts one library asset into the main track with server-expanded ids an
   assert.equal(applyMioSequenceUndo(store, undo).status, 'applied');
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM project.timeline_clips').get()!.n as number, clipsBefore);
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM project.nodes WHERE projectId=? AND archivedAt IS NULL').get(projectId)!.n as number, nodesBefore);
+});
+
+test('format 5 keeps the released clip and split limits when Mio plans a timeline edit', t => {
+  const store = fixture(t);
+  const asset = JSON.parse(String(store.db.prepare('SELECT data FROM project.assets WHERE id=?').get(assetA)!.data));
+  store.tx(() => store.put('assets', {...asset, duration: TIMELINE_LIMITS.maxFrames / TIMELINE_LIMITS.framesPerSecond}));
+  const oldMax = LEGACY_TIMELINE_LIMITS.maxFrames;
+  const insert = (outFrame: number) => previewMioSequenceAction(store, projectId, randomUUID(),
+    {kind: 'insert-asset', assetId: assetA, trackId: video, startFrame: 0, assetRange: {inFrame: 0, outFrame}});
+  assert.doesNotThrow(() => insert(oldMax));
+  const before = store.db.prepare('SELECT total_changes() AS n').get()!.n;
+  assert.throws(() => insert(oldMax + 1), {code: 'INVALID_CLIP_FRAMES'});
+  assert.throws(() => previewMioSequenceAction(store, projectId, randomUUID(),
+    {kind: 'split', clipId: clipA, offsetFrames: oldMax + 1}), {code: 'INVALID_CLIP_FRAMES'});
+  assert.equal(store.db.prepare('SELECT total_changes() AS n').get()!.n, before);
 });
 
 test('Mio inserts a saved source range through the approval-gated timeline tool in one undo step', async t => {
@@ -1243,11 +1259,16 @@ test('Mio reports render limits in the tool result without offering video render
     const completed = runtime.get(projectId, started.run.id);
     assert.equal(completed.run.status, 'completed');
     const checked = completed.steps.find(step => step.toolCall?.name === preflight);
-    assert.equal(checked?.status, 'rejected');
-    const result = checked?.result as {error: {code: string; message: string; status: number; details: Record<string, unknown>; mutationOutcome: string}};
+    assert.ok(checked);
+    assert.equal(checked.status, 'rejected');
+    const result = checked.result as {error: {code: string; message: string; status: number; details: Record<string, unknown>; mutationOutcome: string}};
     assert.deepEqual({code: result.error.code, message: result.error.message, status: result.error.status, mutationOutcome: result.error.mutationOutcome},
       {code: 'TIMELINE_LIMIT', message: sharedRejection.message, status: 409, mutationOutcome: 'not_applied'});
     assert.deepEqual([result.error.details.limit, result.error.details.actual, result.error.details.maximum], [limit, actual, maximum]);
+    assert.equal(sharedRejection.details.requiredCapability, 'timeline.render.extendedLimits');
+    const {requiredCapability, ...retainedDetails} = result.error.details;
+    assert.equal(requiredCapability, sharedRejection.details.requiredCapability);
+    assert.deepEqual(journal.step(checked.id).result, {error: {...result.error, details: retainedDetails}});
     const next = JSON.parse(requests[2]!) as {messages: {role: string; content: string}[]};
     const feedback = next.messages.find(message => message.role === 'tool' && message.content.includes('TIMELINE_LIMIT'));
     assert.ok(feedback);

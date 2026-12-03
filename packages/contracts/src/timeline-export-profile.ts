@@ -63,8 +63,8 @@ export function isTimelineExportDelivery(delivery: unknown,timeline: unknown,exp
 // Passing an exportSettings key (including undefined) binds its exact presence.
 // Workers omit that option and validate the frozen deterministic profile alone.
 export function isTimelineExportSnapshot(snapshot: unknown, options: unknown = {}): boolean {
- const scope=options as {purpose?: unknown; input?: unknown; retainedFormat5Render?: boolean};
- if(!object(snapshot)||!isVolumeEnvelopeProcessingSnapshot(snapshot,scope.retainedFormat5Render===true)||!isTimelineAudioRoleSnapshot(snapshot)||!isTimelineColourPlanSnapshot(snapshot)||!isTimelineDeliveryNameSnapshot(snapshot,scope)||!isTimelineExportRangeSnapshot(snapshot,scope))return false;
+ const scope=options as {purpose?: unknown; input?: unknown; retainedFormat5Render?: boolean; format?:unknown};
+ if(!object(snapshot)||!isVolumeEnvelopeProcessingSnapshot(snapshot,scope.retainedFormat5Render===true,scope.format)||!isTimelineAudioRoleSnapshot(snapshot)||!isTimelineColourPlanSnapshot(snapshot)||!isTimelineDeliveryNameSnapshot(snapshot,scope)||!isTimelineExportRangeSnapshot(snapshot,scope))return false;
  const record = snapshot as Rec, settings = options as Rec;
  const present=Object.hasOwn(record,'delivery');
  if(Object.hasOwn(settings,'exportSettings')&&(settings.exportSettings!==undefined)!==present)return false;

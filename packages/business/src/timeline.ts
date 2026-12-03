@@ -10,6 +10,8 @@ import {timelineStorageFormat,timelineStorageSchema,readTimelineStorage} from '.
 import {isTimelineMutationResponseFor} from './timeline-record-format.ts';
 import {bumpFormat5ContentStampInside,deleteFormat5TimelineInside} from './project-file/format5-timeline.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {assertTimelineAudioRoleWorkspace as legacyAssertAudioRoleWorkspace,usesTimelineFrameTransaction} from './store-capabilities.ts';
 import {createTimelineLoudnessTransactions} from './timeline-loudness-transactions.ts';
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
@@ -25,11 +27,12 @@ import {getTimelineFormat,readTimelineFormatOwner,readTimelineFormatState,assert
 import {canonicalFormatValue} from './timeline-format-receipts.ts';
 import {CLIP_LAYOUT_PROFILE} from '../../contracts/src/timeline-clip-layout.ts';
 import {TIMELINE_RELATIVE_SUBTITLE_PROFILE_ID} from '../../contracts/src/timeline-subtitle-profile.ts';
-import {freezeTimelineSnapshot} from './timeline-inputs.ts';
+import {assertTimelineExportPlan,freezeTimelineSnapshot} from './timeline-inputs.ts';
 import {removeTimelineClipWithRipple} from './timeline-ripple-remove.ts';
 import {initializeProjectTimelineFormat} from './project-timeline-format.ts';
 import {newTimelineRecord} from './timeline-new-record.ts';
-export {TIMELINE_LIMITS} from './timeline-inputs.ts';
+import {isTimelineExportLimitCode} from '@mioon/contracts/timeline-limits';
+export {TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
 import {readTimelinePreflightSnapshot} from './timeline-sources.ts';
 import {createTimelineReplacementBoundary} from './timeline-replacement.ts';
 import {appendTimelineShots,refreshTimelineSources} from './timeline-shot-sync.ts';
@@ -38,7 +41,6 @@ import {setTimelineClipGains} from './timeline-clip-gains.ts';
 import {assertClipTransformWorkspace,setTimelineClipTransform} from './timeline-clip-transform.ts';
 import {clipTransformFieldsAfterEdit,splitClipTransformFields,type ClipTransform} from '../../contracts/src/timeline-clip-transform.ts';
 import {assertClipTransitionWorkspace,pruneTimelineClipTransitions,setTimelineClipTransition} from './timeline-clip-transition.ts';
-import {assertTransitionImageBudget} from './timeline-transition-filter.ts';
 import type {ClipTransition} from '../../contracts/src/timeline-clip-transition.ts';
 import {splitTimelineAtScenes} from './timeline-scene-split.ts';
 import type {TimelineSceneSplitPlan} from './timeline-scene-split.ts';
@@ -214,7 +216,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
  // The trusted host opens the actual project format. No RPC input can opt a
  // format-3 project into writing the new geometry.
  const format4=()=>usesTimelineFrameTransaction(db);
- const format5Store=()=>isProjectStore(store)&&timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+ const format5Store=()=>isProjectStore(store)&&isSequenceTimelineFormat(timelineRecordFormatOf(store.db));
  function find(projectId: string): TimelineRecord|null{
   const snapshot=readTimelineStorage(db,projectId);
   if(!snapshot)return null;
@@ -417,9 +419,10 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   if(!timeline.clips.length)throw new AppError('EMPTY_TIMELINE','请先向时间线添加片段');
   const rangeIssue=timelineExportRangeBoundsIssue(input,timeline.durationFrames);
   if(rangeIssue)throw new AppError(rangeIssue.code as string,rangeIssue.message as string,rangeIssue.status as number);
-  const frozen=freezeTimelineSnapshot(timeline,boundary.sources(timeline),input.exportSettings,input);
+  const sources=boundary.sources(timeline);
+  const frozen=freezeTimelineSnapshot(timeline,sources,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
-  assertTransitionImageBudget(frozen as never);
+  assertTimelineExportPlan(frozen as never,sources);
   if(input.preflightSnapshotHash!==undefined){
    let current;
    try{current=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input).snapshot;}
@@ -433,7 +436,10 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   // The legacy receipt verifier reconstructs/validates the released aggregate;
   // format 5 has its own projected snapshot, so keep the same immutable request
   // receipt shape but verify replay by the stored request hash instead.
-  return tx(()=>{
+  const state: TimelineRejectionState={operation:'timeline.render',receiptAbsent:false,writesStarted:false,
+   transactionEntered:false,callbackFailed:false,ownedScope:()=>isProjectStore(store)&&store.projectId===input.projectId};
+  try{return tx(()=>{
+   state.transactionEntered=true;
    const requestHash=hash({operation:'timeline.render',input});
    const previous=db.prepare('SELECT requestHash,response FROM timeline_requests WHERE requestId=?')
      .get(input.requestId as string) as {requestHash?:string;response?:string}|undefined;
@@ -458,12 +464,14 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
     }
     return accepted;
    }
+   state.receiptAbsent=true;
    const stale = (): never => {throw new AppError('PREFLIGHT_STALE','导出检查已过期，请重新检查已保存的时间线',409,
     {mutationOutcome:'not_applied',operation:'timeline.render',projectId:input.projectId,requestId:input.requestId});};
    let frozen: unknown;
    const proof={projectId:input.projectId,requestId:input.requestId};
    try {frozen=freezeFormat5RenderSnapshot(store as unknown as Parameters<typeof freezeFormat5RenderSnapshot>[0],input,{assertRenderLimits:true,proof});}
    catch(error) {
+    state.callbackFailed=true;
     if(input.preflightSnapshotHash!==undefined&&error instanceof AppError&&
      ['TIMELINE_SOURCE_UNAVAILABLE','EXPORT_BLOCKED','EMPTY_TIMELINE'].includes(error.code)) stale();
     throw error;
@@ -473,14 +481,18 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
    const result={id:randomUUID(),projectId:input.projectId,requestId:input.requestId,mode:'timeline',purpose:input.purpose,
      timelineRevision:(frozen as {timeline:{revision:number}}).timeline.revision,snapshot:frozen,status:'queued',
      assetId:null,url:null,error:null,createdAt,updatedAt:createdAt};
-   assertFormat5RenderRecordReadable(result,input,proof);
+   assertFormat5RenderRecordReadable(result,input,proof,timelineRecordFormatOf(db));
+   state.writesStarted=true;
    put('exports',result);
    recordOutputLocale(db,result.id,requestHash,outputLocale);
    bindAgentTaskJobInside(db,'export',result.id);
    db.prepare('INSERT INTO timeline_requests(requestId,requestHash,response) VALUES(?,?,?)')
      .run(input.requestId as string,requestHash,JSON.stringify(result));
    return result;
-  });
+  });}catch(error){
+   if(error instanceof AppError&&isTimelineExportLimitCode(error.code))rejectTimelineMutation(db,input,error,state);
+   throw error;
+  }
  }
  function render(input: TimelineMutationInput,admission?: RenderAdmission,outputLocale?: unknown): unknown{
   return transaction('timeline.render',input,({boundary,requestHash,write})=>{

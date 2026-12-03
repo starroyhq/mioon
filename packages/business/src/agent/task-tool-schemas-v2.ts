@@ -1,6 +1,6 @@
 // Generated with node scripts/generate-agent-task-schemas.ts.
 // Shared runtime schemas remain authoritative; host supplies project identity and replay keys.
-export const AGENT_TASK_TOOL_SCHEMA_HASH="1821fe457b170a9d1e880c29570f18ad6446a3bca95466a5e3f2169d2e5bee4e";
+export const AGENT_TASK_TOOL_SCHEMA_HASH="82df5854a686e9bbfd6892a73d3c475ea4c79ef4ca4a1f844553ed024e77ccdb";
 export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
  "sequence.preview": {
   "type": "object",
@@ -5647,7 +5647,7 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
      "offsetFrames": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 18000
+      "maximum": 54000
      }
     },
     "required": [
@@ -13069,13 +13069,13 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
      "startFrame": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 17999,
+      "maximum": 53999,
       "description": "Included start frame on the saved composition clock, fixed at 30fps."
      },
      "endFrame": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 18000,
+      "maximum": 54000,
       "description": "Excluded end frame on the same 30fps composition clock. Must exceed startFrame; fresh export acceptance requires it not exceed the current saved timeline duration."
      }
     },
@@ -13649,7 +13649,7 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
    "startFrame": {
     "type": "integer",
     "minimum": 0,
-    "maximum": 17999
+    "maximum": 53999
    }
   },
   "required": [
@@ -13675,7 +13675,7 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
    "startFrame": {
     "type": "integer",
     "minimum": 0,
-    "maximum": 17999
+    "maximum": 53999
    }
   },
   "required": [
@@ -16187,13 +16187,13 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
      "startFrame": {
       "type": "integer",
       "minimum": 0,
-      "maximum": 17999,
+      "maximum": 53999,
       "description": "Included start frame on the saved composition clock, fixed at 30fps."
      },
      "endFrame": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 18000,
+      "maximum": 54000,
       "description": "Excluded end frame on the same 30fps composition clock. Must exceed startFrame; fresh export acceptance requires it not exceed the current saved timeline duration."
      }
     },
@@ -17060,7 +17060,7 @@ export const AGENT_TASK_TOOL_SCHEMAS:Readonly<Record<string,unknown>>={
      "offsetFrames": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 18000
+      "maximum": 54000
      }
     },
     "required": [

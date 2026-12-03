@@ -1,13 +1,15 @@
+import {isTimelineExportLimitCode,TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
 import {assertProjectStore} from './store-runtime.ts';
 import {hasSampledTimelineReferences, prepareTimelineReferenceHashes} from './timeline-reference-prepare.ts';
 import {timelineExportRangeFields,isTimelineExportRangeWithinDuration} from '@mioon/contracts/timeline-export-range';
+import {TIMELINE_SEGMENT_LIMIT_MESSAGE} from './timeline-export-range-plan.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {timelineDeliveryNameFields} from '@mioon/contracts/timeline-delivery';
 import {AppError,EXPORT_PREFLIGHT_LIMITS,timelineOutputPreset} from '@mioon/contracts';
 import {createHash} from 'node:crypto';
 import {readTimelinePreflightSnapshot,readOwnedTimelineAsset,prepareTimelineInputs,probeTimelineSource} from './timeline-sources.ts';
 import {assertTransitionImageBudget} from './timeline-transition-filter.ts';
-import {validateTimeline,validateSavedTimeline,freezeTimelineSnapshot} from './timeline-inputs.ts';
+import {validateTimeline,validateSavedTimeline,freezeTimelineSnapshot,assertTimelineExportPlan,TIMELINE_PROCESSING_LIMIT_MESSAGE} from './timeline-inputs.ts';
 import {terminateMediaProcesses} from './media-processes.ts';
 import {checkpoint,assertMediaTerminated,awaitProvider,boundedShutdown} from './operation-lifecycle.ts';
 import {verifySubtitleFontResource,validateSubtitleSnapshotProfile} from './subtitle-resources.ts';
@@ -15,8 +17,9 @@ import {inspectSubtitleRenderer} from './subtitle-renderer-capability.ts';
 import {TIMELINE_COLOUR_PREFLIGHT_MESSAGES} from '../../contracts/src/timeline-colour.ts';
 import {createTimelineColourLutReader} from './timeline-colour-lut.ts';
 import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
-import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
-import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {assertFormat5RenderShapeLimits, readFormat5RenderProjection} from './format5-timeline-render.ts';
 import {assertFormat5PreflightRecordReadable, assertFormat5RenderSnapshotLimits} from './timeline-format5-render-limits.ts';
@@ -43,6 +46,8 @@ const messages: Readonly<Record<string,string>>=Object.freeze({
  SUBTITLE_RENDERER_UNAVAILABLE:'This FFmpeg build lacks the drawtext options required for subtitles. Select a build with libfreetype and libharfbuzz.',
  TIMELINE_MISSING:'This project has no saved timeline. Add clips and save the timeline before exporting.',
  EMPTY_TIMELINE:'The saved timeline has no clips to export.',
+ TIMELINE_LIMIT:TIMELINE_PROCESSING_LIMIT_MESSAGE,
+ TIMELINE_SEGMENT_LIMIT:TIMELINE_SEGMENT_LIMIT_MESSAGE,
  INVALID_TIMELINE_SNAPSHOT:'The saved timeline contains invalid or unsupported settings.',
  TIMELINE_SOURCE_UNAVAILABLE:'A referenced source is missing or is not available in this project.',
  PREFLIGHT_SOURCE_INVALID:'A source is missing or cannot be accessed safely in managed media.',
@@ -70,7 +75,7 @@ export function sequenceExportBindingHash(snapshot: unknown): string {
 }
 function summary(snapshot: TimelinePreflightSnapshot,rangeTailId?: string,verified?: Map<string, {hasAudio?: boolean}>): Record<string, unknown>|null{
  const t=snapshot.timeline,assets=verified??new Map(snapshot.assets.map(a=>[a.id,a])),tracks=new Map(t.tracks.map(lane=>[lane.id,lane]));
- if(!isTimelineExportRangeWithinDuration(snapshot,t.durationFrames)||!timelineOutputPreset(t)||!Number.isInteger(t.durationFrames)||t.durationFrames<0||t.durationFrames>18000)return null;
+ if(!isTimelineExportRangeWithinDuration(snapshot,t.durationFrames)||!timelineOutputPreset(t)||!Number.isInteger(t.durationFrames)||t.durationFrames<0||t.durationFrames>TIMELINE_LIMITS.maxFrames)return null;
  const clips=rangeTailId===undefined?t.clips:t.clips.filter(clip=>clip.id!==rangeTailId);
  const durationFrames=rangeTailId===undefined?t.durationFrames:t.durationFrames-1;
  return {...timelineDeliveryNameFields(snapshot),...timelineExportRangeFields(snapshot),...(Object.hasOwn(snapshot,'delivery')?{delivery:snapshot.delivery}:{}),fps:t.fps,width:t.width,height:t.height,durationFrames,trackCount:t.tracks.length,clipCount:clips.length,assetCount:assets.size,
@@ -94,7 +99,7 @@ function classify(error: unknown): [string,string]{
  if(failure.code==='MANAGED_SOURCE_CHANGED')return ['blocked','PREFLIGHT_SOURCE_CHANGED'];
  if(failure.code==='PREFLIGHT_STALE')return ['stale','PREFLIGHT_STALE'];
  if(failure.code==='TIMELINE_SOURCE_UNAVAILABLE')return ['blocked','TIMELINE_SOURCE_UNAVAILABLE'];
- if(failure.code==='INVALID_TIMELINE_SNAPSHOT')return ['blocked','INVALID_TIMELINE_SNAPSHOT'];
+ if(failure.code==='INVALID_TIMELINE_SNAPSHOT'||isTimelineExportLimitCode(failure.code))return ['blocked',failure.code];
  return ['blocked','PREFLIGHT_MEDIA_INVALID'];
 }
 
@@ -105,12 +110,16 @@ function classify(error: unknown): [string,string]{
  */
 export function createTimelinePreflightServices(store: PreflightStore,{signal:ownerSignal,probe=probeTimelineSource,limits=EXPORT_PREFLIGHT_LIMITS,beforeEffect:hostBeforeEffect}: PreflightServiceOptions={}){
  const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null;rangeTailId?:string}=>{
-  if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
+  const format=timelineRecordFormatOf(store.db);
+  const nativeTimeline=isSequenceTimelineFormat(format);
+  if(nativeTimeline){
    const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
    const projection=readFormat5RenderProjection(store as never,range,{assertRenderLimits:true});
    if(!projection)return {timeline:null,snapshot:null};
-   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,assertFormat5RenderSnapshotLimits) as TimelinePreflightSnapshot;
-   if(projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input);
+   const extended=supportsProjectFormatCapability(format,'timeline.render.extendedLimits');
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,
+     extended?undefined:assertFormat5RenderSnapshotLimits) as TimelinePreflightSnapshot;
+   if(projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input,format);
    return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
@@ -119,7 +128,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   return read;
  };
  const bindingHash = (snapshot: unknown): string =>
-  timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION
+  isSequenceTimelineFormat(timelineRecordFormatOf(store.db))
    ? sequenceExportBindingHash(snapshot) : timelineSnapshotHash(snapshot);
  const active=new Set<PreflightAttempt>();let stopped=false,shutdownFailure: unknown;
  async function preflight(input: PreflightInput,{signal:callSignal}: PreflightCallOptions={}): Promise<TimelinePreflightReport>{
@@ -136,13 +145,19 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  const nativeTimeline=timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+  const format=timelineRecordFormatOf(store.db);
+  const nativeTimeline=isSequenceTimelineFormat(format);
   if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
     report.timelineId=format5Timeline.id;report.timelineRevision=format5Timeline.revision;
     if(format5Timeline.revision!==input.expectedRevision){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];return report;}
     const requestedRange=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
+    try{assertFormat5RenderShapeLimits(format5Timeline,requestedRange,format);}
+    catch(error){
+     if(!(error instanceof AppError)||error.code!=='TIMELINE_LIMIT'||error.status!==400)throw error;
+     report.issues=[issue(error.code)];return report;
+    }
     const blockers=format5ExportBlockersFromTimeline(store.db,format5Timeline,requestedRange);
     if(blockers.length){
      report.status='blocked';
@@ -153,7 +168,6 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
     if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
      report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
     }
-    assertFormat5RenderShapeLimits(format5Timeline,requestedRange);
    }
   }
   let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;
@@ -197,9 +211,14 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    const savedAssets=new Map<string, TimelinePreflightSnapshotAsset>(validation.assets.map((a: TimelinePreflightSnapshotAsset)=>[a.id,a]));
    const trackFn=(timeline: TimelineRecord,id: string)=>timeline.tracks.find(t=>t.id===id)!;
    validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true,exportRange:validation.exportRange});
-   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,exportRange:validation.exportRange});
+   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,processing:true,exportRange:validation.exportRange});
+   assertTimelineExportPlan(validation as never,savedAssets as never,format);
   }
-  catch{report.issues=[issue('INVALID_TIMELINE_SNAPSHOT')];return report;}
+  catch(error){
+   report.issues=[error instanceof AppError&&error.code==='TIMELINE_SEGMENT_LIMIT'
+     ? {...issue(error.code),message:error.message} : issue('INVALID_TIMELINE_SNAPSHOT')];
+   return report;
+  }
   const remaining=limits.timeoutMs-(performance.now()-started);
   if(remaining<=0){report.status='incomplete';report.issues=[issue('PREFLIGHT_TIMEOUT','warning')];return report;}
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}

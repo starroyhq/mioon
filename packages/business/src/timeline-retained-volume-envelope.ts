@@ -15,6 +15,8 @@ import {WRAPPED_TIMELINE_OPERATIONS} from './timeline-retained-receipts.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {isTimelineRecord} from '../../contracts/src/timeline-replacement.ts';
 import {FORMAT5_LIMITS} from '../../contracts/src/project-format5.ts';
+import {FORMAT5_RENDER_LIMITS, TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 
 const JSON_BYTES=4*1024*1024, SNAPSHOT_BYTES=256*1024;
@@ -51,6 +53,7 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
  const runtime=timelineRetainedRuntime;
  // These rows serve released formats and format 5; state the file's own format.
  const recordFormat=timelineRecordFormatOf(db);
+ const extended=supportsProjectFormatCapability(recordFormat,'timeline.render.extendedLimits');
  const formatRecord=(value:unknown,options?:Parameters<typeof isTimelineRecord>[1])=>
   isTimelineRecord(value,{...(options??{}),format:recordFormat});
  const isTimelineLoudnessApplyResponse=(root:unknown,input:unknown)=>createTimelineLoudnessApplyContracts({isTimelineRecord:formatRecord}).isTimelineLoudnessApplyResponse(root,input);
@@ -177,13 +180,14 @@ export function validateTimelineVolumeEnvelopeRows(db:Pick<DatabaseSync,'prepare
    if(object(value.timeline)&&hasTimelineVolumeEnvelopeEvidence(value.timeline)){
     if(value===root&&(loudness||wrapped)){ /* Exact complete ACK admitted above. */ }else{
      if(value.operation==='timeline.loudness.apply')invalid();
-     if(!Array.isArray(value.assets)||!isVolumeEnvelopeProcessingSnapshot(value,value===retainedSnapshot))invalid();
+     if(!Array.isArray(value.assets)||!isVolumeEnvelopeProcessingSnapshot(value,value===retainedSnapshot,recordFormat))invalid();
      if(own(value,'volumeEnvelopeProfile'))mark(value,'volumeEnvelopeProfile');
     }
    }
    if(Array.isArray(value.clips)&&Array.isArray(value.tracks)&&hasTimelineVolumeEnvelopeEvidence(value.clips)){
     const retainedTimeline=retainedSnapshot?.timeline===value;
-    const maxClips=retainedTimeline?FORMAT5_LIMITS.mainTrackClips+FORMAT5_LIMITS.otherTrackClips:100;
+    const maxClips=retainedTimeline?FORMAT5_LIMITS.mainTrackClips+FORMAT5_LIMITS.otherTrackClips:
+     extended?TIMELINE_LIMITS.maxClips:FORMAT5_RENDER_LIMITS.clips;
     const maxBytes=retainedTimeline?FORMAT5_LIMITS.timelineBytes:SNAPSHOT_BYTES;
     if(value.clips.length>maxClips||Buffer.byteLength(JSON.stringify(value))>maxBytes)invalid();
     for(const clip of value.clips){if(!object(clip))invalid();if(own(clip,'volumeEnvelope')){envelope(clip,false);source(clip,project,frozen);}}

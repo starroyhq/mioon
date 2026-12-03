@@ -29,8 +29,11 @@ export class LocalDeliveryError extends Error{
 }
 function fail(code:ErrorCode):never{throw new LocalDeliveryError(code);}
 const timelineLimit=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='TIMELINE_LIMIT'&&error.status===409;
-export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode|'TIMELINE_LIMIT';message:string;details?:unknown}{
-  if(timelineLimit(error))return {status:error.status,code:'TIMELINE_LIMIT',message:error.message,details:error.details};
+const extendedTimelineLimit=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='TIMELINE_LIMIT'&&error.status===400;
+const segmentLimit=(error:unknown):error is AppError=>error instanceof AppError&&error.code==='TIMELINE_SEGMENT_LIMIT'&&error.status===400;
+export function safeLocalDeliveryError(error:unknown):{status:number;code:ErrorCode|'TIMELINE_LIMIT'|'TIMELINE_SEGMENT_LIMIT';message:string;details?:unknown}{
+  if(timelineLimit(error)||extendedTimelineLimit(error))return {status:error.status,code:'TIMELINE_LIMIT',message:error.message,details:error.details};
+  if(segmentLimit(error))return {status:error.status,code:'TIMELINE_SEGMENT_LIMIT',message:error.message,details:error.details};
   const safe=error instanceof LocalDeliveryError?error:new LocalDeliveryError('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');
   return {status:safe.status,code:safe.code,message:safe.message};
 }
@@ -99,7 +102,7 @@ export function createLocalDelivery({store,channel='web',guards,signal,fault=()=
   const flights=new Map<string,{intentId:string;revision:number;promise:Promise<LocalDeliveryExecution>}>();
   const readDigests=new WeakMap<LocalDeliveryDisk,string>(),uncertain=new Map<string,string>();
   let draining=false,drainPromise:Promise<void>|undefined;
-  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
+  function guarded<T>(fn:()=>T):T{try{return fn();}catch(error){if(error instanceof LocalDeliveryError||timelineLimit(error)||extendedTimelineLimit(error)||segmentLimit(error))throw error;if(error instanceof LocalDraftRepositoryError)fail(`LOCAL_DELIVERY_${error.reason}`);fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');}}
   function owned():void{if(signal?.aborted)fail('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');if(guards.ownsLock()!==true)fail('LOCAL_DELIVERY_OWNER_REQUIRED');}
   function active():boolean{owned();return true;}
   function identity():string{return repository.scope();}

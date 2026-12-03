@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {createChainWorld} from './helpers/sequence-edit-double.ts';
-import {freezeFormat5RenderSnapshot, readFormat5RenderProjection} from '../packages/business/src/format5-timeline-render.ts';
+import {assertFormat5RenderShapeLimits, freezeFormat5RenderSnapshot, readFormat5RenderProjection} from '../packages/business/src/format5-timeline-render.ts';
+import {freezeTimelineSnapshot} from '../packages/business/src/timeline-inputs.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
-import {isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowledgement.ts';
-import {FORMAT5_TIMELINE_FORMAT} from '../packages/contracts/src/timeline-replacement.ts';
+import {hasRequestNotAppliedProof, isTimelineMutationResponse, isTimelineRenderRecord} from '../packages/contracts/src/timeline-acknowledgement.ts';
+import {FORMAT5_TIMELINE_FORMAT, FORMAT6_TIMELINE_FORMAT, TIMELINE_RESPONSE_BYTES} from '../packages/contracts/src/timeline-replacement.ts';
+import {FORMAT5_RENDER_LIMITS, TIMELINE_LIMITS} from '../packages/contracts/src/timeline-limits.ts';
+import {TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-subtitle-profile.ts';
 import {createFormat5SequenceEditService} from '../packages/business/src/format5-sequence-edit-service.ts';
 import {createTimelineServices} from '../packages/business/src/timeline.ts';
-import {timelineSnapshotHash} from '../packages/business/src/timeline-preflight.ts';
+import {createTimelinePreflightServices, timelineSnapshotHash} from '../packages/business/src/timeline-preflight.ts';
 import {AppError} from '../packages/contracts/src/app-error.ts';
 
 const rootId = '10000000-0000-4000-8000-000000000001';
@@ -44,6 +48,16 @@ function fixture(t: test.TestContext) {
     }
   });
   return {world, service};
+}
+function timelineServices(world: ReturnType<typeof fixture>['world']) {
+  return createTimelineServices(world.store as never, {
+    hash: timelineSnapshotHash, now: () => '2026-01-01T00:00:00.000Z',
+    required: (table: never, id: string) => {const value = world.store.get(table, id); if (!value) throw new AppError('NOT_FOUND', 'Missing', 404); return value;},
+    check: (value: {revision?: unknown}, revision?: unknown) => {
+      if (value.revision !== revision) throw new AppError('REVISION_CONFLICT', 'Changed', 409);
+    },
+    beforeEffect: () => {},
+  } as never);
 }
 function addCue(world: ReturnType<typeof fixture>['world'], service: ReturnType<typeof fixture>['service'], id: string) {
   const preview = service.preview({projectId: world.projectId, requestId: `render-cue-${id}`,
@@ -89,17 +103,10 @@ test('timeline.render queues the projected format-5 snapshot on the real service
   const {world, service} = fixture(t);
   addCue(world, service, cue);
   const timeline = readFormat5TimelineRecord(world.store.db, 'project')!;
-  const timelineServices = createTimelineServices(world.store as never, {
-    hash: (value: unknown) => timelineSnapshotHash(value), now: () => '2026-01-01T00:00:00.000Z',
-    required: (table: never, id: string) => {const value = world.store.get(table, id); if (!value) throw new AppError('NOT_FOUND', 'Missing', 404); return value;},
-    check: (value: {revision?: unknown}, revision?: unknown) => {
-      if (value.revision !== revision) throw new AppError('REVISION_CONFLICT', 'Changed', 409);
-    },
-    beforeEffect: () => {},
-  } as never);
+  const {handlers} = timelineServices(world);
   const request = {projectId: world.projectId, expectedRevision: timeline.revision,
     requestId: 'fr-b-render-live-0001', purpose: 'preview' as const};
-  const response = timelineServices.handlers['timeline.render']!(request as never, {}) as
+  const response = handlers['timeline.render']!(request as never, {}) as
     {id: string; mode: string; snapshot: {timeline: {clips: unknown[]; subtitles?: {cues: unknown[]}}}};
   assert.equal(response.mode, 'timeline');
   assert.equal(response.snapshot.timeline.clips.length, 2);
@@ -107,7 +114,7 @@ test('timeline.render queues the projected format-5 snapshot on the real service
   const stored = world.store.get('exports', response.id) as {snapshot: unknown};
   assert.deepEqual(stored.snapshot, response.snapshot);
   // An exact retry returns the same immutable export receipt.
-  const replay = timelineServices.handlers['timeline.render']!(request as never, {}) as {id: string};
+  const replay = handlers['timeline.render']!(request as never, {}) as {id: string};
   assert.equal(replay.id, response.id);
 });
 
@@ -127,6 +134,105 @@ test('format-5 export blockers refuse to freeze instead of rendering a placehold
   assert.throws(() => freezeFormat5RenderSnapshot(world.store),
     (error: {code?: string; details?: {blockers?: {code: string}[]}}) =>
       error.code === 'EXPORT_BLOCKED' && error.details?.blockers?.[0]?.code === 'VERSION_TOO_SHORT');
+});
+
+test('format 5 freezes the released limits and refuses excess before probing or writing a receipt', async (t) => {
+  const {world} = fixture(t);
+  const {store, projectId, timeline} = world;
+  const {clips: maxClips, durationFrames: maxFrames, subtitleCues} = FORMAT5_RENDER_LIMITS;
+  const trackId = randomUUID();
+  const {rect} = timeline.clips[0]!;
+  const framesPerClip = maxFrames / maxClips;
+  const freeClip = {trackId, name: '镜'.repeat(200), assetId: assetA, sourceInFrame: 0, rect, gain: 1,
+    sourceState: 'ready' as const, anchor: null, durationFrames: framesPerClip, fadeInFrames: 3, fadeOutFrames: 3};
+  const clips = [...timeline.clips, ...Array.from({length: maxClips - timeline.clips.length}, (_, index) => ({
+    ...freeClip, id: randomUUID(), startFrame: (index + timeline.clips.length) * framesPerClip,
+  }))];
+  const cues = Array.from({length: subtitleCues}, (_, startFrame) =>
+    ({id: randomUUID(), startFrame, durationFrames: 1, text: 'Caption', anchor: null}));
+  const boundary = {...timeline, clips, durationFrames: maxFrames, subtitles: {profileId: TIMELINE_SUBTITLE_PROFILE_ID, cues},
+    tracks: [...timeline.tracks, {id: trackId, name: 'V2', kind: 'video' as const, orderIndex: 1, hidden: false, muted: false}]};
+  store.tx(() => {
+    const asset = store.get('assets', assetA) as Record<string, unknown>;
+    store.put('assets', {...asset, duration: 7});
+    store.put('timelines', boundary);
+  });
+  const request = {projectId, expectedRevision: timeline.revision, requestId: 'render-exact-limit-0001', purpose: 'export' as const};
+  const frozen = freezeFormat5RenderSnapshot(store, request, {assertRenderLimits: true}) as
+    {timeline: {durationFrames: number; clips: unknown[]; subtitles: {cues: unknown[]}}};
+  assert.equal(frozen.timeline.durationFrames, maxFrames);
+  assert.equal(frozen.timeline.clips.length, maxClips);
+  assert.equal(frozen.timeline.subtitles.cues.length, subtitleCues);
+  assert.ok(Buffer.byteLength(JSON.stringify(frozen.timeline)) <= TIMELINE_RESPONSE_BYTES);
+  const receipt = {id: randomUUID(), projectId, requestId: request.requestId, mode: 'timeline', purpose: request.purpose,
+    timelineRevision: timeline.revision, snapshot: frozen, status: 'queued', assetId: null, url: null, error: null,
+    createdAt: timeline.createdAt, updatedAt: timeline.updatedAt};
+  assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT5_TIMELINE_FORMAT}), true);
+  assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT6_TIMELINE_FORMAT}), true);
+
+  const {handlers} = createTimelinePreflightServices(store, {probe: async () => assert.fail('over-limit export probed a source')});
+  const render = timelineServices(world).handlers['timeline.render']!;
+  const selected = {...request, exportRange: {startFrame: 0, endFrame: 30}};
+  const overBoundaries = [
+    ['durationFrames', {...boundary, durationFrames: maxFrames + 1,
+      clips: [...clips.slice(0, -1), {...clips.at(-1)!, durationFrames: framesPerClip + 1}]}],
+    ['clips', {...boundary, clips: [...clips, {...freeClip, id: randomUUID(), startFrame: 120, durationFrames: 10}]}],
+    ['subtitleCues', {...boundary, subtitles: {...boundary.subtitles,
+      cues: [...cues, {...cues[0]!, id: randomUUID(), startFrame: subtitleCues}]}}],
+  ] as const;
+  for (const [limit, overBoundary] of overBoundaries) {
+    store.tx(() => store.put('timelines', overBoundary));
+    const expected = {code: 'TIMELINE_LIMIT', status: 409};
+    await assert.rejects(handlers['timeline.export.preflight'](selected), expected);
+    for (const renderInput of [selected, {...request, purpose: 'preview' as const}]) {
+      assert.throws(() => render(renderInput as never, {}), error => {
+        assert.ok(error instanceof AppError && error.code === 'TIMELINE_LIMIT');
+        const details = error.details as {limit?: unknown; requiredCapability?: unknown};
+        assert.equal(details.limit, limit);
+        assert.equal(details.requiredCapability, 'timeline.render.extendedLimits');
+        assert.equal(hasRequestNotAppliedProof(error, renderInput, {operation: 'timeline.render'}), true);
+        assert.equal(hasRequestNotAppliedProof(error, {...renderInput, projectId: randomUUID()}, {operation: 'timeline.render'}), false);
+        return true;
+      });
+      assert.equal(store.db.prepare('SELECT 1 FROM timeline_requests WHERE requestId=?').get(renderInput.requestId), undefined);
+    }
+    assert.deepEqual(store.list('exports', projectId), []);
+  }
+});
+
+test('the same frozen projection needs format 6 at 54,000 frames and 300 clips', t => {
+  const {world} = fixture(t);
+  const {store, projectId, timeline} = world;
+  const {maxClips, maxFrames} = TIMELINE_LIMITS;
+  const frames = maxFrames / maxClips;
+  const track = {id: randomUUID(), kind: 'video' as const, name: 'V2', hidden: false, muted: false, orderIndex: 1};
+  const clips = [...timeline.clips, ...Array.from({length: maxClips - timeline.clips.length}, (_, index) => ({
+    id: randomUUID(), trackId: track.id, assetId: assetA, name: '片'.repeat(200),
+    startFrame: (index + timeline.clips.length) * frames, durationFrames: frames, sourceInFrame: 0,
+    rect: timeline.clips[0]!.rect, gain: 1, sourceState: 'ready' as const, anchor: null,
+  }))];
+  store.tx(() => {
+    store.put('assets', {...store.get('assets', assetA) as Record<string, unknown>, duration: 7});
+    store.put('timelines', {...timeline, tracks: [...timeline.tracks, track], clips, durationFrames: maxFrames});
+  });
+  const projection = readFormat5RenderProjection(store)!;
+  assert.throws(() => assertFormat5RenderShapeLimits(projection.format5, null, FORMAT5_TIMELINE_FORMAT), {code: 'TIMELINE_LIMIT'});
+  assert.doesNotThrow(() => assertFormat5RenderShapeLimits(projection.format5, null, FORMAT6_TIMELINE_FORMAT));
+  const request = {projectId, purpose: 'export', requestId: randomUUID(), expectedRevision: timeline.revision};
+  const snapshot = freezeTimelineSnapshot(projection.legacy, projection.assets, undefined);
+  const receipt = {id: randomUUID(), projectId, requestId: request.requestId, mode: 'timeline', purpose: request.purpose,
+    timelineRevision: timeline.revision, snapshot, status: 'queued', assetId: null, url: null, error: null,
+    createdAt: timeline.createdAt, updatedAt: timeline.updatedAt};
+  assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT5_TIMELINE_FORMAT}), false);
+  assert.equal(isTimelineRenderRecord(receipt, request, {format: FORMAT6_TIMELINE_FORMAT}), true);
+  const lastClip = projection.legacy.clips.at(-1)!;
+  const clipInput = {projectId, requestId: randomUUID(), expectedRevision: timeline.revision,
+    assetId: lastClip.assetId, trackId: lastClip.trackId, startFrame: lastClip.startFrame, durationFrames: lastClip.durationFrames,
+    rect: lastClip.rect};
+  const editedTimeline = {...projection.legacy, revision: timeline.revision + 1};
+  assert.equal(isTimelineMutationResponse('timeline.clip.add', clipInput, editedTimeline, {format: FORMAT5_TIMELINE_FORMAT}), false);
+  assert.equal(isTimelineMutationResponse('timeline.clip.add', clipInput, editedTimeline, {format: FORMAT6_TIMELINE_FORMAT}), true);
+  assert.deepEqual(store.list('exports', projectId), []);
 });
 
 test('format-5 render projection keeps muted and sound-only flags and the frozen snapshot admits them', (t) => {

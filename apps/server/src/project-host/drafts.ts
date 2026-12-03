@@ -1,10 +1,11 @@
 import {AppError, hasRequestNotAppliedProof, publicValue, schemas} from '@mioon/contracts';
 import {isTimelineMutationResponseFor,timelineRecordFormatOf} from '@mioon/business/timeline-record-format';
 import {freezeFormat5RenderSnapshot} from '../../../../packages/business/src/format5-timeline-render.ts';
+import {assertReleasedRenderRangeLimit} from '../../../../packages/business/src/timeline-format5-render-limits.ts';
 import {retainedFormat5RenderLimit} from '../../../../packages/business/src/timeline-retained-render-limit.ts';
 import type {LocalDeliveryRenderInput} from '@mioon/contracts/local-delivery';
 import {FORMAT5_RENDER_LIMITS} from '../../../../packages/contracts/src/timeline-limits.ts';
-import {FORMAT5_TIMELINE_FORMAT} from '../../../../packages/contracts/src/timeline-replacement.ts';
+import {isSequenceTimelineFormat} from '../../../../packages/contracts/src/timeline-replacement.ts';
 import {createLocalDrafts, LocalDraftError, safeLocalDraftError} from '@mioon/business/local-drafts';
 import {createLocalDelivery, LocalDeliveryError, safeLocalDeliveryError} from '@mioon/business/local-delivery';
 import {createLocalShotText, LocalShotTextError, safeLocalShotTextError} from '@mioon/business/local-shot-text';
@@ -77,7 +78,10 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
     const delivery = createLocalDelivery({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read({sourceSemantics: false}),
       assertRenderAdmission: input => {
-        if (timelineRecordFormatOf(store.db) !== FORMAT5_TIMELINE_FORMAT) return;
+        if (!isSequenceTimelineFormat(timelineRecordFormatOf(store.db))) {
+          assertReleasedRenderRangeLimit(input.exportRange?.endFrame);
+          return;
+        }
         try {freezeFormat5RenderSnapshot(store, input, {assertRenderLimits: true});}
         catch (error) {
           // These existing input/source refusals belong to the later business call.

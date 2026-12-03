@@ -3,7 +3,8 @@
  * The complete historical contract is supplied by trusted runtime assembly. */
 import {isProxy} from 'node:util/types';
 import {validateVolumeEnvelope} from './timeline-volume-envelope.ts';
-import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS} from './timeline-limits.ts';
+import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS, TIMELINE_LIMITS} from './timeline-limits.ts';
+import {supportsProjectFormatCapability} from './project-format-capabilities.ts';
 
 type Value = Record<string, unknown>;
 type Path = (string | number)[];
@@ -14,18 +15,20 @@ function fail(): never {throw new Error('Invalid volume-envelope record structur
 const wellFormed = (value: string): boolean => /^(?:[^\uD800-\uDFFF]|[\uD800-\uDBFF][\uDC00-\uDFFF])*$/u.test(value);
 
 // Arrays remain permitted only at these exact typed paths.
-function arrayLimit(path: Path, retained: boolean): number | null {
+function arrayLimit(path: Path, retained: boolean, extended: boolean): number | null {
   if (path.length === 1 && path[0] === 'tracks') return 12;
-  if (path.length === 1 && path[0] === 'clips') return retained ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips : FORMAT5_RENDER_LIMITS.clips;
-  if (path.length === 2 && path[0] === 'subtitles' && path[1] === 'cues') return retained ? FORMAT5_LIMITS.subtitleCues : FORMAT5_RENDER_LIMITS.subtitleCues;
+  if (path.length === 1 && path[0] === 'clips') return retained ? FORMAT5_LIMITS.mainTrackClips + FORMAT5_LIMITS.otherTrackClips :
+    extended ? TIMELINE_LIMITS.maxClips : FORMAT5_RENDER_LIMITS.clips;
+  if (path.length === 2 && path[0] === 'subtitles' && path[1] === 'cues') return retained ? FORMAT5_LIMITS.subtitleCues :
+    extended ? TIMELINE_LIMITS.maxRenderedSubtitleCues : FORMAT5_RENDER_LIMITS.subtitleCues;
   if (path.length === 4 && path[0] === 'clips' && Number.isInteger(path[1]) && path[2] === 'volumeEnvelope' && path[3] === 'points') return 16;
   return null;
 }
-function detach(value: unknown, timeline = false, retained = false): unknown {
+function detach(value: unknown, timeline = false, retained = false, extended = false): unknown {
   let nodes = 0;
   const ancestors = new Set<object>();
   function visit(item: unknown, path: Path): unknown {
-    if (++nodes > (retained ? 200000 : 16384) || path.length > 12) fail();
+    if (++nodes > (retained || extended ? 200000 : 16384) || path.length > 12) fail();
     if (item === null || typeof item === 'boolean') return item;
     if (typeof item === 'number') {
       if (!Number.isFinite(item) || Object.is(item, -0)) fail();
@@ -42,7 +45,7 @@ function detach(value: unknown, timeline = false, retained = false): unknown {
     if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) fail();
     let length = 0;
     if (array) {
-      const limit = timeline ? arrayLimit(path, retained) : null;
+      const limit = timeline ? arrayLimit(path, retained, extended) : null;
       const descriptor = Object.getOwnPropertyDescriptor(item, 'length');
       const size: unknown = descriptor?.value;
       if (limit === null || !descriptor || !own(descriptor, 'value') || typeof size !== 'number' || !Number.isInteger(size) || size < 0 || size > limit) fail();
@@ -81,12 +84,13 @@ function detach(value: unknown, timeline = false, retained = false): unknown {
  * actual historical validator. Options are detached too, so this helper cannot
  * launder hostile accessors into a trusted validator. Missing dependency closes. */
 export function isTimelineVolumeEnvelopeRecord(value: unknown, options: {projectId?: unknown}, isTimelineRecord: TimelineRecordPredicate,
-  retainedFormat5Render = false): boolean {
+  retainedFormat5Render = false, format?: unknown): boolean {
   try {
     if (typeof isTimelineRecord !== 'function') return false;
     const checked = detach(options);
     if (!object(checked) || Object.keys(checked).some(key => key !== 'projectId')) return false;
-    const record = detach(value, true, retainedFormat5Render);
+    const extended = supportsProjectFormatCapability(format, 'timeline.render.extendedLimits');
+    const record = detach(value, true, retainedFormat5Render, extended);
     if (!object(record) || !Array.isArray(record.clips)) return false;
     for (const clip of record.clips) {
       if (!object(clip)) return false;

@@ -10,6 +10,7 @@ import type {TestContext} from 'node:test';
 import {setTimeout as pause} from 'node:timers/promises';
 import {promisify} from 'node:util';
 import {publicValue} from '../../packages/contracts/src/index.ts';
+import {PROJECT_FORMAT_CAPABILITIES, supportsProjectFormatCapability, type ProjectFormatCapability} from '../../packages/contracts/src/project-format-capabilities.ts';
 import {timelineExportFloatSettingsSchema} from '../../packages/contracts/src/timeline-export-float.ts';
 import {timelineRenderDeliveryFields} from '../../packages/contracts/src/timeline-delivery.ts';
 import type {LocalDeliveryEnvelope,LocalDeliveryExecution,LocalDeliveryRenderInput} from '../../packages/contracts/src/local-delivery.ts';
@@ -736,7 +737,7 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
     return rpc(host.server, projectId);
   };
 
-  await t.test('last release reads the exact frame, clip, asset and subtitle limits', async () => {
+  await t.test('last release reads the exact frame, clip, asset and subtitle limits', async sub => {
     const file = fixtureProjectFile(directories.projectsDir, 'Render at limit');
     const store = newStore(file), {projectId} = store;
     const input = renderLimitInput(projectId, 'export');
@@ -752,6 +753,48 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
       // snapshot and acknowledgement are exactly what production wrote.
       store.put('exports', {...accepted, status: 'failed', error: {code: 'EXPORT_FAILED', message: 'Fixture did not encode'}});
     } finally {store.close();}
+    await withHost(startServer, options, async host => {
+      const read = await directHostRead(host, file, projectId);
+      const clipId = accepted.snapshot.timeline.clips[0]!.id;
+      const renderInput = renderLimitInput(projectId, 'export');
+      const previewInput = {projectId, requestId: randomUUID()};
+      const snapshot = () => host.inspect(projectId, db => ({
+        render: renderLimitRecords(db),
+        stamp: db.prepare('SELECT contentSequence, contentToken FROM project.project_file').get(),
+      }));
+      const attempts: Record<ProjectFormatCapability, () => Promise<unknown>> = {
+        'timeline.render.extendedLimits': () => read('timeline.render', {...renderInput,
+          exportRange: {startFrame: 0, endFrame: limitFixtureFrames + 1}}),
+        'export.resolution.2160': () => read('timeline.render', {...renderInput,
+          exportSettings: {profileId: 'mp4_h264_v1', resolution: 'short_2160', rateControl: {mode: 'crf', quality: 'standard'}}}),
+        'clip.speed': () => read('sequence.preview', {...previewInput, speedIntent: {side: 'timeline', operation: {
+          kind: 'clip-speed', clipId, setting: {speed: {kind: 'constant', rate: {numerator: 2, denominator: 1}},
+            direction: 'forward', pitchShift: false, interpolation: 'off'},
+        }}}),
+        'timeline.fps.change': () => read('sequence.preview', {...previewInput, formatIntent: {side: 'timeline',
+          operation: {kind: 'timeline-fps', fps: 25}}}),
+      };
+      for (const [name, {minimumFormat}] of Object.entries(PROJECT_FORMAT_CAPABILITIES)) {
+        if (minimumFormat <= FORMAT5_PROJECT_SCHEMA_VERSION) continue;
+        const capability = name as ProjectFormatCapability;
+        await sub.test(`format 5 refuses ${capability} before writing`, async () => {
+          assert.equal(supportsProjectFormatCapability(FORMAT5_PROJECT_SCHEMA_VERSION, capability), false);
+          const before = snapshot();
+          let outcome: unknown;
+          try {outcome = await attempts[capability]();} catch (error) {outcome = error;}
+          assert.ok(outcome && typeof outcome === 'object' && 'code' in outcome);
+          if (capability === 'timeline.render.extendedLimits') {
+            assert.equal(outcome.code, 'TIMELINE_LIMIT');
+            assert.ok('details' in outcome);
+            assert.equal((outcome.details as JsonObject).requiredCapability, capability);
+          } else {
+            assert.ok(['VALIDATION_ERROR', 'SEQUENCE_EDIT_CONTRACT_INVALID', 'TIMELINE_LIMIT', 'PROJECT_FORMAT_UPGRADE_REQUIRED']
+              .includes(String(outcome.code)), `unexpected refusal for ${capability}: ${outcome.code}`);
+          }
+          assert.deepEqual(snapshot(), before);
+        });
+      }
+    });
     await withHost(startPrior, options, async host => {
       const read = await directHostRead(host, file, projectId);
       verifyStoredRender(host, validatePrior, projectId, accepted.id);

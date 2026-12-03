@@ -260,9 +260,18 @@ function retainModelContinuation(protocol:AgentConfiguration['protocol'],fragmen
   taskContinuation(protocol,fragment.output,fragment.results.map(({callId})=>({callId,result:null})));
   fragments.push(fragment);
 }
+/** The capability is derived from the settled limit when observed, keeping
+ * the durable tool result in the shape read by earlier releases. */
+function publicToolResult(result:AgentTaskJson):AgentTaskJson {
+  if(!record(result)||!record(result.error))return result;
+  const error=result.error;
+  if(error.code!=='TIMELINE_LIMIT'||error.status!==409||error.mutationOutcome!=='not_applied'||
+    !record(error.details)||!readTimelineLimitIssue(error.details))return result;
+  return json({...result,error:{...error,details:{...error.details,requiredCapability:'timeline.render.extendedLimits'}}});
+}
 function retainedToolContextResult(step:AgentTaskStep|undefined):AgentTaskJson {
   if(!step||!['completed','rejected','denied','failed'].includes(step.status))return null;
-  return step.result??{error:{code:step.status}};
+  return publicToolResult(step.result??{error:{code:step.status}});
 }
 function diagnosticHttpFailure({run,steps}:AgentTaskSnapshot):AgentDiagnosticSummary['diagnostic'] {
   if(run.status!=='failed'||run.pauseReason!=='AGENT_CHAT_HTTP_ERROR')return;
@@ -274,6 +283,7 @@ function safeSnapshot(value:AgentTaskSnapshot,store:Store):AgentTaskSnapshot {
   const conflict=copy.run.status==='paused'&&['conflict','editing'].includes(copy.run.pauseReason??''),flagged=copy.steps.filter(step=>record(step.data)&&step.data.backgroundInvalidated===true),pending=copy.steps.filter(step=>step.kind==='tool'&&['intent','awaiting_approval'].includes(step.status)).at(-1);
   const skippedSteps=new Set(copy.run.skippedTargets?.map(item=>item.stepId)??[]);
   copy.steps=copy.steps.map(step=>{const retry=scheduledProviderRetry(step);if(retry)step.providerRetryAttempt=retry.attempt;if(record(step.data)&&typeof step.data.goalRepairSourceModelStepId==='string')step.repair={sourceModelStepId:step.data.goalRepairSourceModelStepId};if(record(step.data)&&step.data.backgroundApprovalRequired===true){step.approvalRequired=true;if(Array.isArray(step.data.dispatchApprovalTargets))step.targets=step.data.dispatchApprovalTargets as unknown as AgentTaskTarget[];}const backgroundConflict=flagged.includes(step);step.display=projectAgentTaskStepDisplay(step,readTarget,skippedSteps.has(step.id)||conflict&&(backgroundConflict||flagged.length===0&&step===pending));if(step.display&&conflict&&backgroundConflict)step.display.conflict=true;delete step.request;delete step.data;if(step.kind==='model'&&record(step.result))step.result={text:typeof step.result.text==='string'?step.result.text:'',toolCalls:json(step.result.toolCalls??[])};return step;});
+  for(const step of copy.steps)if(step.kind==='tool'&&step.result!==undefined)step.result=publicToolResult(step.result);
   const undoPreview=projectAgentTaskUndo(store,value.run.projectId,value.changes);
   copy.changes=copy.changes.map(change=>{
     Object.assign(change,undoPreview.get(change.id));

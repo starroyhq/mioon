@@ -1,10 +1,10 @@
 import {z} from 'zod';
-import {FORMAT5_LIMITS, FORMAT5_RENDER_LIMITS} from './timeline-limits.ts';
+import {FORMAT5_LIMITS, TIMELINE_LIMITS} from './timeline-limits.ts';
 
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const own = (value: object, key: PropertyKey): boolean => Object.hasOwn(value, key);
-const duration = (value: unknown, maximum: number = FORMAT5_RENDER_LIMITS.durationFrames): value is number =>
+const duration = (value: unknown, maximum: number = TIMELINE_LIMITS.maxFrames): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
 function invalid(): never {
   throw Object.assign(new Error('Invalid frozen timeline export range'), {code: 'INVALID_TIMELINE_SNAPSHOT'});
@@ -13,8 +13,8 @@ function invalid(): never {
 // The clock belongs to the saved composition. This optional half-open interval
 // never edits its timeline, source ranges, fades, cues, or encoding profile.
 export const timelineExportRangeSchema = z.object({
-  startFrame: z.number().int().min(0).max(17999).describe('Included start frame on the saved composition clock, fixed at 30fps.'),
-  endFrame: z.number().int().min(1).max(18000).describe('Excluded end frame on the same 30fps composition clock. Must exceed startFrame; fresh export acceptance requires it not exceed the current saved timeline duration.'),
+  startFrame: z.number().int().min(0).max(TIMELINE_LIMITS.maxFrames - 1).describe('Included start frame on the saved composition clock, fixed at 30fps.'),
+  endFrame: z.number().int().min(1).max(TIMELINE_LIMITS.maxFrames).describe('Excluded end frame on the same 30fps composition clock. Must exceed startFrame; fresh export acceptance requires it not exceed the current saved timeline duration.'),
 }).strict().refine(value => value.endFrame > value.startFrame, {
   message: 'Export range must contain at least one 30fps frame', path: ['endFrame'],
 }).describe('Export-only half-open [startFrame,endFrame) range on the saved 30fps composition. At least one frame; bounded by the saved timeline. Omission preserves full export.');
@@ -36,7 +36,7 @@ export function timelineExportRangeFields(value: unknown): TimelineExportRangeIn
 export function isTimelineExportRangeWithinDuration(value: unknown, durationFrames: unknown, retainedFormat5Render = false): boolean {
   if (!isTimelineExportRangeInput(value)) return false;
   return !own(value, 'exportRange') ||
-    duration(durationFrames, retainedFormat5Render ? FORMAT5_LIMITS.durationFrames : FORMAT5_RENDER_LIMITS.durationFrames)
+    duration(durationFrames, retainedFormat5Render ? FORMAT5_LIMITS.durationFrames : TIMELINE_LIMITS.maxFrames)
     && value.exportRange!.endFrame <= durationFrames;
 }
 
