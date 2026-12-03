@@ -2,6 +2,7 @@ import type {TimelineExportRange} from './timeline-export-range.ts';
 import type {TimelineExportSettings} from './timeline-export-float.ts';
 import {z} from 'zod';
 import {outputLocaleSchema} from './output-locale.ts';
+import {readTimelineLimitIssue,type TimelineLimitIssue} from './timeline-limits.ts';
 
 // Private, local export-title recovery only. Nothing in this companion format
 // adds an operation, changes timeline.render, or grants dispatch authority.
@@ -45,12 +46,18 @@ export const localDeliveryExecuteSchema=z.object({
 export const localDeliveryCheckSchema=z.object({
   ...authority,projectId:id,intentId:id,
 }).strict();
+const retainedLimit=z.object({status:z.literal('failed'),code:z.literal('TIMELINE_LIMIT'),
+  details:z.custom<TimelineLimitIssue>(value=>object(value)&&Object.keys(value).length===3&&readTimelineLimitIssue(value)!==null),
+}).strict();
 export const localDeliveryCheckResultSchema=z.discriminatedUnion('status',[
   z.object({status:z.literal('accepted'),projectId:id,intentId:id,exportId:id,
     exportStatus:z.enum(['queued','running','succeeded','failed','cancelled']),
+    discarded:z.literal(true).optional(),
     errorCode:z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/).optional()}).strict(),
   z.object({status:z.literal('executing'),projectId:id,intentId:id}).strict(),
   z.object({status:z.literal('not_executed'),projectId:id,intentId:id}).strict(),
+  z.object({status:z.literal('discarded'),projectId:id,intentId:id}).strict(),
+  retainedLimit.extend({projectId:id,intentId:id}),
   z.object({status:z.literal('unavailable'),projectId:id,intentId:id}).strict(),
 ]);
 /** Clear one retained intent without touching its draft, receipts, exports or
@@ -113,7 +120,9 @@ export function createLocalDeliverySchemas(isRenderInput:LocalDeliveryInputValid
     intentId:id,timelineId:id,baseRevision:revision.min(1),draft:localDeliveryDraftCaptureSchema.nullable(),
     input,createdAt:stamp,outcome:localDeliveryOutcomeSchema,
   }).strict();
-  const presentedIntent=intent.extend({outputLocale:outputLocaleSchema.optional()});
+  // A retained render already has a receipt. Its terminal read projection
+  // is neither an acceptance for replay nor a persisted not-applied result.
+  const presentedIntent=intent.extend({outputLocale:outputLocaleSchema.optional(),outcome:z.union([localDeliveryOutcomeSchema,retainedLimit])});
   const prepare=z.object({
     ...authority,projectId:id,expectedIntentRevision:revision,expectedIntentId:id.nullable(),intentId:id,
     timelineId:id,baseRevision:revision.min(1),draft:localDeliveryDraftCaptureSchema.nullable(),input,outputLocale:outputLocaleSchema.optional(),
@@ -145,7 +154,8 @@ export function createLocalDeliverySchemas(isRenderInput:LocalDeliveryInputValid
     intentRevision:revision,intent:presentedIntent.nullable(),draftTargetStatus:targetStatus,intentTargetStatus:targetStatus,
   }).strict().superRefine((value,context)=>{
     const {outputLocale: _locale,...storedIntent}=value.intent??{outputLocale:undefined};
-    const result=slot.safeParse({projectId:value.projectId,draftRevision:value.draftRevision,draft:value.draft,intentRevision:value.intentRevision,intent:value.intent===null?null:storedIntent});
+    const result=slot.safeParse({projectId:value.projectId,draftRevision:value.draftRevision,draft:value.draft,intentRevision:value.intentRevision,
+      intent:value.intent===null?null:{...storedIntent,outcome:value.intent.outcome.status==='failed'?{status:'pending'}:value.intent.outcome}});
     if(!result.success)issue(context,'Invalid local delivery slot');
     if((value.draft===null)!==(value.draftTargetStatus==='unset')||(value.intent===null)!==(value.intentTargetStatus==='unset'))issue(context,'Target status must describe its retained identity');
     if(!bytesWithin(value,LOCAL_DELIVERY_LIMITS.httpBytes))issue(context,'Local delivery response exceeds its byte limit');

@@ -3,7 +3,7 @@ import {hasSampledTimelineReferences, prepareTimelineReferenceHashes} from './ti
 import {timelineExportRangeFields,isTimelineExportRangeWithinDuration} from '@mioon/contracts/timeline-export-range';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {createTimelineExportResourceServices, readTimelineExportBasis} from './timeline-export-estimate.ts';
-import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
+import {usesNativeTimelineExport} from './timeline-export-format.ts';
 import type {TimelineExportResourceIssue} from '../../contracts/src/timeline-export-estimate.ts';
 import {timeline4kImageStagingIssue} from './timeline-image-staging.ts';
 import {timelineDeliveryNameFields} from '@mioon/contracts/timeline-delivery';
@@ -22,7 +22,8 @@ import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
 import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
-import {readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5RenderShapeLimits, readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5PreflightRecordReadable, assertFormat5RenderSnapshotLimits, assertProjectTimelineOutputLimits} from './timeline-format5-render-limits.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import type {TimelinePreflightSnapshot,TimelinePreflightSnapshotAsset} from './timeline-sources.ts';
 import type {TimelineRecord} from './timeline-inputs.ts';
@@ -110,14 +111,15 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
  assertProjectStore(store);
  const resources=exportResources??createTimelineExportResourceServices(store);
  const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null;rangeTailId?:string}=>{
-  if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
+  if(usesNativeTimelineExport(store.db)){
    const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
-   const projection=readFormat5RenderProjection(store as never,range);
+   const projection=readFormat5RenderProjection(store as never,range,{assertRenderLimits:true});
    if(!projection)return {timeline:null,snapshot:null};
-   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot;
-   assertProjectTimelineOutputLimits(store.db,snapshot.timeline,input.exportSettings,(snapshot.delivery as {effective?:unknown}|undefined)?.effective);
-   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,
-    snapshot};
+   const legacyLimits=timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,
+    legacyLimits ? assertFormat5RenderSnapshotLimits : undefined) as TimelinePreflightSnapshot;
+   if(legacyLimits&&projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input);
+   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
@@ -125,7 +127,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   return read;
  };
  const bindingHash = (snapshot: unknown): string =>
-  timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION
+  usesNativeTimelineExport(store.db)
    ? sequenceExportBindingHash(snapshot) : timelineSnapshotHash(snapshot);
  const active=new Set<PreflightAttempt>();let stopped=false,shutdownFailure: unknown;
  async function preflight(input: PreflightInput,{signal:callSignal}: PreflightCallOptions={}): Promise<TimelinePreflightReport>{
@@ -168,7 +170,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   }
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  const nativeTimeline=timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+  const nativeTimeline=usesNativeTimelineExport(store.db);
   if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
@@ -185,6 +187,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
     if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
      report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
     }
+    if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION)assertFormat5RenderShapeLimits(format5Timeline,requestedRange);
    }
   }
   let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;

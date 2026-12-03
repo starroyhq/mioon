@@ -28,6 +28,7 @@ import {PROJECT_UNPUBLISHED_MEDIA_LIMITS as LIMITS, readProjectUnpublishedMediaS
 import {png} from './helpers/timeline-image-fixtures.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
+import {nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 
 const options = {beforeEffect() {}};
 const invalid = {code: 'MEDIA_LIST_PATH_INVALID', status: 400, message: '无法安全读取项目素材列表', details: {}};
@@ -232,6 +233,30 @@ test('unregistered prepared receipts are not treated as complete even when their
   const f = fixture(t), publication = f.published(1, 'prepared');
   f.store.db.prepare('DELETE FROM assets WHERE id=?').run(publication.asset.id); unlinkSync(publication.file);
   await assert.rejects(readProjectUnpublishedMediaSnapshot(f.store, options), invalid);
+});
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`copied import reports a companion conflict on ${format}`, async t => {
+  const volume = await mountProjectVolumeFixture(t, format);
+  if (!volume) return;
+  const f = fixture(t, volume.mount), {importer} = runtime(f), bytes = png();
+  const upload = {projectId: f.store.projectId, requestId: randomUUID(), name: 'Companion import',
+    mimeType: 'image/png', dataBase64: bytes.toString('base64')};
+  let file = '', companion = '', edited!: Buffer;
+  setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
+    if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+    if (point === 'after_visible_create') {
+      file = path.join(f.projectDir, proof.relativePath);
+      companion = nativeAppleDoubleFixture(file, 'external write on import');
+      edited = readFileSync(companion);
+    }
+  }});
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await assert.rejects(importer(upload), {status: 409, code: 'OUTPUT_COMPANION_CONFLICT',
+      message: '保存位置已有同名文件的附加信息，已保留现有文件。'});
+    assert.deepEqual(readFileSync(file), bytes);
+    assert.deepEqual(readFileSync(companion), edited);
+    assert.equal(f.store.list('assets').length, 0);
+  }
 });
 
 for (const hasStage of [true, false]) test(`a v0.5.0 exFAT import residue stays untouched ${hasStage ? 'while the original upload is registered' : 'when its sealed stage is missing'}`, {timeout: 120_000}, async t => {

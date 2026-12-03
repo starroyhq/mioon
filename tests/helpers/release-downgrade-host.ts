@@ -1,27 +1,37 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFile, execFileSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import type {TestContext} from 'node:test';
 import {setTimeout as pause} from 'node:timers/promises';
-import {projectApiPath,projectMediaPath} from '../../packages/contracts/src/project-file.ts';
+import {promisify} from 'node:util';
+import {publicValue} from '../../packages/contracts/src/index.ts';
 import {timelineExportFloatSettingsSchema} from '../../packages/contracts/src/timeline-export-float.ts';
 import {timelineRenderDeliveryFields} from '../../packages/contracts/src/timeline-delivery.ts';
+import type {LocalDeliveryEnvelope,LocalDeliveryExecution,LocalDeliveryRenderInput} from '../../packages/contracts/src/local-delivery.ts';
 import {isTimelineRenderRecordFor} from '../../packages/business/src/timeline-record-format.ts';
 import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../../packages/contracts/src/images.ts';
 import * as currentKernel from '../../packages/business/src/project-file/index.ts';
 import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, createProjectFile} from '../../packages/business/src/project-file/index.ts';
 import {AppError} from '../../packages/contracts/src/app-error.ts';
+import {projectApiPath, projectMediaPath, projectRpcPath} from '../../packages/contracts/src/project-file.ts';
 import {readMioProjectImportDependencies} from '../../packages/business/src/agent/mio-project-import-dependencies.ts';
 import {registeredProjectStoreForDatabase} from '../../packages/business/src/project-media-storage.ts';
 import {assertProjectStore} from '../../packages/business/src/store-runtime.ts';
 import {setProjectOutputPublicationTestHooks} from '../../packages/business/src/project-output-publication.ts';
+import {createTimelineServices} from '../../packages/business/src/timeline.ts';
+import {timelineSnapshotHash} from '../../packages/business/src/timeline-preflight.ts';
+import {mediaMtimeMs} from '../../packages/business/src/media-reference/fingerprint.ts';
+import type {Format5Clip} from '../../packages/contracts/src/project-format5.ts';
+import {projectLocation, serverAppDirectories} from '../../apps/server/src/project-host/directories.ts';
 import {png} from './timeline-image-fixtures.ts';
 import {testEnv} from './test-env.ts';
 import {startServer, type InspectProject, type ServerOptions} from './test-server.ts';
-import type {prepareDowngradeRelease} from './release-downgrade-fixture.ts';
+import {prepareDowngradeRelease} from './release-downgrade-fixture.ts';
 
 type Start = typeof startServer;
 type Server = Awaited<ReturnType<Start>>;
@@ -29,6 +39,7 @@ type Release = ReturnType<typeof prepareDowngradeRelease>;
 type RecordIdentity = {id: string};
 type Render = RecordIdentity & {status: string; assetId: string | null; error: {code: string; message?: string} | null};
 type Check = (host: Host) => Promise<void>;
+const exec = promisify(execFile);
 
 function rpc(server: Server, projectId?: string) {
   return async <T>(operation: string, input: object = {}): Promise<T> => {
@@ -36,9 +47,9 @@ function rpc(server: Server, projectId?: string) {
     const response = await fetch(server.url + endpoint, {method: 'POST', signal: AbortSignal.timeout(30_000),
       headers: {authorization: 'Bearer ' + server.token, 'content-type': 'application/json'},
       body: JSON.stringify({operation, input})});
-    const packet = await response.json() as {ok: boolean; data: T; error?: {code: string; details?: unknown}};
+    const packet = await response.json() as {ok: boolean; data: T; error?: {code: string; details?: unknown; message?: string}};
     if (!packet.ok) throw Object.assign(Error(`${operation} returned ${response.status} ${packet.error?.code ?? ''}`),
-      {status: response.status, code: packet.error?.code, details: packet.error?.details});
+      {status: response.status, code: packet.error?.code, details: packet.error?.details, remoteMessage: packet.error?.message});
     return packet.data;
   };
 }
@@ -527,4 +538,401 @@ export async function rangeRecordRoundTrip(t: TestContext, release: Release, roo
       });
     });
   }
+}
+
+const limitFixtureDate = '2026-01-01T00:00:00.000Z';
+const renderFixtureHash = 'a'.repeat(64);
+const limitFixtureCount = 100;
+const limitFixtureFrames = 18_000;
+type LimitFixtureStore = ReturnType<typeof currentKernel.createProjectStore>;
+type LimitFixtureRender = Render & {snapshot: {timeline: {durationFrames: number; clips: JsonObject[];
+  subtitles: {cues: unknown[]}}; assets: unknown[]; colourPlan?: unknown; audioRoleProfile?: unknown; volumeEnvelopeProfile?: unknown}};
+
+/** Metadata-only sources: the production admission transaction runs, but these
+ * long timelines never start an encoder. The frozen source data is all that
+ * the old retained-row readers need. */
+function seedRenderLimitTimeline(store: LimitFixtureStore, durationFrames: number): void {
+  const {projectId} = store, timelineId = randomUUID(), rootId = randomUUID(), mainId = randomUUID(), trackId = randomUUID();
+  const clipFrames = limitFixtureFrames / limitFixtureCount;
+  store.tx(() => {
+    store.put('projects', {id: projectId, name: 'Render limit fixture', description: '', revision: 1,
+      createdAt: limitFixtureDate, updatedAt: limitFixtureDate});
+    store.put('nodes', {id: rootId, projectId, type: 'sequence_root', name: 'Synthetic sequence', position: {x: 0, y: 0},
+      createdAt: limitFixtureDate});
+    const clips: Format5Clip[] = Array.from({length: limitFixtureCount}, (_, index) => {
+      const assetId = randomUUID(), startFrame = index * clipFrames, relativePath = 'media/source-' + index + '.mp4';
+      store.put('assets', {id: assetId, projectId, name: 'Synthetic video ' + index, mimeType: 'video/mp4', duration: 7,
+        sha256: renderFixtureHash, sizeBytes: 1024, width: 720, height: 1280, hasAudio: true, hasVideo: true, referenceRevision: 1,
+        reference: {pathForm: 'relative', path: relativePath, volume: null, sizeBytes: 1024, mtimeMs: 0,
+          sampledSha256: renderFixtureHash, fullSha256: renderFixtureHash}, createdAt: limitFixtureDate});
+      return {id: randomUUID(), trackId, name: 'Synthetic clip ' + index, assetId, startFrame,
+        durationFrames: index === limitFixtureCount - 1 ? durationFrames - startFrame : clipFrames,
+        sourceInFrame: 0, rect: {x: 0, y: 0, width: 720, height: 1280}, gain: 1, sourceState: 'ready', anchor: null,
+        colour: {profileId: 'mioon-rec709-sdr-clip-v1', look: null,
+          source: {profileId: 'rec709-yuv-sdr-v1', assetSha256: renderFixtureHash, streamIndex: 0, range: 'limited',
+            declaredBy: 'user', declaredAt: limitFixtureDate}},
+        ...(index === 0 ? {
+          audioRole: 'human' as const,
+          volumeEnvelope: {profileId: 'mioon-clip-linear-attenuation-v1', points: [{frame: 0, multiplier: 0.8}]},
+        } : {})};
+    });
+    store.put('timelines', {id: timelineId, projectId, revision: 1, fps: 30, width: 720, height: 1280, durationFrames,
+      createdAt: limitFixtureDate, updatedAt: limitFixtureDate, mainTrack: {trackId: mainId, sequenceNodeId: rootId},
+      tracks: [{id: mainId, name: 'V1', kind: 'video', orderIndex: 0, hidden: false, muted: false},
+        {id: trackId, name: 'V2', kind: 'video', orderIndex: 1, hidden: false, muted: false}], clips,
+      subtitles: {profileId: 'bottom_cjk_v1', cues: clips.map(({startFrame}, index) =>
+        ({id: randomUUID(), text: 'Cue ' + index, startFrame, durationFrames: 30, anchor: null}))}});
+    store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
+      .run(timelineId, projectId, rootId, 1, JSON.stringify({version: 1, board: [], track: []}));
+  });
+}
+
+function writeLimitFixtureRender(store: LimitFixtureStore, input: ReturnType<typeof renderLimitInput>, writer: typeof createTimelineServices): LimitFixtureRender {
+  const handler = writer(store as unknown as Parameters<typeof writer>[0], {
+    required: (table, id) => {assert.ok(store.get(table as Parameters<LimitFixtureStore['get']>[0], id));},
+    check: (timeline, revision) => {assert.equal(timeline.revision, revision);},
+    hash: timelineSnapshotHash, now: () => limitFixtureDate,
+    exportAdmission: {render: () => {throw new Error('Format 5 uses its native render admission');}},
+  }).handlers['timeline.render']!;
+  const render = handler(input as Parameters<typeof handler>[0], {outputLocale: 'en'}) as LimitFixtureRender;
+  assert.equal(render.status, 'queued');
+  return render;
+}
+
+function renderLimitInput(projectId: string, purpose: 'preview' | 'export') {
+  return {projectId, purpose, requestId: randomUUID(), expectedRevision: 1};
+}
+
+function renderLimitRecords(db: Pick<DatabaseSync, 'prepare'>) {
+  return {
+    exports: db.prepare('SELECT id, data FROM main.exports ORDER BY id').all(),
+    receipts: db.prepare('SELECT requestId, requestHash, response FROM main.timeline_requests ORDER BY requestId').all(),
+    locale: db.prepare("SELECT * FROM main.idempotency WHERE scope LIKE 'output-locale:%'").all(),
+  };
+}
+
+function fileTreeAt(directory: string): string[] {
+  return existsSync(directory) ? readdirSync(directory, {recursive: true, encoding: 'utf8'}).sort() : [];
+}
+
+type DeliveryView = Extract<LocalDeliveryEnvelope,{supported:true}>;
+function localDelivery(server: Server, projectId: string) {
+  const url = server.url + projectApiPath(projectId, 'local-delivery');
+  return async <T = DeliveryView>(route = '', input?: object): Promise<T> => {
+    const response = await fetch(url + (input ? route : '?projectId=' + projectId), {signal:AbortSignal.timeout(30_000),
+      headers:{authorization:'Bearer ' + server.token,'content-type':'application/json'},
+      ...(input ? {method:'POST',body:JSON.stringify(input)} : {})});
+    const packet = await response.json() as {ok:boolean;data:T;error?:{code:string;details:unknown}};
+    if (!packet.ok) throw Object.assign(Error(`local delivery ${route} returned ${response.status} ${packet.error?.code}`),
+      {status:response.status,code:packet.error?.code,details:packet.error?.details});
+    return packet.data;
+  };
+}
+
+function deliveryAuthority({workspaceScope,instanceId,projectId}: DeliveryView) {
+  return {workspaceScope,instanceId,projectId};
+}
+
+function intentAuthority(view: DeliveryView) {
+  assert.ok(view.intent);
+  return {...deliveryAuthority(view),intentId:view.intent.intentId,expectedIntentRevision:view.intentRevision};
+}
+
+function prepareDelivery(delivery: ReturnType<typeof localDelivery>, view: DeliveryView, timelineId: string, input: LocalDeliveryRenderInput) {
+  return delivery('/prepare',{...deliveryAuthority(view),expectedIntentRevision:view.intentRevision,expectedIntentId:view.intent?.intentId??null,
+    intentId:randomUUID(),timelineId,baseRevision:input.expectedRevision,draft:null,input});
+}
+
+async function retainedLocalDeliveryRoundTrip(t: TestContext, startWriter: Start, options: ServerOptions, root: string,
+  newStore: (file:string)=>LimitFixtureStore) {
+  const source = path.join(root,'Short sound.mp4');
+  await exec(process.env.MIOON_FFMPEG_PATH || 'ffmpeg', ['-v','error','-f','lavfi','-i','color=s=96x64:r=30:d=0.5',
+    '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=0.5','-c:v','libx264','-threads:v','1',
+    '-pix_fmt','yuv420p','-c:a','aac','-shortest',source],{timeout:30_000,env:testEnv()});
+  for (const discard of [false,true]) await t.test(discard ? 'explicit discard before a new export' : 'direct replacement by a new export', async () => {
+    const file = fixtureProjectFile(options.projectsDir!,discard ? 'Discard oversized delivery' : 'Replace oversized delivery');
+    const store = newStore(file), {projectId} = store, longClipId = randomUUID();
+    const timelineId = randomUUID(), rootId = randomUUID(), mainTrack = randomUUID(), trackId = randomUUID();
+    const media = path.join(path.dirname(file),'media');
+    const at = limitFixtureDate;
+    try {
+      mkdirSync(media,{mode:0o700});
+      store.tx(()=>{
+        store.put('projects',{id:projectId,name:'Old local delivery',description:'',revision:1,createdAt:at,updatedAt:at});
+        store.put('nodes',{id:rootId,projectId,type:'sequence_root',name:'Synthetic sequence',position:{x:0,y:0},createdAt:at});
+        const clips = [{name:'Short.mp4',mimeType:'video/mp4',bytes:readFileSync(source),hasAudio:true,width:96,height:64},
+          {name:'Still.png',mimeType:'image/png',bytes:png({width:8,height:8}),hasAudio:false,width:8,height:8}].map((asset,index)=>{
+          const {bytes,name,mimeType,hasAudio,width,height} = asset;
+          const assetId = randomUUID(), sourceFile=path.join(media,name), sha256=createHash('sha256').update(bytes).digest('hex');
+          writeFileSync(sourceFile,bytes,{mode:0o600});
+          store.put('assets',{id:assetId,projectId,name,mimeType,hasAudio,hasVideo:true,width,height,sha256,sizeBytes:bytes.length,
+            duration:hasAudio?0.5:null,referenceRevision:1,reference:{pathForm:'relative',path:'media/'+name,volume:null,sizeBytes:bytes.length,
+              mtimeMs:mediaMtimeMs(lstatSync(sourceFile,{bigint:true})),sampledSha256:sha256,fullSha256:sha256},createdAt:at});
+          return {id:index===1?longClipId:randomUUID(),trackId,assetId,name,startFrame:index===1?12:0,durationFrames:index===1?17_989:12,
+            sourceInFrame:0,gain:1,sourceState:'ready',anchor:null,rect:{x:0,y:0,width:720,height:1280},...(hasAudio?{audioRole:'human'}:{})};
+        });
+        store.put('timelines',{id:timelineId,projectId,revision:1,fps:30,width:720,height:1280,durationFrames:18_001,createdAt:at,updatedAt:at,
+          mainTrack:{trackId:mainTrack,sequenceNodeId:rootId},tracks:[{id:mainTrack,name:'V1',kind:'video',orderIndex:0,hidden:false,muted:false},
+            {id:trackId,name:'V2',kind:'video',orderIndex:1,hidden:false,muted:false}],clips});
+        store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
+          .run(timelineId,projectId,rootId,1,JSON.stringify({version:1,board:[],track:[]}));
+      });
+    } finally {store.close();}
+    const oldRequest = {...renderLimitInput(projectId,'export'),purpose:'export' as const};
+    const oldRequestId = oldRequest.requestId;
+    type Timeline = {id:string;revision:number;durationFrames:number};
+    const readTimeline = async (call: ReturnType<typeof rpc>) => (await call<{timeline:Timeline}>('project.get',{projectId})).timeline;
+    const oldHistory = (db: Pick<DatabaseSync,'prepare'>) => ({
+      export:db.prepare("SELECT data FROM main.exports WHERE json_extract(data,'$.requestId')=?").get(oldRequestId)?.data,
+      receipt:db.prepare('SELECT response FROM main.timeline_requests WHERE requestId=?').get(oldRequestId)?.response,
+    });
+    await withHost(startWriter, options, async host => {
+      await host.open(file);
+      const delivery = localDelivery(host.server,projectId);
+      const prepared = await prepareDelivery(delivery,await delivery(),timelineId,oldRequest);
+      assert.equal(prepared.intent?.outcome.status,'pending');
+      await assert.rejects(delivery('/execute',intentAuthority(prepared)),{status:503,code:'LOCAL_DELIVERY_STORAGE_UNAVAILABLE'});
+      assert.ok(host.inspect(projectId,oldHistory).receipt);
+    },true);
+    const directories = serverAppDirectories(options.dataDir!,{projectsDir:options.projectsDir!});
+    const offline = currentKernel.openProjectStore({projectFile:file,locate:id=>projectLocation(directories,id)});
+    const readSlot = (db: Pick<DatabaseSync,'prepare'>) => db.prepare('SELECT * FROM main.local_delivery_drafts').get();
+    const {historical,oldSlot} = (()=>{
+      try {return {historical:oldHistory(offline.db),oldSlot:readSlot(offline.db)};}
+      finally {offline.close();}
+    })();
+    assert.ok(historical.export && historical.receipt && oldSlot);
+    await withHost(startServer, options, async host => {
+      await host.open(file);
+      const read = rpc(host.server,projectId),delivery = localDelivery(host.server,projectId);
+      const view = await delivery();
+      assert.equal(view.intent?.input.requestId,oldRequestId);
+      const outcome = {status:'failed',code:'TIMELINE_LIMIT',details:{limit:'durationFrames',actual:18_001,maximum:18_000}};
+      assert.deepEqual(view.intent?.outcome,outcome);
+      const {intentId} = intentAuthority(view);
+      assert.deepEqual(await delivery('/check',{...deliveryAuthority(view),intentId}),{projectId,intentId,...outcome});
+      await assert.rejects(delivery('/recover',intentAuthority(view)),{status:409,code:'TIMELINE_LIMIT'});
+      assert.deepEqual(host.inspect(projectId,readSlot),oldSlot);
+      assert.deepEqual(host.inspect(projectId,oldHistory),historical);
+      await sequenceEdit(read,projectId)('sequence.action.edit',{kind:'remove',clipId:longClipId});
+      const timeline = await readTimeline(read);
+      assert.equal(timeline.durationFrames,12);
+      const fields = {projectId,expectedRevision:timeline.revision,exportSettings:timelineExportFloatSettingsSchema.parse({
+        profileId:'mp4_h264_float_checked_v2',resolution:'short_360',rateControl:{mode:'crf',quality:'standard'},
+      })};
+      const checked = await read<{status:string;snapshotHash:string}>('timeline.export.preflight',fields);
+      assert.equal(checked.status,'ready');
+      const afterEdit = await delivery();
+      assert.deepEqual(afterEdit.intent?.outcome,outcome);
+      assert.equal(afterEdit.intentTargetStatus,'changed');
+      const slot = discard ? await delivery('/discard-intent',intentAuthority(afterEdit)) : afterEdit;
+      if (discard) assert.equal(slot.intent,null);
+      const input = {...fields,purpose:'export' as const,requestId:randomUUID(),preflightSnapshotHash:checked.snapshotHash};
+      const prepared = await prepareDelivery(delivery,slot,timeline.id,input);
+      assert.notEqual(prepared.intent?.intentId,intentId);
+      const result = await delivery<LocalDeliveryExecution>('/execute',intentAuthority(prepared));
+      assert.ok(result.envelope.supported && result.envelope.intent?.outcome.status==='accepted');
+      const {exportId} = result.envelope.intent.outcome;
+      const finished = await settled(() => read<Render>('export.get',{exportId}),
+        value=>value.status==='succeeded'||value.status==='failed','new short export');
+      assert.equal(finished.status,'succeeded',finished.error?.code);
+      assert.ok(finished.assetId);
+      assert.match(await mediaDigest(host.server,projectId,finished.assetId,'new short export'),/^[0-9a-f]{64}$/u);
+      assert.deepEqual(host.inspect(projectId,oldHistory),historical);
+    });
+  });
+}
+
+export async function format5RenderLimitRoundTrip(t: TestContext, release: Release, root: string): Promise<void> {
+  const {startServer: startPrior} = await release.load('apps/server/src/index.ts') as {startServer: Start};
+  const {isTimelineRenderRecordFor: validatePrior} = await release.load('packages/business/src/timeline-record-format.ts') as
+    {isTimelineRenderRecordFor: RenderValidator};
+  const options: ServerOptions = {dataDir: path.join(root, 'app'), projectsDir: path.join(root, 'projects'),
+    port: 0, localDraftChannel: 'development', comfyModule: 'skip', projectFormatForTest: FORMAT5_PROJECT_SCHEMA_VERSION};
+  const directories = serverAppDirectories(options.dataDir!, {projectsDir: options.projectsDir!});
+  const locate = (id: string) => projectLocation(directories, id);
+  const previousTripped = ['v0.5.0', 'v0.5.1', 'v0.5.2'].includes(release.tag);
+  const writerBase = path.join(root, 'historical-writer');
+  if (!previousTripped) mkdirSync(writerBase);
+  const poisonRelease = previousTripped ? release : prepareDowngradeRelease(writerBase, 'v0.5.1');
+  const {createProjectStore: createPriorStore} = await poisonRelease.load('packages/business/src/project-file/store.ts') as
+    {createProjectStore: typeof currentKernel.createProjectStore};
+  const {createTimelineServices: writePriorRender} = await poisonRelease.load('packages/business/src/timeline.ts') as
+    {createTimelineServices: typeof createTimelineServices};
+  const newStore = (projectFile: string, create = currentKernel.createProjectStore) =>
+    create({projectFile, locate, targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const directHostRead = async (host: Host, file: string, projectId: string) => {
+    assert.equal((await host.open(file)).project.projectId, projectId);
+    return rpc(host.server, projectId);
+  };
+
+  await t.test('last release reads the exact frame, clip, asset and subtitle limits', async () => {
+    const file = fixtureProjectFile(directories.projectsDir, 'Render at limit');
+    const store = newStore(file), {projectId} = store;
+    const input = renderLimitInput(projectId, 'export');
+    let accepted: LimitFixtureRender;
+    try {
+      seedRenderLimitTimeline(store, limitFixtureFrames);
+      accepted = writeLimitFixtureRender(store, input, createTimelineServices);
+      const {snapshot} = accepted;
+      assert.deepEqual([snapshot.timeline.durationFrames, snapshot.timeline.clips.length, snapshot.assets.length,
+        snapshot.timeline.subtitles.cues.length], [18_000, 100, 100, 100]);
+      assert.ok(snapshot.colourPlan && snapshot.audioRoleProfile && snapshot.volumeEnvelopeProfile);
+      // Mark the test outcome terminal before a host can start an encoder. The
+      // snapshot and acknowledgement are exactly what production wrote.
+      store.put('exports', {...accepted, status: 'failed', error: {code: 'EXPORT_FAILED', message: 'Fixture did not encode'}});
+    } finally {store.close();}
+    await withHost(startPrior, options, async host => {
+      const read = await directHostRead(host, file, projectId);
+      verifyStoredRender(host, validatePrior, projectId, accepted.id);
+      const finished = await read<Render>('export.get', {exportId: accepted.id});
+      assert.equal(finished.id, accepted.id);
+      assert.equal(finished.status, 'failed');
+      includes((await read<{exports: RecordIdentity[]}>('project.get', {projectId})).exports, accepted.id, 'at-limit export list');
+      assert.deepEqual(await read('timeline.render', input), publicValue(accepted));
+    }, true);
+  });
+
+  await t.test('one frame over the limit is refused before both preview and export write anything', async () => {
+    const file = fixtureProjectFile(directories.projectsDir, 'Render over limit');
+    const store = newStore(file), {projectId} = store;
+    try {seedRenderLimitTimeline(store, limitFixtureFrames + 1);}
+    finally {store.close();}
+    await withHost(startServer, options, async host => {
+      const read = await directHostRead(host, file, projectId), locations = locate(projectId);
+      const readRows = () => host.inspect(projectId, renderLimitRecords);
+      const readFiles = () => [locations.localDir, locations.tempDir, locations.cacheDir, path.dirname(file)].map(fileTreeAt);
+      const before = readRows(), filesBefore = readFiles();
+      assert.deepEqual(before, {exports: [], receipts: [], locale: []});
+      await assert.rejects(read('timeline.export.preflight', {projectId, expectedRevision: 1,
+        exportSettings: {profileId: 'mp4_h264_float_checked_v2', resolution: 'short_360',
+          rateControl: {mode: 'crf', quality: 'standard'}}}), (error: unknown) => {
+        assert.ok(error instanceof Error && 'status' in error && 'code' in error && 'details' in error);
+        assert.equal(error.status, 409);
+        assert.equal(error.code, 'TIMELINE_LIMIT');
+        const {limit, actual, maximum} = error.details as JsonObject;
+        assert.deepEqual({limit, actual, maximum}, {limit: 'durationFrames', actual: 18_001, maximum: 18_000});
+        return true;
+      });
+      for (const purpose of ['preview', 'export'] as const) {
+        const input = renderLimitInput(projectId, purpose);
+        await assert.rejects(read('timeline.render', input), (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.ok('status' in error && 'code' in error && 'details' in error && 'remoteMessage' in error);
+          assert.equal(error.status, 409);
+          assert.equal(error.code, 'TIMELINE_LIMIT');
+          const {limit, actual, maximum, mutationOutcome, requestId} = error.details as JsonObject;
+          assert.deepEqual({limit, actual, maximum, mutationOutcome, requestId},
+            {limit: 'durationFrames', actual: 18_001, maximum: 18_000, mutationOutcome: 'not_applied', requestId: input.requestId});
+          assert.match(String(error.remoteMessage), /时间线长 10:01，超过 10 分钟/u);
+          return true;
+        });
+      }
+      const request = renderLimitInput(projectId, 'export');
+      const {url, token} = host.server;
+      const headers = {authorization: 'Bearer ' + token, 'content-type': 'application/json'};
+      const raw = await fetch(url + projectRpcPath(projectId), {method: 'POST', headers,
+        body: JSON.stringify({operation: 'timeline.render', input: request})});
+      assert.equal(raw.status, 409);
+      const expected = await raw.json();
+      const env = {...testEnv(), MIOON_BASE_URL: url, MIOON_TOKEN: token};
+      const cwd = path.resolve(import.meta.dirname, '../..');
+      await assert.rejects(exec(process.execPath, ['apps/cli/src/index.ts', 'timeline', 'render', '--input', JSON.stringify(request)],
+        {cwd, env, encoding: 'utf8', timeout: 15_000}), (error: unknown) => {
+        const failure = error as {code?: unknown; stdout?: string};
+        assert.equal(failure.code, 3);
+        assert.deepEqual(JSON.parse(failure.stdout ?? ''), expected);
+        return true;
+      });
+      const client = new Client({name: 'render-limit-guard', version: '1.0.0'});
+      try {
+        await client.connect(new StdioClientTransport({command: process.execPath, args: ['apps/mcp/src/index.ts'], cwd, env}));
+        const result = await client.callTool({name: 'timeline_render', arguments: request}, undefined, {timeout: 15_000});
+        assert.equal(result.isError, true);
+        assert.deepEqual(result.structuredContent, expected);
+      } finally {await client.close();}
+
+      const deliveryUrl = url + projectApiPath(projectId, 'local-delivery');
+      const local = await fetch(deliveryUrl + '?projectId=' + projectId, {headers});
+      assert.equal(local.status, 200);
+      const {data: {workspaceScope, instanceId, intentRevision}} = await local.json() as
+        {data: {workspaceScope: string; instanceId: string; intentRevision: number}};
+      const {timeline} = await read<{timeline: {id: string}}>('project.get', {projectId});
+      const prepared = await fetch(deliveryUrl + '/prepare', {method: 'POST', headers, body: JSON.stringify({
+        projectId, workspaceScope, instanceId, expectedIntentRevision: intentRevision, expectedIntentId: null,
+        intentId: randomUUID(), timelineId: timeline.id, baseRevision: 1, draft: null, input: request,
+      })});
+      assert.equal(prepared.status, 409);
+      const failure = await prepared.json() as {error: {code: string; details: {limit: string; actual: number; maximum: number}}};
+      assert.equal(failure.error.code, 'TIMELINE_LIMIT');
+      assert.deepEqual([failure.error.details.limit, failure.error.details.actual, failure.error.details.maximum], ['durationFrames', 18_001, 18_000]);
+      const afterLocal = await fetch(deliveryUrl + '?projectId=' + projectId, {headers});
+      const localState = await afterLocal.json() as {data: {intent: unknown; intentRevision: number}};
+      assert.deepEqual([localState.data.intent, localState.data.intentRevision], [null, intentRevision]);
+      assert.deepEqual(readRows(), before);
+      assert.deepEqual(readFiles(), filesBefore, 'render admission did not create stages, sidecars or publication intents');
+    });
+    await withHost(startPrior, options, async host => {
+      const read = await directHostRead(host, file, projectId);
+      assert.deepEqual((await read<{exports: Render[]}>('project.get', {projectId})).exports, []);
+    }, true);
+  });
+
+  await t.test('old oversized writes reopen as failed without altering either record', async () => {
+    const file = fixtureProjectFile(directories.projectsDir, 'Old oversized render');
+    const store = newStore(file, createPriorStore), {projectId} = store;
+    const inputs = [renderLimitInput(projectId, 'export'), renderLimitInput(projectId, 'preview')];
+    let accepted: LimitFixtureRender[], stored: ReturnType<typeof renderLimitRecords>;
+    try {
+      seedRenderLimitTimeline(store, limitFixtureFrames + 1);
+      accepted = inputs.map(input => writeLimitFixtureRender(store, input, writePriorRender));
+      for (const record of accepted) assert.equal(record.snapshot.timeline.durationFrames, 18_001);
+      // Keep one queued record to model an exit before the worker started
+      // and one terminal record to model a previous render failure.
+      store.put('exports', {...accepted[1]!, status: 'failed', error: {code: 'EXPORT_FAILED', message: 'Historical failure'}});
+      stored = renderLimitRecords(store.db);
+      assert.equal(stored.exports.length, 2);
+      assert.equal(stored.receipts.length, 2);
+    } finally {store.close();}
+    const readRecovered = async (host: Host) => {
+      const read = await directHostRead(host, file, projectId);
+      const {exports} = await read<{exports: Render[]}>('project.get', {projectId});
+      assert.deepEqual(exports.map(item => [item.id, item.status, item.error?.code]).sort(),
+        accepted.map(record => [record.id, 'failed', 'TIMELINE_LIMIT']).sort());
+      for (const [index, record] of accepted.entries()) {
+        const target = {projectId, exportId: record.id};
+        const disclosed = await read<Render>('export.get', {exportId: record.id});
+        assert.deepEqual([disclosed.id, disclosed.status, disclosed.error?.code, disclosed.assetId],
+          [record.id, 'failed', 'TIMELINE_LIMIT', null]);
+        assert.equal(Object.hasOwn(disclosed, 'snapshot'), false, 'the persisted oversized snapshot is never disclosed as executable');
+        await assert.rejects(read('timeline.render', inputs[index]!), {status: 409, code: 'TIMELINE_LIMIT'});
+        for (const operation of ['export.activity.get', 'export.output.get', 'export.cancel'])
+          await assert.rejects(read(operation, target), {status: 409, code: 'TIMELINE_LIMIT'});
+      }
+      assert.deepEqual(host.inspect(projectId, renderLimitRecords), stored, 'the historical exports and immutable receipts are unchanged');
+    };
+    await withHost(startPrior, options, async host => {
+      if (previousTripped)
+        await assert.rejects(host.open(file), {code: 'WORKSPACE_AUDIO_ROLE_INVALID'});
+      else await readRecovered(host);
+    }, true);
+    await withHost(startServer, options, readRecovered);
+
+    // Unreleased opacity candidates must still fail closed even when the
+    // surrounding record would otherwise be recoverable by its size alone.
+    const invalidStore = currentKernel.openProjectStore({projectFile: file, locate});
+    try {
+      const invalid = structuredClone(accepted[0]!);
+      invalid.snapshot.timeline.clips[0]!.opacityEnvelope = {profileId: 'mioon-clip-linear-opacity-v1', points: [{frame: 0, opacity: 0.5}]};
+      invalidStore.put('exports', {...invalid, id: randomUUID(), requestId: randomUUID(), status: 'failed',
+        error: {code: 'EXPORT_FAILED', message: 'Fixture with disallowed opacity evidence'}});
+    } finally {invalidStore.close();}
+    await withHost(startServer, options, async host => {
+      await assert.rejects(host.open(file), {code: 'WORKSPACE_OPACITY_INVALID'});
+    });
+  });
+  await t.test('old local delivery can be discarded or replaced after shortening the timeline', async sub => {
+    const {startServer: startWriter} = await poisonRelease.load('apps/server/src/index.ts') as {startServer: Start};
+    await retainedLocalDeliveryRoundTrip(sub, startWriter, options, root, file=>newStore(file,createPriorStore));
+  });
 }

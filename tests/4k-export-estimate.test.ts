@@ -16,7 +16,8 @@ import {openStore} from '../packages/business/src/project-file/test-store.ts';
 import {readTimelineHeaderStorage, readTimelineStorage} from '../packages/business/src/project-file/timeline-storage.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {createTimelineExportResourceServices, estimateTimelineExportRow} from '../packages/business/src/timeline-export-estimate.ts';
-import {legacyTimelineOutputIssue, assertProjectTimelineOutputLimits} from '../packages/business/src/timeline-export-format.ts';
+import {legacyTimelineOutputIssue} from '../packages/business/src/timeline-export-format.ts';
+import {assertFormat5RenderSnapshotLimits} from '../packages/business/src/timeline-format5-render-limits.ts';
 import type {TimelineRecord} from '../packages/business/src/timeline-inputs.ts';
 import {estimateVideoPicture} from '../packages/business/src/timeline-export-picture-estimate.ts';
 import {EXPORT_STAGING_DIRECTORY} from '../packages/business/src/output-artifact-storage.ts';
@@ -143,17 +144,16 @@ test('the 4K raster budget still accounts for the saved transform and available 
   assert.equal(f.probes, 0);
 });
 
-test('the frozen output gate accepts precisely 2520 pixels and 8000 kbps', async t => {
-  const {store} = await fixture(t);
+test('the frozen format-5 output gate accepts precisely 2520 pixels and 8000 kbps', () => {
   const edge = {width: 2520, height: 1080};
   const effective = {...edge, rateControl: {mode:'bitrate',targetKbps:8000}};
-  assert.doesNotThrow(() => assertProjectTimelineOutputLimits(store.db, edge, undefined, effective));
+  assert.doesNotThrow(() => assertFormat5RenderSnapshotLimits({timeline:edge,delivery:{effective}}));
   for (const [changed,details] of [
     [{...effective,width:2521},{limit:'outputEdge',actual:2521,maximum:2520}],
     [{...effective,rateControl:{mode:'bitrate',targetKbps:8001}},{limit:'bitrateKbps',actual:8001,maximum:8000}],
   ] as const) {
     assert.deepEqual(legacyTimelineOutputIssue(edge,undefined,changed),details);
-    assert.throws(() => assertProjectTimelineOutputLimits(store.db,edge,undefined,changed),
+    assert.throws(() => assertFormat5RenderSnapshotLimits({timeline:edge,delivery:{effective:changed}}),
       (error: unknown) => {
         const failure=error as {code:string;status:number;details:typeof details & {allowed:number}};
         assert.equal(failure.code,'TIMELINE_LIMIT');
