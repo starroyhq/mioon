@@ -33,8 +33,11 @@ const macOSOnlySeconds = new Map([
 ]);
 const setupSeconds = 200;
 const hardBudgetSeconds = 25 * 60;
-// Bootstrap ceiling until the initial macOS job has measured the whole lane.
-const budgetSeconds = hardBudgetSeconds;
+// First focus run (47046502248). Keep real wall time as the anchor and use
+// the Linux timing model to estimate the cost of later catalog changes.
+const firstJobSeconds = 1109;
+const firstModelSeconds = 1385;
+const budgetSeconds = Math.min(hardBudgetSeconds, Math.ceil(firstJobSeconds * 1.1));
 
 test('macOS focus groups are disjoint parts of both authoritative full suites', async () => {
   assert.equal(selected.length, new Set(selected).size, 'every file runs at most once in the macOS job');
@@ -80,7 +83,8 @@ test('the macOS focus catalog fits the full job budget', async t => {
     });
     estimated += Math.max(...durations, durations.reduce((sum, duration) => sum + duration, 0) / group.concurrency);
   }
-  t.diagnostic(`macOS focus estimate ${Math.ceil(estimated)}s; budget ${budgetSeconds}s`);
+  const projected = firstJobSeconds + Math.ceil(estimated) - firstModelSeconds;
+  t.diagnostic(`macOS focus projection ${projected}s; budget ${budgetSeconds}s`);
   assert.ok(budgetSeconds <= hardBudgetSeconds);
-  assert.ok(estimated <= budgetSeconds, `macOS focus estimate ${Math.ceil(estimated)}s exceeds ${budgetSeconds}s`);
+  assert.ok(projected <= budgetSeconds, `macOS focus projection ${projected}s exceeds ${budgetSeconds}s`);
 });
