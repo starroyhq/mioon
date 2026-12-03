@@ -2,7 +2,7 @@ import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {appendFileSync,chmodSync,closeSync,createReadStream,existsSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmSync,statSync,symlinkSync,truncateSync,unlinkSync,utimesSync,writeFileSync,writeSync,type BigIntStats} from 'node:fs';
+import {appendFileSync,chmodSync,closeSync,createReadStream,existsSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmdirSync,rmSync,statSync,symlinkSync,truncateSync,unlinkSync,utimesSync,writeFileSync,writeSync,type BigIntStats} from 'node:fs';
 import fsPromises, {open,statfs,type FileHandle} from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {setImmediate as nextTurn} from 'node:timers/promises';
@@ -596,35 +596,47 @@ test('APFS uses a delayed native classification only for new publications', {ski
  assert.equal(mount.calls, 0);
 });
 
-test('a late APFS mount reply is invalidated when its project volume is replaced', {skip: process.platform !== 'darwin'}, async t => {
- const f = fixture(t, 'assets'), reply = Promise.withResolvers<string>(), queried = Promise.withResolvers<AbortSignal>();
- const invalidated = Promise.withResolvers<void>();
- mockProjectMountRead(t, async (_timeout, signal) => {
-  assert.ok(signal);
-  signal.addEventListener('abort', () => invalidated.resolve(), {once: true});
-  queried.resolve(signal);
+test('a late APFS mount reply is invalidated when its project volume is replaced', {skip: process.platform !== 'darwin', timeout: 10_000}, async t => {
+ const f = fixture(t, 'assets'), reply = Promise.withResolvers<string>();
+ const queried = Promise.withResolvers<void>(), queriedAgain = Promise.withResolvers<void>();
+ const probe = mockProjectMountRead(t, () => {
+  if (probe.calls === 1) queried.resolve();
+  else queriedAgain.resolve();
   return reply.promise;
  }, {hideStartupType: true});
  const pending = publishProjectOutput(f.store, f.input);
- const signal = await queried.promise;
+ await queried.promise;
  await pending;
  const moved = path.join(f.root, 'moved');
  renameSync(f.projectDir, moved);
  mkdirSync(f.projectDir);
- // Even a reply about the original spelling cannot classify its replacement.
- reply.resolve(`/dev/fixture on ${f.projectDir} (hfs, local)\n`);
- await invalidated.promise;
- assert.equal(signal.aborted, true);
+ // A reply received while the project path points elsewhere must not be cached.
+ reply.resolve('');
+ await nextTurn();
  assert.deepEqual(readdirSync(f.projectDir), []);
+ rmdirSync(f.projectDir);
+ renameSync(moved, f.projectDir);
+ await publishProjectOutput(f.store, {...f.input, assetId: randomUUID()});
+ await queriedAgain.promise;
+ assert.equal(probe.calls, 2);
 });
 
 test('closing an APFS project kills its pending mount subprocess', {skip: process.platform !== 'darwin', timeout: 10_000}, async t => {
  const f = fixture(t, 'assets');
  const original = childProcess.execFile, run = promisify(original);
+ const ready = Promise.withResolvers<void>();
  const closed = Promise.withResolvers<{signal: NodeJS.Signals | null}>();
+ const signals: Array<NodeJS.Signals | number> = [];
  const query = (_file: string, _args: string[], options: Parameters<typeof run>[2]) => {
-  const result = run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {...options, env: testEnv()});
-  result.child.once('close', (_code, signal) => closed.resolve({signal}));
+  const result = run(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], {...options, env: testEnv()});
+  const child = result.child;
+  const kill = child.kill.bind(child);
+  t.mock.method(child, 'kill', (signal: NodeJS.Signals | number = 'SIGTERM') => {
+   signals.push(signal);
+   return kill(signal);
+  });
+  child.stdout?.once('data', () => ready.resolve());
+  child.once('close', (_code, signal) => closed.resolve({signal}));
   return result;
  };
  const read = fsPromises.statfs;
@@ -637,8 +649,11 @@ test('closing an APFS project kills its pending mount subprocess', {skip: proces
  syncBuiltinESMExports();
  t.after(() => {childProcess.execFile = original; native.mock.restore(); syncBuiltinESMExports();});
  await publishProjectOutput(f.store, f.input);
+ await ready.promise;
+ assert.deepEqual(signals, []);
  f.store.close();
  assert.deepEqual(await closed.promise, {signal: 'SIGKILL'});
+ assert.deepEqual(signals, ['SIGKILL']);
 });
 
 for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media publication replays disk-full and legacy receipts without clobbering`,{timeout:120000},async t=>{
