@@ -258,8 +258,10 @@ export function useSpeedProcessing(options: {
   const shouldPoll = Boolean(active && speedEnabled && projectId && online && authenticated && clipTriggerKey);
   const pollScope = useMemo(() => shouldPoll ? {} : null,
     [shouldPoll, projectId, clipTriggerKey, timeline?.revision, scopeKey]);
-  const [snapshot, setSnapshot] = useState<{scope: object; items: readonly SpeedProcessingItem[]} | null>(null);
-  const items = snapshot?.items ?? EMPTY_ITEMS;
+  const [snapshot, setSnapshot] = useState<{
+    scope: object; projectId: string; scopeKey: string; items: readonly SpeedProcessingItem[];
+  } | null>(null);
+  const items = snapshot?.projectId === projectId && snapshot.scopeKey === scopeKey ? snapshot.items : EMPTY_ITEMS;
   const [pollState, setPollState] = useState<SpeedProcessingPollState>('idle');
   const [busyTaskIds, setBusyTaskIds] = useState<ReadonlySet<string>>(() => new Set());
   const pollerRef = useRef<SpeedProcessingController | null>(null);
@@ -279,7 +281,7 @@ export function useSpeedProcessing(options: {
     const poller = createSpeedProcessingPoller({
       projectId,
       list: signal => rpcRef.current('timeline.processing.list', {projectId}, {signal}),
-      onItems: next => setSnapshot({scope: pollScope, items: next}),
+      onItems: next => setSnapshot({scope: pollScope, projectId, scopeKey, items: next}),
       onStateChange: nextState => setPollState(nextState),
     });
     pollerRef.current = poller;
@@ -288,7 +290,7 @@ export function useSpeedProcessing(options: {
       poller.dispose();
       if (pollerRef.current === poller) pollerRef.current = null;
     };
-  }, [pollScope, projectId]);
+  }, [pollScope, projectId, scopeKey]);
 
   const retry = useCallback(async (taskId: string): Promise<void> => {
     if (!projectId || !speedEnabled) return;
@@ -332,7 +334,7 @@ export function useSpeedProcessing(options: {
     pollerRef.current?.refresh();
   }, []);
 
-  // A previous list can still populate the task center during a refresh, but
+  // This project's previous list can populate the task center during a refresh, but
   // it cannot attest that the current timeline's optical result is ready.
   const previewItems = snapshot?.scope === pollScope ? items : EMPTY_ITEMS;
   return {items, previewItems, busyTaskIds, pollState, retry, cancel, refresh};

@@ -229,6 +229,50 @@ test('speed preview ignores ready processing rows from a previous timeline revis
   assert.deepEqual(render(2).previewItems, [next]);
 });
 
+test('processing rows and actions stay with their project through cancellation, retry and reopen', async t => {
+  const h = createHarness('speed-ui/use-speed-processing.ts', 'useSpeedProcessing');
+  t.after(() => h.unmount());
+  const projectA = renderProjectId, projectB = firstRenderAssetId, clipId = secondRenderAssetId;
+  const taskId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const running = {taskId, clipId, kind: 'optical', status: 'running'};
+  const cancelled = {...running, status: 'failed', reason: 'PROCESSING_FAILED'};
+  const queued = {...running, status: 'queued'};
+  const calls: {operation: string; input: {projectId: string; taskId?: string; requestId?: string}}[] = [];
+  let current: unknown = running;
+  const rpc = async (operation: string, input: typeof calls[number]['input']) => {
+    calls.push({operation, input});
+    if (operation === 'timeline.processing.cancel') {current = cancelled; return {status: 'failed'};}
+    if (operation === 'timeline.processing.retry') {current = queued; return {taskId};}
+    return {items: input.projectId === projectA ? [current] : []};
+  };
+  const clip = {id: clipId, timing: {profile: 'timeline-speed-v1', view: {direction: 'forward'},
+    basis: {speed: {kind: 'constant'}}, interpolation: 'optical'}};
+  const timeline = {capabilities: {speed: true}, clips: [clip], revision: 1};
+  const render = (projectId: string | null, passive = true) =>
+    h.render({projectId, online: true, authenticated: true, timeline, rpc}, {passive}) as unknown as UseSpeedProcessingResult;
+  render(projectA);
+  await Promise.resolve();
+  const first = render(projectA);
+  assert.deepEqual(first.items, [running]);
+  await first.cancel(taskId);
+  assert.deepEqual(render(projectA).items, [cancelled]);
+  await render(projectA).retry(taskId);
+  assert.deepEqual(render(projectA).items, [queued]);
+  assert.deepEqual(calls.filter(({operation}) => operation !== 'timeline.processing.list').map(({operation, input}) =>
+    [operation, input.projectId, input.taskId, Boolean(input.requestId)]), [
+    ['timeline.processing.cancel', projectA, taskId, false], ['timeline.processing.retry', projectA, taskId, true],
+  ]);
+  assert.deepEqual(render(projectB, false).items, [], 'no old rows during the first render of the new project');
+  h.flushPassive();
+  await Promise.resolve();
+  assert.deepEqual(render(projectB).items, []);
+  assert.deepEqual(render(null).items, []);
+  current = cancelled;
+  render(projectA);
+  await Promise.resolve();
+  assert.deepEqual(render(projectA).items, [cancelled], 'a reopened project displays the recovered ID from history');
+});
+
 test('speed preview holds the off proxy through the optical lookup and fences the saved revision', async t => {
   const h = createHarness('speed-preview/use-speed-preview-media.ts', 'useSpeedPreviewMedia');
   t.after(() => h.unmount());
