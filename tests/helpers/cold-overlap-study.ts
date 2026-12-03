@@ -29,7 +29,7 @@ export function event(label: string, started: number, before: ReturnType<typeof 
   const finished = performance.now();
   const after = sampleOverlap();
   const delta = Object.fromEntries(Object.keys(before).map(key => [key, after[key as keyof typeof after] - before[key as keyof typeof before]]));
-  events.push({label, start: started, elapsedMs: finished - started, ...delta, ...extra});
+  events.push({label, pid: process.pid, epochMs: performance.timeOrigin + started, start: started, elapsedMs: finished - started, ...delta, ...extra});
 }
 
 export function flushFixture(root: string): void {

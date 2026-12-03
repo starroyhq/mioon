@@ -22,8 +22,10 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - name: Interleave the open variants on the same runner
-        run: python3 .github/diagnostics/cold-overlap.py "$RUNNER_TEMP/cold-overlap-study"
+      - name: Install system call tracer if absent
+        run: command -v strace || (sudo apt-get update && sudo apt-get install -y --no-install-recommends strace)
+      - name: Interleave disk and memory-backed opens on the same runner
+        run: python3 .github/diagnostics/cold-overlap-syscalls.py "$RUNNER_TEMP/cold-overlap-study"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
