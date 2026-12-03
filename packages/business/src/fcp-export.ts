@@ -23,7 +23,8 @@ import {createPreparedMediaFileFence} from './prepared-media-file.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {isFormat5Project} from './sequence-edit.ts';
-import {captureFcpCompanion, clearFcpPackage, createFcpCleanupJournals, hasFcpCompanion} from './fcp-export-cleanup.ts';
+import {clearFcpPackage, createFcpCleanupJournals} from './fcp-export-cleanup.ts';
+import {captureAppleDouble, hasAppleDouble} from './apple-double.ts';
 
 type Row = FcpExportTask & Pick<FcpExportGetOutput, 'result' | 'error'> & {cleanupPending?: true};
 type Destination = {directory: FileIdentity; expires: number};
@@ -71,7 +72,7 @@ function assertDirectory(expected: FileIdentity): void {
 function ensureProjectDestination(projectRoot: FileIdentity): FileIdentity {
   assertDirectory(projectRoot);
   const directory = path.join(projectRoot.path, '导出');
-  if (!lstatSync(directory, {throwIfNoEntry: false}) && hasFcpCompanion(directory)) throw failed('NOT_WRITABLE');
+  if (!lstatSync(directory, {throwIfNoEntry: false}) && hasAppleDouble(directory)) throw failed('NOT_WRITABLE');
   try {mkdirSync(directory, {mode: 0o755});} catch (error) {if (errno(error) !== 'EEXIST') throw error;}
   assertDirectory(projectRoot);
   return inspect(directory, 'directory');
@@ -81,12 +82,12 @@ function reserveBundle(parent: FileIdentity, title: string): {allocation: Alloca
   for (let suffix = 1; suffix <= 10_000; suffix++) {
     assertDirectory(parent);
     const bundle = path.join(parent.path, title + (suffix === 1 ? '' : ' ' + suffix) + '.fcpxmld');
-    if (hasFcpCompanion(bundle)) continue;
+    if (hasAppleDouble(bundle)) continue;
     try {mkdirSync(bundle, {mode: 0o700});} catch (error) {
       if (errno(error) === 'EEXIST') continue;
       throw error;
     }
-    return {allocation: {parent, bundle: inspect(bundle, 'directory')}, companion: captureFcpCompanion(bundle)};
+    return {allocation: {parent, bundle: inspect(bundle, 'directory')}, companion: captureAppleDouble(bundle)};
   }
   throw failed('NOT_WRITABLE');
 }
@@ -118,9 +119,9 @@ type FcpExportBoundary = 'allocated' | 'media-chunk' | 'missing.md' | 'manifest.
 const checkpointBytes = 16 * 1024 * 1024;
 
 function openFcpOutput(file: string, relative: string, prove: (proof: FcpFileProof) => void, source?: FcpCopySourceProof) {
-  if (hasFcpCompanion(file)) throw failed('NOT_WRITABLE');
+  if (hasAppleDouble(file)) throw failed('NOT_WRITABLE');
   const fd = openSync(file, 'wx', 0o644);
-  const companion = captureFcpCompanion(file);
+  const companion = captureAppleDouble(file);
   const hash = createHash('sha256');
   let size = 0;
   let recorded = -1;
@@ -340,11 +341,11 @@ export function createFcpExportServices(store: ProjectStore, options: {
       if (copyMedia) {
         bundleFence();
         const media = path.join(bundle.path, 'Media');
-        if (hasFcpCompanion(media)) throw failed('NOT_WRITABLE');
+        if (hasAppleDouble(media)) throw failed('NOT_WRITABLE');
         mkdirSync(media, {mode: 0o755});
         const destination = inspect(media, 'directory');
         tracking.media = destination;
-        tracking.mediaCompanion = captureFcpCompanion(media);
+        tracking.mediaCompanion = captureAppleDouble(media);
         journals.write(tracking);
         let lastProgress = Date.now();
         for (const copy of plan.copies) {
