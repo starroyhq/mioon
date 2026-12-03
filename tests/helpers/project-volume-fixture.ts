@@ -68,7 +68,17 @@ export async function mountProjectVolumeFixture(t:TestContext,format:'exFAT'|'FA
  if(attach.status!==0){unavailable(`${format} image mount unavailable (hdiutil ${attach.error?.message??attach.signal??attach.status})`);return;}
  if(!mounted()){unavailable(`hdiutil did not mount the ${format} image at the test mountpoint`);return;}
  if(required) diagnoseVolumeIdentity(t,format,mount);
- return {root,mount};
+ return {root,mount,
+  detach() {
+   assert.equal(hdiutil('detach',mount).status,0,'detach the test volume');
+   assert.equal(mounted(),false,'the original volume is offline');
+  },
+  async reattach() {
+   await mkdir(mount,{recursive:true});
+   assert.equal(hdiutil('attach','-nobrowse','-noautoopen','-mountpoint',mount,image).status,0,'reattach the original test volume');
+   assert.equal(mounted(),true);
+  },
+ };
 }
 
 export async function projectWriteVolumeFixture(t: TestContext, format: 'APFS'|'exFAT'|'FAT32') {
