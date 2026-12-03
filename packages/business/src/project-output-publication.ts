@@ -36,6 +36,8 @@ export interface ProjectOutputOptions {
   readonly beforeEffect?: () => void;
   /** Optional worker fence for steady-state byte I/O. Boundaries always use beforeEffect. */
   readonly beforeChunk?: () => void;
+  /** Trusted export guard. Receives the exact remaining private copy bytes. */
+  readonly beforeCopyBytes?: (remaining: number, written: number) => void;
   /** The video worker is resuming a sealed result after an explicit job.reconcile. */
   readonly retryGenerationNames?: boolean;
 }
@@ -57,6 +59,7 @@ const ordinaryOutputMode = 0o666;
 const privateOutputDirectory = '.mioon-export-staging';
 export interface ProjectOutputPublicationTestHooks {
   readonly forceCopy?: boolean;
+  readonly copyChunkBytes?: number;
   readonly fault?: (point: 'after_ordinary_choice' | 'after_intent' | 'after_target_create' | 'after_target_identity' | 'after_copy_chunk' | 'after_final' | 'after_visible_create' | 'after_install' | 'after_registered',
     proof: ProjectOutputPublicationProof, workingFile?: string) => void;
 }
@@ -65,6 +68,8 @@ const ownerFailures=new WeakSet<object>();
 /** In-process fault injection only; never selected by an operation or env. */
 export function setProjectOutputPublicationTestHooks(store: ProjectStore, hooks: ProjectOutputPublicationTestHooks): () => void {
   if (!isProjectStore(store)) throw new TypeError('An exact test project owner is required');
+  if (hooks.copyChunkBytes !== undefined && (!Number.isSafeInteger(hooks.copyChunkBytes) || hooks.copyChunkBytes < 1))
+    throw new RangeError('Invalid publication test chunk size');
   testHooks.set(store, hooks); return () => {if (testHooks.get(store) === hooks) testHooks.delete(store);};
 }
 function invalid(): never {throw new AppError('INVALID_MEDIA', '本地产物或发布回执无法验证', 409);}
@@ -485,7 +490,7 @@ function saveFinalStats(receipt: Receipt, info: BigIntStats): void {
 /** Copy a stage once into its exclusive target. A source ctime change calls
  * for a fresh hash of the entire source, without rewriting the target. */
 async function copyVerifiedStage(stage: string, stageInfo: BigIntStats, targetFile: string, target: FileHandle,
-  targetIdentity: OutputFileIdentity, expected: ExpectedOutputBytes, check: CheckOutput, afterChunk: () => void, chunkBytes = defaultChunkBytes): Promise<void> {
+  targetIdentity: OutputFileIdentity, expected: ExpectedOutputBytes, check: CheckOutput, afterChunk: () => void, chunkBytes = defaultChunkBytes, beforeCopyBytes?: ProjectOutputOptions['beforeCopyBytes']): Promise<void> {
   const pinned = pinnedFile(expected, stageInfo);
   let ctimeChanged = false;
   const observeSource = (info: BigIntStats): void => {
@@ -512,12 +517,14 @@ async function copyVerifiedStage(stage: string, stageInfo: BigIntStats, targetFi
       let written = 0;
       while (written < bytesRead) {
         ioFence('chunk');
+        beforeCopyBytes?.(expected.sizeBytes - offset - written, offset + written);
         const {bytesWritten} = await target.write(buffer, written, bytesRead - written, offset + written);
         ioFence('chunk');
         if (!bytesWritten) throw new BytesMismatch('copy-target', 'size');
         written += bytesWritten;
       }
       offset += bytesRead;
+      beforeCopyBytes?.(expected.sizeBytes - offset, offset);
       afterChunk();
     }
     observeSource(await source.stat({bigint: true}));
@@ -528,6 +535,7 @@ async function copyVerifiedStage(stage: string, stageInfo: BigIntStats, targetFi
     const targetFacts = {...expected, identity: targetIdentity};
     assertFileFacts(await target.stat({bigint: true}), targetFacts, 'copy-target');
     ioFence();
+    beforeCopyBytes?.(0, expected.sizeBytes);
     await target.sync();
     ioFence();
     assertFileFacts(await target.stat({bigint: true}), targetFacts, 'copy-target');
@@ -981,10 +989,11 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
   }
   const fault = (point: Parameters<NonNullable<ProjectOutputPublicationTestHooks['fault']>>[0]): void =>
     testHooks.get(store)?.fault?.(point, proof, workingFile);
-  const chunkBytes = bytePassChunkSize(options, proof.sizeBytes);
+  const chunkBytes = Math.min(bytePassChunkSize(options, proof.sizeBytes), testHooks.get(store)?.copyChunkBytes ?? Infinity);
   let candidateIdentity: OutputFileIdentity | undefined, installed = false;
   try {
     check();
+    options.beforeCopyBytes?.(proof.sizeBytes, 0);
     const outputMode = proof.targetKind === 'assets' ? 0o644 : ordinaryOutputMode;
     const target = await open(workingFile, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, outputMode)
       .catch(error => {
@@ -1012,7 +1021,7 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
       if (privateMedia) receipt.privateCopy = true;
       writeReceipt(store, receipt, options);
       fault('after_target_identity'); check();
-      await copyVerifiedStage(stage, stageInfo, workingFile, target, candidateIdentity, proof, check, () => fault('after_copy_chunk'), chunkBytes);
+      await copyVerifiedStage(stage, stageInfo, workingFile, target, candidateIdentity, proof, check, () => fault('after_copy_chunk'), chunkBytes, options.beforeCopyBytes);
     } finally {await target.close();}
     const identity = candidateIdentity;
     const verify = (mtimeNs?: bigint) => verifyStableFile(workingFile, {...proof, identity, mtimeNs}, check, 'final-hash', async verification => {
@@ -1086,6 +1095,7 @@ async function copyAndInstallOutput(store: ProjectStore, receipt: Receipt, stage
         if (durable.nlink !== 1n) throw new BytesMismatch('registration', 'identity');
       };
       try {
+        options.beforeCopyBytes?.(0, proof.sizeBytes);
         if (register) store.tx(install); else install();
         return published;
       } catch (error) {

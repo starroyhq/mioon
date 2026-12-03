@@ -32,6 +32,8 @@ export interface MediaStreamingRunOptions extends MediaRunOptions {
 export interface MediaStreamingRunResult { stdoutBytes: number }
 
 const mediaError = (code: string, message: string): MediaRuntimeError => Object.assign(new Error(message), { code });
+const diskWriteFailures = new WeakSet<Error>();
+export const mediaDiskWriteFailure = (error: Error): boolean => diskWriteFailures.has(error);
 const isInterrupted = (error: unknown): boolean => typeof error === 'object' && error !== null && 'code' in error && error.code === 'MEDIA_CANCELLED';
 const isTerminationUnconfirmed = (error: unknown): error is MediaRuntimeError => typeof error === 'object' && error !== null && 'terminationUnconfirmed' in error;
 /** A tool failure may be caused by a concurrently changed source. Invocation
@@ -184,7 +186,13 @@ function runMedia(command: string, args: readonly string[], { timeout, signal, o
     });
     activeChild.once('close', (code: number | null) => {
       if (!failure && mediaInterrupted(activeChild)) failure = { error: interruptedMediaError() };
-      if (!failure && code !== 0) failure = { error: mediaError('MEDIA_EXIT_FAILED', 'Local media tool failed.') };
+      if (!failure && code !== 0) {
+        const error = mediaError('MEDIA_EXIT_FAILED', 'Local media tool failed.');
+        // Keep only a write-side errno signal, never child text or input paths.
+        if (command === 'ffmpeg' && /^(?:[^\r\n]*\] )?(?:av_interleaved_write_frame\(\):|Error (?:writing (?:header|trailer|packet)|muxing a packet):) (?:No space left on device|Disk quota exceeded)\s*$/im
+          .test(stderrTail.toString('utf8'))) diskWriteFailures.add(error);
+        failure = {error};
+      }
       finish();
     });
     timer = setTimeout(() => stop(mediaError('MEDIA_TIMEOUT', 'Local media tool timed out.')), timeout);

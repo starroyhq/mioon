@@ -1,8 +1,7 @@
-import {lstatSync, realpathSync, statfsSync} from 'node:fs';
-import {join} from 'node:path';
+import {TIMELINE_EXPORT_FLOAT_PROFILE_ID} from '../../contracts/src/timeline-export-float.ts';
+import {readTimelineExportVolumes} from './export-volume-space.ts';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {OUTPUT_ARTIFACT_MAX_BYTES} from '../../contracts/src/output-artifact.ts';
-import {PROJECT_OUTPUT_FOLDERS} from '../../contracts/src/project-output-publication.ts';
 import {
   TIMELINE_EXPORT_4K_MAX_FPS, TIMELINE_EXPORT_RESOLUTIONS,TIMELINE_LEGACY_EXPORT_RESOLUTIONS,
   timelineExport4KFrameRateSupported, timelineOutputPreset,
@@ -18,7 +17,6 @@ import type {
 import {timelineExportRangeFields} from '../../contracts/src/timeline-export-range.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {readTimelineHeaderStorage, readTimelineStorage} from './project-file/timeline-storage.ts';
-import {outputFileIdentity, sameOutputIdentity, verifyProjectOutputStore} from './project-output-owner.ts';
 import {encoderMemoryAllows, encoderResidentBytesForOutput} from './media-encoder-pool.ts';
 import {timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import type {TimelineRecord} from './timeline-inputs.ts';
@@ -27,7 +25,6 @@ import type {TimelineExportRange} from '../../contracts/src/timeline-export-rang
 import {assertProjectStore} from './store-runtime.ts';
 import {readOwnedTimelineAsset} from './timeline-sources.ts';
 import {estimateVideoPicture} from './timeline-export-picture-estimate.ts';
-import {EXPORT_STAGING_DIRECTORY} from './output-artifact-storage.ts';
 import {projectSupports4kExport} from './timeline-export-format.ts';
 
 interface ExportBasis {
@@ -86,44 +83,6 @@ interface StagingSpace {
 }
 const unknownStagingSpace: StagingSpace = {stagingBytes: null, sameVolume: false};
 
-function volumeSpace(root: string, name: string): {device: bigint; bytes: number | null} {
-  const unavailable = () => new AppError('PROJECT_UNAVAILABLE', '导出位置已改变，请重新打开项目', 409);
-  const check = (file: string) => {
-    const stat = lstatSync(file, {bigint: true, throwIfNoEntry: false});
-    if (stat && (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(file) !== file)) throw unavailable();
-    return stat;
-  };
-  const directory = join(root, name), base = check(root), before = check(directory);
-  if (!base) throw unavailable();
-  let bytes: number | null = null;
-  try {
-    const info = statfsSync(before ? directory : root, {bigint: true});
-    const free = info.bavail * info.bsize;
-    if (free >= 0n) bytes = Number(free > BigInt(Number.MAX_SAFE_INTEGER) ? BigInt(Number.MAX_SAFE_INTEGER) : free);
-  } catch (error) {
-    if (!['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(String((error as NodeJS.ErrnoException)?.code))) throw unavailable();
-  }
-  const after = check(directory), baseAfter = check(root);
-  const same = (a: typeof before, b: typeof before) => a && b
-    ? sameOutputIdentity(outputFileIdentity(a), outputFileIdentity(b)) : a === b;
-  if (!same(before, after) || !same(base, baseAfter)) throw unavailable();
-  return {device: (before ?? base).dev, bytes};
-}
-
-function exportVolumeSpace(store: ProjectStore) {
-  const unavailable = () => new AppError('PROJECT_UNAVAILABLE', '导出位置已改变，请重新打开项目', 409);
-  try {
-    const owner = verifyProjectOutputStore(store);
-    const output = volumeSpace(store.projectDir, PROJECT_OUTPUT_FOLDERS.exports);
-    const staging = volumeSpace(store.tempDir, EXPORT_STAGING_DIRECTORY);
-    if (!sameOutputIdentity(owner, verifyProjectOutputStore(store))) throw unavailable();
-    return {targetBytes: output.bytes, stagingBytes: staging.bytes, sameVolume: output.device === staging.device};
-  } catch (error) {
-    if (error instanceof AppError) throw error;
-    throw unavailable();
-  }
-}
-
 export function timelineExportFrameRateIssue(fps: number, settings: unknown): TimelineExportResourceRejection | null {
   if ((settings as TimelineExportSettings | undefined)?.resolution !== 'short_2160' || timelineExport4KFrameRateSupported(fps))
     return null;
@@ -141,10 +100,14 @@ const CRF23_BITS_PER_PIXEL_FRAME = 0.04;
 // Measured on SDR 4K with the software compositor and x264 veryfast.
 const RENDER_PIXELS_PER_SECOND = 150_000_000;
 const MP4_OVERHEAD = 1.01;
-// Minimum actual / forecast in the retained samples: 0.922 fully
-// covered, 0.780 fitted, and 0.329 when using the uncorrected full-raster
-// model on letterboxed content. Reserve further margin per picture class.
-const CRF_LOW_FRACTION = {full: 0.90, fitted: 0.75, fallback: 0.30} as const;
+export function timelineExportPcmBytes(frames: number, fps: number, profileId: unknown): number {
+  return Math.floor(frames * 48_000 / fps) * 2 * (profileId === TIMELINE_EXPORT_FLOAT_PROFILE_ID ? 4 : 2);
+}
+
+export function minimumTimelineExportSpace(frames: number): number {
+  // Any nonempty finalized MP4 has at least a single eight-byte box header.
+  return frames > 0 ? 8 : 0;
+}
 
 function exportStorageNeeds(outputBytes: number, pcmBytes: number, sameVolume: boolean) {
   // Segments retain H.264 + PCM until concat completes. The temporary MP4
@@ -185,14 +148,13 @@ export function estimateTimelineExportRow(timeline: ExportBasis, settings: Timel
     });
   }
   const crf = rateControl.mode === 'crf';
-  const lowerBoundBytes = crf ? Math.floor(estimatedBytes * CRF_LOW_FRACTION[picture.kind]) : estimatedBytes;
-  if (lowerBoundBytes > OUTPUT_ARTIFACT_MAX_BYTES) issues.push({
-    code: 'EXPORT_OUTPUT_TOO_LARGE', severity: 'error', message: '预计成品将超过单个文件 8 GiB 的上限',
-    details: {estimatedBytes, maxBytes: OUTPUT_ARTIFACT_MAX_BYTES},
-  });
-  const pcmBytes = Math.ceil(duration * effective.audioSampleRate * effective.audioChannels *
-    (settings.profileId === 'mp4_h264_float_checked_v2' ? 4 : 2));
-  const lowerNeeds = exportStorageNeeds(lowerBoundBytes, pcmBytes, staging.sameVolume);
+  const pcmBytes = timelineExportPcmBytes(frames, timeline.fps, effective.profileId);
+  const lowerBoundBytes = minimumTimelineExportSpace(frames);
+  // The MOV segments and temporary MP4 coexist during muxing. Publication
+  // later needs a full second MP4, after segment/auxiliary cleanup.
+  const lowerNeeds = staging.sameVolume
+    ? [{location: 'shared', bytes: Math.max(pcmBytes + lowerBoundBytes, 2 * lowerBoundBytes)}] as const
+    : [{location: 'output', bytes: lowerBoundBytes}, {location: 'staging', bytes: pcmBytes + lowerBoundBytes}] as const;
   const estimatedNeeds = exportStorageNeeds(estimatedBytes, pcmBytes, staging.sameVolume);
   const sharedBytes = availableBytes === null ? staging.stagingBytes : staging.stagingBytes === null
     ? availableBytes : Math.min(availableBytes, staging.stagingBytes);
@@ -230,7 +192,10 @@ export function createTimelineExportResourceServices(store: ProjectStore, {
   availableBytes, stagingSpace, memoryAllows = encoderMemoryAllows,
 }: TimelineExportResourceOptions = {}) {
   const readSpace = () => {
-    if (!availableBytes && !stagingSpace) return exportVolumeSpace(store);
+    if (!availableBytes && !stagingSpace) {
+      const {output, staging} = readTimelineExportVolumes(store);
+      return {targetBytes: output.bytes, stagingBytes: staging.bytes, sameVolume: output.device === staging.device};
+    }
     const targetBytes = availableBytes?.(store) ?? null;
     return {targetBytes, ...(stagingSpace?.(store) ?? unknownStagingSpace)};
   };

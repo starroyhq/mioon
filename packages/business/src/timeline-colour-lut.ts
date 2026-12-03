@@ -1,3 +1,4 @@
+import type {TrackExportStageFile} from './export-disk-guard.ts';
 import {isProjectDatabase as isProjectLayout} from './project-file/held-files.ts';
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
@@ -74,7 +75,7 @@ export const TIMELINE_COLOUR_OUTPUT_FILTER='format=gbrpf32le,zscale=matrixin=gbr
 export const TIMELINE_COLOUR_OUTPUT_ARGS=Object.freeze(['-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709','-color_range','tv']);
 
 type StagingRuntime=Parameters<typeof createTimelineFloatStaging>[2];
-interface StageOptions {signal?:AbortSignal;beforeEffect?:()=>void;readLut?:ColourLutReader}
+interface StageOptions {signal?:AbortSignal;beforeEffect?:()=>void;readLut?:ColourLutReader;trackStageFile?:TrackExportStageFile}
 /** Separate owned flat set avoids weakening historical segment staging caps.
  * It is kept alive until the renderer has joined every exact media child.
  */

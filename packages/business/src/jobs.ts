@@ -1,3 +1,8 @@
+import {writeExportDiskFailureDetails} from './export-disk-failure-details.ts';
+import type {ExportDiskFailureDetails} from '../../contracts/src/timeline-export-disk-error.ts';
+import {minimumTimelineExportSpace} from './timeline-export-estimate.ts';
+import {createExportDiskGuard, ExportDiskFailure} from './export-disk-guard.ts';
+import type {ExportDiskGuardOptions} from './export-disk-guard.ts';
 import {translate} from '../../i18n/src/index.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
@@ -89,9 +94,11 @@ const isThenable=(value: unknown): value is PromiseLike<unknown>=>value!==null&&
 const isKnownAgentTaskBlock=(error: unknown): boolean=>isAgentTaskEffectBlocked(error)&&['AGENT_TASK_PAUSED','AGENT_TASK_STOPPED','AGENT_TASK_CONSENT_REQUIRED','AGENT_TASK_TARGET_CHANGED','AGENT_TASK_TARGET_CLAIMED','AGENT_TASK_APPROVAL_REQUIRED'].includes(stringValue(property(error,'code'))??'');
 
 export function startWorker(inputStore: ServiceStore,services: Services,providers: ReadonlyMap<string,Provider>,{
- signal:ownerSignal,subscribeVideoStorageAvailable,subscribeVideoConnectionChanges,
+ signal:ownerSignal,subscribeVideoStorageAvailable,subscribeVideoConnectionChanges,exportDisk,
 }: {
  signal?: AbortSignal;
+ /** Host-side fault injection; never supplied by a project or caller. */
+ exportDisk?: ExportDiskGuardOptions;
  subscribeVideoStorageAvailable?:(listener:()=>void)=>()=>void;
  subscribeVideoConnectionChanges?:(listener:(connectionIds:readonly string[])=>void)=>()=>void;
 }={}): Worker {
@@ -584,6 +591,8 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const writerOwner=registeredProjectStore(root),outputOwner:ProjectOutputOwner={kind:'export',id:e.id,requestId:typeof e.requestId==='string'?e.requestId:e.id,inputHash:outputArtifactDigest(exportOutputArtifactIdentity(e))};
   // Fresh non-overwriting publication also preserves a prior successful output.
   const relativePath=`media/export-${e.id}-${randomUUID()}.mp4`,file=path.join(root,relativePath);let part=file+'.part.mp4',artifact:OutputArtifact|null=null,artifactComplete=false,resumedArtifact=false;
+  const disk=writerOwner&&e.mode==='timeline'?createExportDiskGuard(writerOwner,signal,exportDisk):undefined;
+  const renderSignal=disk?.renderSignal??signal;
   const colourExport=Boolean(e.snapshot&&isRecord(e.snapshot)&&Object.hasOwn(e.snapshot,'colourPlan'));
   const readLut=colourExport?createTimelineColourLutReader(store.db,e.projectId):undefined;
   const agentBound=!!agentTaskJobBinding(store.db,'export',e.id);
@@ -591,6 +600,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   let preparedAssets: Map<string, unknown>|undefined,linkedOutput=false,publicationAccepted=false,discardCompleted=false,
    outputIdentity: {dev: number; ino: number; isFile(): boolean; nlink: number}|undefined,outputHandle: Awaited<ReturnType<typeof open>>|undefined,claimLive=true,validateSources: (()=>void)|undefined,
    floatMeasurement: ReturnType<typeof ownedFloatTimelineMeasurement>|undefined,terminationUnconfirmed=false,renderStarted=false,blockedGate=false;
+  let pendingDiskDetails: {row: Record<string, unknown>; details: ExportDiskFailureDetails} | undefined;
   const beforeStart=():void=>{if(agentBound&&!renderStarted){try{assertAgentTaskJobEffect(store.db,'export',e.id);}catch(error){if(isAgentTaskEffectBlocked(error))blockedGate=true;throw error;}renderStarted=true;}};
   const checkRunning=(): void=>{
    if(agentBound&&!renderStarted){
@@ -648,22 +658,28 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
+   if(disk){
+    disk.bindStage(part,minimumTimelineExportSpace(1),artifact?.info.sizeBytes);
+    if(!artifact){await disk.start();beforeEffect();}
+   }
    if(writerOwner&&artifact)await reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId,{signal});
    if(!artifact){
    outputHandle=await open(part,'wx',writerOwner?0o600:0o666);outputIdentity=await outputHandle.stat();beforeEffect?.();
    if(e.mode==='timeline') {
+    const usage=outputHandle&&disk?.trackStageFile(outputHandle.fd);
     if(!isTimelineExportSnapshot(e.snapshot,{purpose:e.purpose}))throw Object.assign(Error('Invalid timeline export delivery profile'),{code:'INVALID_TIMELINE_SNAPSHOT'});
-    const assets=await prepareTimelineInputs(e.snapshot as never,{root,projectId:e.projectId,signal,
-     beforeEffect,readLut:readLut as never,readAsset:(id: string)=>{beforeEffect?.();return readOwnedTimelineAsset(store.db,e.projectId,id) as never;},validateLinks:(timeline: unknown)=>{beforeEffect?.();return validateFrozenTimelineSourceGraph(store.db,e.projectId,timeline as never);}});checkpoint(signal);
+    const assets=await prepareTimelineInputs(e.snapshot as never,{root,projectId:e.projectId,signal:renderSignal,
+     beforeEffect,readLut:readLut as never,readAsset:(id: string)=>{beforeEffect?.();return readOwnedTimelineAsset(store.db,e.projectId,id) as never;},validateLinks:(timeline: unknown)=>{beforeEffect?.();return validateFrozenTimelineSourceGraph(store.db,e.projectId,timeline as never);}});checkpoint(renderSignal);
     if(currentOwnedExport(e)?.status!=='running')return;
     preparedAssets=assets as unknown as Map<string, unknown>;
     validateSources=()=>validatePreparedTimelineSources(store.db,e.projectId,e.snapshot as never,preparedAssets as never,{root});
     exportStage(store,e.id,'encoding');
     const rendered=await renderTimeline(e.snapshot as never,assets as never,part,{
-     signal,beforeEffect,...(agentBound?{beforeStart}:{}),readLut:readLut as never,
+     signal:renderSignal,diskGuard:disk,beforeEffect,...(agentBound?{beforeStart}:{}),readLut:readLut as never,
      onSegmentProgress:(completed,total)=>exportEncodingProgress(store,e.id,completed,total),
      ...(customExport(e)?{beforeEncode:()=>{if(currentOwnedExport(e)?.status!=='running')throw Object.assign(Error('The frozen export changed during local capability checking.'),{code:'INVALID_TIMELINE_SNAPSHOT'});checkCustomSources();}}:{}),
     });checkpoint(signal);
+    usage?.complete();
     if(floatExport)floatMeasurement=ownedFloatTimelineMeasurement(rendered);
    } else {
     // Every native await retains source ownership, including storyboard output
@@ -699,6 +715,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Rendering is finished. The remaining streams only read the stage or
    // destination. Full checks still run at the boundaries of each byte pass,
    // before publishing receipts and during the registration transaction.
+   disk?.enter('publishing');
    const outputFence=writerOwner?finalOutputFence():undefined;
    outputFence?.beforeEffect();
    const info=artifact?.info??await fileInfo(part,{signal,beforeEffect:outputFence?.beforeChunk??beforeEffect});checkpoint(signal);
@@ -730,7 +747,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const audioCheck=floatExport?restoredArtifactAudioCheck(artifact,e):undefined;
     const displayName=e.mode==='timeline'&&e.purpose!=='export'?undefined
      :stringValue(property(e.snapshot,'deliveryName'))??stringValue(property(get('projects',e.projectId),'name'))??'';
-    const publicationOptions={signal,beforeEffect,...outputFence};
+    const publicationOptions={signal,beforeEffect,...outputFence,beforeCopyBytes:disk?.beforeCopy};
     const completed=artifact;
     const published=await publishProjectOutput(writerOwner,{owner:outputOwner,assetId:completed.assetId,publicationId:completed.publicationId,targetKind:'exports',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes,...(displayName===undefined?{}:{displayName})},publicationOptions,published=>{
      beforeEffect();if(!resumedArtifact)checkCustomSources();
@@ -755,11 +772,13 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const a: Record<string, unknown>&{url: string}={id:randomUUID(),projectId:e.projectId,name:exportAssetName(store.db,e,outputGeometry),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'export',id:e.id}}:{relativePath}),provenance:'export',createdAt:now(),url:''};a.url=`/media/${String(a.id)}`;put('assets',a);put('exports',{...e,status:'succeeded',assetId:a.id,url:a.url,error:null,...(floatExport&&floatMeasurement?{audioCheck:bindFloatTimelineMeasurement(e as never,floatMeasurement,now(),{assetId:String(a.id),sha256:info.sha256})}:{}),updatedAt:now()});});
    publicationAccepted=true;
   } catch(error) {
-   terminationUnconfirmed=Boolean(property(error,'terminationUnconfirmed')||hasUnconfirmedMediaProcesses({signal}));
+   terminationUnconfirmed=Boolean(property(error,'terminationUnconfirmed')||hasUnconfirmedMediaProcesses({signal:renderSignal}));
    if(terminationUnconfirmed)failShutdown(error);
    if(publicationAccepted||isExportInstallUnresolved(error))return;
    if(isBackgroundTaskIndexUncertain(error))return;
    if(pauseUnavailableBackgroundTask(store.db,{kind:'export',taskId:e.id},error))return;
+   error=disk?.errorFor(error)??error;
+   let committedDiskDetails: typeof pendingDiskDetails;
    const failExport=(): boolean=>{
     const latest=currentOwnedExport(e);
     const latestStatus=stringValue(property(latest,'status'));
@@ -775,12 +794,24 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const sourceChanged=e.mode==='timeline'&&e.purpose==='export'&&failure.code==='MANAGED_SOURCE_CHANGED'&&
      timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
     if(sourceChanged){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans','redesign.export.failure.sourceChanged');failure.retryable=false;}
-    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...failure,...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    const diskError=!signal.aborted&&!terminationUnconfirmed&&error instanceof ExportDiskFailure?error:undefined;
+    const failedRow={...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),
+     status:signal.aborted?'queued':'failed',
+     error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:
+      {...failure,...(diskError||audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},
+     ...(audioCheck?{audioCheck}:{}),updatedAt:now()};
+    put('exports',failedRow);
+    if(diskError)committedDiskDetails={row:failedRow,details:diskError.details};
     return !signal.aborted;
    };
    discardCompleted=tx(failExport);
+   // Keep this supplementary write outside the authoritative task transaction.
+   // When the records share the full disk, cleanup may make a retry possible.
+   if(writerOwner&&committedDiskDetails&&!writeExportDiskFailureDetails(writerOwner,committedDiskDetails.row,committedDiskDetails.details))
+    pendingDiskDetails=committedDiskDetails;
   } finally {
    claimLive=false;
+   disk?.stopPolling();
    const cleanup=async(): Promise<void>=>{
    if(outputHandle)await outputHandle.close().catch(()=>{});
    if(writerOwner&&artifact&&discardCompleted)try{discardCompletedExportArtifact(writerOwner,artifact);}catch{/* An unverified file is not removed. */}
@@ -798,8 +829,12 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     }catch{/* An uncertain read or cleanup preserves the link and original error. */}
    }
    };
-   if(terminationUnconfirmed)void waitForMediaProcesses({signal}).then(cleanup).catch(()=>{});
-   else await cleanup();
+   if(terminationUnconfirmed)void waitForMediaProcesses({signal:renderSignal}).then(cleanup).finally(disk?.release).catch(()=>{});
+   else try{await cleanup();}finally{
+    disk?.release();
+    if(writerOwner&&pendingDiskDetails)
+     writeExportDiskFailureDetails(writerOwner,pendingDiskDetails.row,pendingDiskDetails.details);
+   }
   }
  }
 

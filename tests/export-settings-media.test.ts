@@ -1,3 +1,4 @@
+import {ExportDiskBudget} from '../packages/business/src/export-disk-guard.ts';
 import type {MediaReference} from '../packages/contracts/src/media-reference.ts';
 import {mediaFixturePath} from './helpers/media-reference-fixtures.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
@@ -406,13 +407,13 @@ test('worker publication rejects stale registration and removes only its own rol
 });
 
 test('worker publication keeps failed or interrupted multi-chunk copies private',{timeout:35000},async t=>{
- for(const mutation of ['source row on the worker connection','source file timestamp','disk full','worker shutdown'] as const)await t.test(mutation,async t=>{
+ for(const mutation of ['source row on the worker connection','source file timestamp','disk full','destination space drops','worker shutdown'] as const)await t.test(mutation,async t=>{
   const root=await sandbox(t),workspace=path.join(root,'workspace'),store=openStore(workspace);
   const services=createServices(store,new Map()) as unknown as LocalServices;
   let worker: Awaited<ReturnType<typeof startWorker>> | undefined;
   try{
    const project=await services.call<ProjectShape>('project.create',{name:'Synthetic export copy race'});
-   const durationSeconds=8;
+   const durationSeconds=mutation==='destination space drops'?2:8;
    const asset=await services.call<AssetShape>('asset.import',{
     projectId:project.id,name:'tone.wav',mimeType:'audio/wav',dataBase64:wave(durationSeconds).toString('base64')
    });
@@ -430,8 +431,8 @@ test('worker publication keeps failed or interrupted multi-chunk copies private'
    assert.equal(typeof receipt,'string');
    let copy: {proof: ProjectOutputPublicationProof; firstChunkBytes: number; workingFile: string} | undefined;
    let stopping: Promise<void> | undefined;
-   let chunks=0,installed=false,mutationApplied=false;
-   const removeHook=setProjectOutputPublicationTestHooks(store,{fault(point,proof,workingFile){
+   let chunks=0,installed=false,mutationApplied=false,available=8*1024*1024;
+   const removeHook=setProjectOutputPublicationTestHooks(store,{...(mutation==='destination space drops'?{copyChunkBytes:128}:{}),fault(point,proof,workingFile){
     if(point==='after_install')installed=true;
     if(point!=='after_copy_chunk')return;
     assert.equal(existsSync(path.join(workspace,proof.relativePath)),false,'copying does not expose the final export path');
@@ -452,6 +453,9 @@ test('worker publication keeps failed or interrupted multi-chunk copies private'
     }else if(mutation==='disk full'){
      mutationApplied=true;
      throw Object.assign(Error('Synthetic disk-full write failure'),{code:'ENOSPC',syscall:'write',path:workingFile});
+    }else if(mutation==='destination space drops'){
+     available=0;
+     mutationApplied=true;
     }else{
      assert.ok(worker);
      stopping=worker.stop();
@@ -459,7 +463,11 @@ test('worker publication keeps failed or interrupted multi-chunk copies private'
     }
    }});
    try{
-    worker=startWorker(store,services as unknown as Parameters<typeof startWorker>[1],new Map());
+    const exportDisk=mutation==='destination space drops'?{
+     budget:new ExportDiskBudget(),policy:{baseBytes:16,burstBytes:40,renderBytesPerSecond:0,mergeBytesPerSecond:0},
+     readVolumes:()=>({staging:{device:1n,bytes:2**40},output:{device:2n,bytes:available}}),
+    }:undefined;
+    worker=startWorker(store,services as unknown as Parameters<typeof startWorker>[1],new Map(),{exportDisk});
     await worker.tick();
     await stopping;
    }finally{removeHook();}
@@ -480,7 +488,22 @@ test('worker publication keeps failed or interrupted multi-chunk copies private'
     assert.equal(rejected.error,null);
    }else{
     assert.equal(rejected.status,'failed');
-    assert.equal((rejected.error as {code?: string}).code,mutation==='disk full'?'INVALID_MEDIA':'TIMELINE_SOURCE_UNAVAILABLE');
+    const diskFailure=mutation==='disk full'||mutation==='destination space drops';
+    const storedError=rejected.error as {code:string;details?:unknown};
+    assert.equal(storedError.code,diskFailure?'EXPORT_DISK_SPACE_INSUFFICIENT':'TIMELINE_SOURCE_UNAVAILABLE');
+    assert.equal(Object.hasOwn(storedError,'details'),false);
+    const result=diskFailure?await services.call<{error:{details:Record<string,unknown>}}>('export.get',{exportId:accepted.id}):undefined;
+    const details=result?.error.details;
+    if(diskFailure){
+     assert.equal(details?.phase,'publishing');
+     assert.ok(Number(details?.usedBytes)>=firstChunkBytes);
+    }
+    if(mutation==='destination space drops'){
+     assert.equal(chunks,1);
+     assert.deepEqual(details,{phase:'publishing',location:'output',usedBytes:128,availableBytes:0,
+      reserveBytes:16,requiredBytes:proof.sizeBytes-128+16});
+     assert.deepEqual(await services.call('timeline.render',input),accepted);
+    }
     assert.deepEqual(await readdir(workerStageDirectory(store,workspace,accepted.id)),[],'terminal failure discards the exact completed render');
    }
    assert.equal(rejected.assetId,null);
@@ -551,7 +574,7 @@ test('worker atomically publishes and rolls back on a real exFAT volume',{
   assert.ok(candidate&&installed,`reach and then roll back the exFAT installation (${JSON.stringify(failed.error)})`);
   assert.equal(failed.status,'failed');
   assert.equal(failed.assetId,null);
-  assert.equal((failed.error as {code?: string}).code,'INVALID_MEDIA');
+  assert.equal((failed.error as {code?: string}).code,'EXPORT_DISK_SPACE_INSUFFICIENT');
   assert.equal(existsSync(candidate),false);
   assert.equal(existsSync(installed),false);
   assert.deepEqual(await readdir(outputDirectory),[]);

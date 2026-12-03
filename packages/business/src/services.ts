@@ -1,3 +1,4 @@
+import {readExportDiskFailureDetails} from './export-disk-failure-details.ts';
 import {createFcpExportServices} from './fcp-export.ts';
 import {discloseFcpExportTask} from './fcpxml-export-task.ts';
 import type {AppOperationReceiptStore} from './app-db/stores.ts';
@@ -1121,7 +1122,13 @@ export function createServices(inputStore: ServiceStore,providers: ReadonlyMap<s
   },
   'version.list':(input: ServiceRow)=>{const s=required('shots',stringValue(input.shotId) as string);return list('versions',stringValue(s.projectId)).filter(v=>property(v,'shotId')===s.id).map(value=>subjectDisclosure('versions',value as ServiceRow,stringValue(s.projectId))).sort((a,b)=>(Number(a.number)||0)-(Number(b.number)||0));},
   'export.create':(input: ServiceRow,{outputLocale}: ServiceHandlerContext={})=>tx(()=>{const h=hash(input),prior=dedupe('export',stringValue(input.requestId) as string,h,'exports');if(prior)return prior;required('projects',stringValue(input.projectId) as string);const shots=liveCanvas('shots',stringValue(input.projectId) as string).sort((a: unknown,b: unknown)=>(Number(property(a,'orderIndex'))||0)-(Number(property(b,'orderIndex'))||0));if(!shots.length||shots.some((s: unknown)=>!property(s,'selectedVersionId')))throw new AppError('MISSING_SELECTION','请为每个镜头选择已生成的视频版本');const versions=shots.map((s: unknown): ServiceRow=>{const shot=s as ServiceRow;const version=required('versions',String(property(shot,'selectedVersionId')));return version;});const e={id:randomUUID(),projectId:stringValue(input.projectId),requestId:stringValue(input.requestId),status:'queued',outputGeometry:freezeStoryboardOutputGeometry(db,stringValue(input.projectId) as string),orderedVersionIds:versions.map(v=>v.id),snapshot:versions.map(v=>({versionId:v.id,assetId:v.assetId,sha256:v.sha256,shotId:v.shotId})),assetId:null,url:null,error:null,createdAt:now(),updatedAt:now()};put('exports',e);bindAgentTaskJobInside(db,'export',e.id);idem('export',stringValue(input.requestId) as string,h,String(e.id));recordOutputLocale(db,e.id,h,outputLocale);return e;}),
-  'export.get':(input: ServiceRow)=>discloseExport(required('exports',String(input.exportId)),String(input.exportId)),
+  'export.get':(input: ServiceRow)=>{
+   const exportId=String(input.exportId);
+   const row=discloseExport(required('exports',exportId),exportId);
+   const error=recordValue(row.error);
+   const details=error&&readExportDiskFailureDetails(store,row);
+   return details?{...row,error:{...error,details}}:row;
+  },
  } as unknown as ServiceHandlers;
  // Public handlers are the same invocation boundary as RPC. Raw internal
  // mutation closures remain protected at their shared transaction precondition.

@@ -163,3 +163,22 @@ test('export.get v2 read guard validates exact identity and frozen input without
     const bad=clone(row);mutate(((((bad) as unknown as Parameters<typeof mutate>[0])) as unknown as StrictIntersection<Parameters<NonNullable<typeof mutate>>[0]>));assert.equal(isTimelineExportFloatReadResponse(bad,row.id,isTimelineRenderRecord),false);
   }
 });
+
+test('export.get validates disk diagnostics separately from the stored v2 render record',()=>{
+  const i=input();
+  const error={code:'EXPORT_DISK_SPACE_INSUFFICIENT',message:'Disk space exhausted',retryable:false};
+  const failed={...record(i),status:'failed',renderAttemptId:randomUUID(),error};
+  const details={phase:'publishing',location:'output',usedBytes:128,availableBytes:0,reserveBytes:16,requiredBytes:80};
+  const observed={...failed,error:{...error,details}};
+  assert.ok(isTimelineRenderRecord(failed,i));
+  assert.equal(isTimelineRenderRecord(observed,i),false);
+  assert.ok(isTimelineExportFloatReadResponse(observed,observed.id,isTimelineRenderRecord));
+  assert.equal(isTimelineExportFloatReadResponse(observed,randomUUID(),isTimelineRenderRecord),false);
+  assert.equal(isTimelineExportFloatReadResponse({...observed,status:'running'},observed.id,isTimelineRenderRecord),false);
+  for(const bad of [
+    {...error,code:'EXPORT_FAILED',details},
+    {...error,details:{...details,usedBytes:-1}},
+    {...error,details:{...details,location:'path'}},
+    {...error,details:{...details,path:'/hidden'}},
+  ]) assert.equal(isTimelineExportFloatReadResponse({...observed,error:bad},observed.id,isTimelineRenderRecord),false);
+});
