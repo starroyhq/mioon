@@ -16,7 +16,7 @@ import {createOwnedMediaGraphReader} from './inspection.ts';
 import {createImageEditSourceResolver,imageEditFields} from './images/edit-source.ts';
 import type {ImageEditSourceResolver,VerifiedEditSource} from './images/edit-source.ts';
 import {createImageStorage} from './image-storage.ts';
-import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isUnrecoverableProjectOutput,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
 import type {ImageReceipt,ImageStorageTask} from './image-storage.ts';
 import {createMockImageAdapter} from './images/adapter.ts';
 import type {ImageAdapterResult} from './images/adapter.ts';
@@ -233,8 +233,11 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   if(release){const g=reader(value.row.projectId).group(value.row.groupId);maxRevision(g.revision);if(g.activeTaskId!==value.row.id)invalid();db.prepare('UPDATE image_groups SET activeTaskId=NULL,headVersionId=?,revision=revision+1,updatedAt=? WHERE id=? AND projectId=? AND revision=?').run(headVersionId??g.headVersionId,timestamp,g.id,g.projectId,g.revision);}
   return task(value.row.projectId,value.row.id,{shallow:true});
  }
- function finishUnrecoverableOutput(target: ImageHistoryTask): void {
+ const terminalOutputError = (code: unknown): code is typeof IMAGE_OUTPUT_RECOVERY_FAILED | 'OUTPUT_COMPANION_CONFLICT' =>
+  code===IMAGE_OUTPUT_RECOVERY_FAILED||code==='OUTPUT_COMPANION_CONFLICT';
+ function finishUnrecoverableOutput(target: ImageHistoryTask, cause: unknown): void {
   const {id,projectId,revision,state,stagedReceipt}=target.row;
+  const errorCode=isProjectOutputCompanionConflict(cause)?'OUTPUT_COMPANION_CONFLICT':IMAGE_OUTPUT_RECOVERY_FAILED;
   const name='image_task_state_transitions';
   if (!db.isTransaction || !isProjectId(id) || !isProjectId(projectId) || !Number.isSafeInteger(revision) ||
       state!=='persisting' || !stagedReceipt) return invalid();
@@ -249,10 +252,10 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   const before="\n (OLD.state='queued'";
   if (!canonical.includes(before)) return invalid();
   const terminal=`\n (OLD.id='${id}' AND OLD.projectId='${projectId}' AND OLD.revision=${revision}
-   AND OLD.state='persisting' AND NEW.state='failed' AND NEW.errorCode='${IMAGE_OUTPUT_RECOVERY_FAILED}'
+   AND OLD.state='persisting' AND NEW.state='failed' AND NEW.errorCode='${errorCode}'
    AND NEW.stagedReceipt IS OLD.stagedReceipt AND NEW.dispatched IS OLD.dispatched AND NEW.versionId IS NULL) OR`;
   db.exec(`DROP TRIGGER main.${name}; ${canonical.replace(before, terminal + before)}`);
-  change(target,{state:'failed',errorCode:IMAGE_OUTPUT_RECOVERY_FAILED},{release:true,allowStopped:true});
+  change(target,{state:'failed',errorCode},{release:true,allowStopped:true});
   db.exec(`DROP TRIGGER main.${name}; ${canonical}`);
  }
  const count=(table: string,where: string,args: readonly SQLInputValue[],cap: number): number=>{
@@ -303,7 +306,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
     if(!['queued','interrupted_before_dispatch'].includes(target.row.state)||target.dto.dispatched)fail('IMAGE_STATE_CONFLICT');
     value=change(target,{state:'cancelled_before_dispatch',errorCode:null},{release:true}).dto;
    }else{
-    if(target.row.state==='failed'&&target.dto.errorCode===IMAGE_OUTPUT_RECOVERY_FAILED)fail(IMAGE_OUTPUT_RECOVERY_FAILED);
+    if(target.row.state==='failed'&&terminalOutputError(target.dto.errorCode))fail(target.dto.errorCode);
     if(!['local_result_error','outcome_unknown'].includes(target.row.state))fail('IMAGE_STATE_CONFLICT');
     const receipt=asReceipt(target.receipt)??storage.readReceipt(stageTask(target));if(!receipt)fail('IMAGE_RESULT_INVALID');
     value=change(target,{state:'persisting',stagedReceipt:target.row.stagedReceipt??canonical(receipt),errorCode:null}).dto;
@@ -316,7 +319,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
  // Async edit preflights cannot prove durable nonacceptance from a missing row.
  // Keep their original key; only the existing synchronous legacy refusal path
  // emits operation-bound absence evidence.
- const proofCodes=new Set([GENERATION_SERVICE_UNAVAILABLE,'IMAGE_LIVE_DISABLED','IMAGE_REVIEW_REQUIRED','IMAGE_CAPACITY','IMAGE_QUEUE_FULL','IMAGE_GROUP_BUSY','IMAGE_REVISION_CONFLICT','IMAGE_STATE_CONFLICT','IMAGE_RESULT_INVALID',IMAGE_OUTPUT_RECOVERY_FAILED]);
+ const proofCodes=new Set([GENERATION_SERVICE_UNAVAILABLE,'IMAGE_LIVE_DISABLED','IMAGE_REVIEW_REQUIRED','IMAGE_CAPACITY','IMAGE_QUEUE_FULL','IMAGE_GROUP_BUSY','IMAGE_REVISION_CONFLICT','IMAGE_STATE_CONFLICT','IMAGE_RESULT_INVALID',IMAGE_OUTPUT_RECOVERY_FAILED,'OUTPUT_COMPANION_CONFLICT']);
  function notAccepted(cause: unknown,operation: string,input: ImageMutationInput): void {
   const code=property(cause,'code');
   if(input.purpose!=='edit'&&typeof code==='string'&&proofCodes.has(code)&&!db.isTransaction){
@@ -342,7 +345,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   if(replay){if(approval)reviews.verifyReplay(toInput(input),replay.id,approval);return replay;}
   if(operation==='image.generate')assertMockAllowed(input.providerId);
   const target=operation==='image.generate'?null:task(input.projectId as string,input.taskId as string),generation=target?.input??input;
-  if(generation.purpose!=='edit'||target?.dto.errorCode===IMAGE_OUTPUT_RECOVERY_FAILED)return mutate(operation,input,approval,undefined,outputLocale);
+  if(generation.purpose!=='edit'||terminalOutputError(target?.dto.errorCode))return mutate(operation,input,approval,undefined,outputLocale);
   const expected=target?.snapshot.sourceImage??(approval?reviews.sourceForApproval(approval):undefined);
   return editSources.verify(toInput(generation as ImageGenerationView),expected).then((verified: VerifiedEditSource)=>{editSources.assertCurrent(toInput(generation as ImageGenerationView),verified);return mutate(operation,input,approval,verified,outputLocale);});
  }
@@ -379,7 +382,8 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
    try{storage.discardStagedPng(stageTask(result),()=>{current(result);});}catch{/* A retained private stage is safe; never undo a committed result. */}
   } catch (error) {
    if (isProjectStore(store) && file.publication) {
-    try {await discardUnregisteredFatOutput(store, file.publication);} catch {/* Keep a result whose ownership cannot be proved. */}
+    try {await discardUnregisteredFatOutput(store, file.publication);}
+    catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
    }
    throw error;
   }
@@ -390,7 +394,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
    let original=current(target as unknown as ImageHistoryTask);const check=(): ImageHistoryTask=>{claim();return current(original);};
    try{check();const receipt=await storage.stage(stageTask(original),candidate,check);fault('after_result_manifest',{taskId:original.row.id});
     original=tx(()=>{check();return change(original,{state:'persisting',stagedReceipt:canonical(receipt),errorCode:null});});fault('after_result_receipt',{taskId:original.row.id});await finalize(original);
-   }catch(cause){if(isBackgroundTaskIndexUncertain(cause))throw cause;try{const checked=current(original,{allowStopped:true});claim();let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}tx(()=>{claim();if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked);else if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});else if(checked.row.state!=='outcome_unknown')change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});});}catch{}throw cause;}
+   }catch(cause){if(isBackgroundTaskIndexUncertain(cause))throw cause;try{const checked=current(original,{allowStopped:true});claim();let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}tx(()=>{claim();if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked,cause);else if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});else if(checked.row.state!=='outcome_unknown')change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});});}catch{}throw cause;}
   }});
  function execute(entry:ImageAttempt):Promise<void>{return withAgentTaskJobOrigin(db,'image',entry.id,()=>executeInside(entry));}
  async function executeInside(entry: ImageAttempt): Promise<void> {
@@ -430,7 +434,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
     let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}
     tx(()=>{
      if(checked.input.providerId==='comfy-local'&&checked.dto.dispatched)remote.submissionUnknown(checked.row.projectId,checked.row.id);
-     if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked);
+     if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked,cause);
      else if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});
      else if(checked.dto.dispatched)change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});
      else if(stopped||signal.aborted)change(checked,{state:'interrupted_before_dispatch',errorCode:'IMAGE_INTERRUPTED'},{allowStopped:true});

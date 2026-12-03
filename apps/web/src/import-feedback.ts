@@ -2,7 +2,7 @@ import { message, renderMessage } from '../../../packages/i18n/src/index.ts';
 // Bound untrusted filenames and never interpolate provider diagnostics into a
 // primary notice. Descriptors retain request-time facts across language changes.
 interface NamedFile {name: string}
-interface ImportStop {kind?: 'local' | 'rejected' | 'unknown' | string; reason?: unknown}
+interface ImportStop {kind?: 'local' | 'rejected' | 'unknown' | string; reason?: unknown; code?: unknown}
 function displayText(value: unknown, limit = 64): string {
   const original = String(value || '');
   const characters = Array.from(original.slice(0, limit * 4).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' '));
@@ -18,7 +18,9 @@ export function importFeedback(files: readonly NamedFile[], done: number, stoppe
   const descriptor = message(stopped.kind === 'local' ? 'assets.importLocalFailed' : stopped.kind === 'rejected' ? 'assets.importRejected' : 'assets.importUnknown', {
     ...confirmed, current: fileNames(files.slice(done, done + 1)), remaining: files.slice(done + 1).length, unattempted: fileNames(files.slice(done + 1)), omitted: Math.max(0, done - 3), unattemptedOmitted: Math.max(0, files.length - done - 4),
   });
-  return stopped.reason && typeof stopped.reason === 'object' ? Object.freeze({ ...descriptor, detail: stopped.reason }) : descriptor;
+  const detail = stopped.kind === 'rejected' && stopped.code === 'OUTPUT_COMPANION_CONFLICT'
+    ? message('assets.importOutputCompanionConflict') : stopped.reason;
+  return detail && typeof detail === 'object' ? Object.freeze({ ...descriptor, detail }) : descriptor;
 }
 export function renderImportFeedback(locale: Parameters<typeof renderMessage>[0], value: Parameters<typeof renderMessage>[1] & {detail?: unknown} | null | undefined): string {
   return renderMessage(locale, value) + (value?.detail ? ` ${renderMessage(locale, value.detail as Parameters<typeof renderMessage>[1])}` : '');
