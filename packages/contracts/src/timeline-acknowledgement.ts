@@ -1,4 +1,5 @@
 import {isTimelineExportLimitCode,TIMELINE_LIMITS,LEGACY_TIMELINE_LIMITS} from './timeline-limits.ts';
+import {supportsProjectFormatCapability} from './project-format-capabilities.ts';
 import {mediaFingerprintSchema, mediaReferenceSchema} from './media-reference.ts';
 import {createVolumeEnvelopeEvaluator, type VolumeEnvelope, type VolumeEnvelopeClip} from './timeline-volume-envelope.ts';
 import {isVolumeEnvelope,isVolumeEnvelopeProcessingSnapshot} from './timeline-volume-envelope-processing.ts';
@@ -203,11 +204,13 @@ export function isTimelineRenderRecord(value: unknown, input: unknown, options: 
   const timeline = snapshotRecord.timeline as TimelineRecord;
   // Native clips and cues are stored in individual rows. The whole export
   // receipt still has its existing byte fence, including the frozen timeline.
-  const timelineBytes = options.format === FORMAT5_TIMELINE_FORMAT ? TIMELINE_RENDER_RESPONSE_BYTES : undefined;
+  const extended = supportsProjectFormatCapability(options.format, 'timeline.render.extendedLimits');
+  const timelineBytes = extended ? TIMELINE_RENDER_RESPONSE_BYTES : undefined;
+  const maxAssets = extended ? TIMELINE_LIMITS.maxClips : LEGACY_TIMELINE_LIMITS.maxClips;
   if (!isTimelineRecord(timeline, {...options, projectId: request.projectId, exportRange: snapshotRecord.exportRange}, timelineBytes) ||
       timeline.revision !== request.expectedRevision || !timeline.clips.length ||
       (request.timelineId !== undefined && timeline.id !== request.timelineId) ||
-      !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > TIMELINE_LIMITS.maxClips ||
+      !Array.isArray(snapshotRecord.assets) || snapshotRecord.assets.length < 1 || snapshotRecord.assets.length > maxAssets ||
       !(render.error === null || renderError(render.error))) return false;
   if (render.status === 'succeeded') {
     if (!uuid(render.assetId) || render.url !== `/media/${render.assetId}` || render.error !== null) return false;

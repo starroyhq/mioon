@@ -9,6 +9,7 @@
     "./public-operations": "./src/public-operations.ts",
     "./project-entry": "./src/project-entry.ts",
     "./project-format5": "./src/project-format5.ts",
+    "./project-format-capabilities": "./src/project-format-capabilities.ts",
     "./sequence-edit": "./src/sequence-edit.ts",
     "./sequence-sync": "./src/sequence-sync.ts",
     "./background-task-query": "./src/background-task-query.ts",

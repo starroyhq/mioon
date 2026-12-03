@@ -1,4 +1,5 @@
-import {TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {LEGACY_TIMELINE_LIMITS, TIMELINE_LIMITS} from '@mioon/contracts/timeline-limits';
+import {supportsProjectFormatCapability} from '@mioon/contracts/project-format-capabilities';
 /** Format-5 timeline ⇄ sequence-root synchronization (TSa), aligned with the
  * shared CS/TS action contract (`sequence-edit.ts`).
  *
@@ -84,6 +85,7 @@ export const FORMAT5_BOARD_DUPLICATE_OFFSET = 40;
 
 interface SyncContext {
   readonly projectId: string;
+  readonly maxClipFrames: number;
   readonly timeline: Format5Timeline;
   readonly timelineState: ReturnType<typeof readFormat5TimelineState>;
   readonly rootNodeId: string;
@@ -236,7 +238,10 @@ function readSyncContext(store: ProjectStore): SyncContext {
   const archivedShots = new Map(shotRowsList.filter(row => row.archived).map(row => [row.id, archivedRow(row)]));
   const archivedNodes = new Map(nodeRowsList.filter(row => row.archived).map(row => [row.id, archivedRow(row)]));
   const archivedEdges = new Map(edgeRowsList.filter(row => row.archived).map(row => [row.id, archivedRow(row)]));
-  return {projectId: store.projectId, timeline, timelineState, rootNodeId: timeline.mainTrack.sequenceNodeId,
+  const projectFormat = Number(db.prepare('PRAGMA project.user_version').get()?.user_version);
+  const maxClipFrames = supportsProjectFormatCapability(projectFormat, 'timeline.render.extendedLimits')
+    ? TIMELINE_LIMITS.maxFrames : LEGACY_TIMELINE_LIMITS.maxFrames;
+  return {projectId: store.projectId, maxClipFrames, timeline, timelineState, rootNodeId: timeline.mainTrack.sequenceNodeId,
     syncRevision: Number(sync.revision), baseline: baselineFromRaw(sync.baseline), board, nodes: board.nodes,
     nodeRows, shots, versions, assets, adoptions, edges: board.edges, edgeRows, media, clips, anchored,
     archivedShots, archivedNodes, archivedEdges};
@@ -794,7 +799,7 @@ function expandMinimalSequenceSync(context: SyncContext, envelope: SequenceEditE
       sourceInFrame = range.data.inFrame;
       frames = range.data.outFrame - sourceInFrame;
     }
-    if (frames === null || frames < 1 || frames > TIMELINE_LIMITS.maxFrames) return failure('INVALID_CLIP_FRAMES', [edit.assetId]);
+    if (frames === null || frames < 1 || frames > context.maxClipFrames) return failure('INVALID_CLIP_FRAMES', [edit.assetId]);
     if (main) {
       const ids = allocated ?? {nodeId: randomUUID(), clipId: randomUUID()};
       if (!allocated) allocation.push(ids);
@@ -857,6 +862,14 @@ function planEnvelope(context: SyncContext, envelope: SequenceEditEnvelope, scen
   }
   if (envelope.intents.length !== 1) return failure('SEQUENCE_EDIT_SYNC_SEAM_UNAVAILABLE', []);
   const operation = envelope.intents[0]!.operation;
+  if (operation.kind === 'track') {
+    const edit = operation.edit;
+    if (edit.kind === 'add' && edit.clip.durationFrames > context.maxClipFrames)
+      return failure('INVALID_CLIP_FRAMES', [edit.clip.id]);
+    if ((edit.kind === 'add-overlay' || edit.kind === 'trim') && edit.durationFrames > context.maxClipFrames
+      || edit.kind === 'split' && edit.offsetFrames > context.maxClipFrames)
+      return failure('INVALID_CLIP_FRAMES', [edit.clipId]);
+  }
   if (operation.kind === 'track' && operation.edit.kind === 'add' && (operation.edit.nodeAssetId || operation.edit.copyFromClipId))
     return expandedAddPlan(context, envelope, operation.edit);
   if (operation.kind === 'track' && operation.edit.kind === 'add-overlay')
