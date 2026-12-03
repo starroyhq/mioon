@@ -2,6 +2,8 @@ import {AppError, hasRequestNotAppliedProof, publicValue, schemas} from '@mioon/
 import {isTimelineMutationResponseFor} from '@mioon/business/timeline-record-format';
 import {createLocalDrafts, LocalDraftError, safeLocalDraftError} from '@mioon/business/local-drafts';
 import {createLocalDelivery, LocalDeliveryError, safeLocalDeliveryError} from '@mioon/business/local-delivery';
+import {assertProjectTimelineOutputLimits} from '../../../../packages/business/src/timeline-export-format.ts';
+import {readTimelineExportBasis} from '../../../../packages/business/src/timeline-export-estimate.ts';
 import {createLocalShotText, LocalShotTextError, safeLocalShotTextError} from '@mioon/business/local-shot-text';
 import {createLocalShotTextDomain} from '@mioon/business/local-shot-text-domain';
 import {createLocalMutationServices} from '@mioon/business/local-mutations';
@@ -64,6 +66,10 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
       readClipAsset: (projectId, value) => createTimelineRecoveryBoundary(store.db, {projectId}).clipSource(value)}});
     const delivery = createLocalDelivery({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read({sourceSemantics: false}),
+      assertRenderAdmission: input => {
+        const basis = readTimelineExportBasis(store,input.projectId);
+        if(basis)assertProjectTimelineOutputLimits(store.db,basis,input.exportSettings);
+      },
       isRenderInput: value => schemas['timeline.render'].safeParse(value).success,
       isRenderResponse: (input, value) => isTimelineMutationResponseFor(store.db, 'timeline.render', input, value),
       isNotApplied: (input, error) => {

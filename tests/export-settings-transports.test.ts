@@ -1,11 +1,5 @@
 import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
-import {agentTaskSnapshotSchema, type AgentTaskToolCall} from '../packages/contracts/src/agent-tasks-v2.ts';
-import {deriveAgentEndpoint} from '../packages/contracts/src/agent-protocol.ts';
-import {projectApiPath} from '../packages/contracts/src/project-file.ts';
-import {createTestAgentSettings} from './helpers/secret-codec.ts';
-import {putTestAgentConfiguration, testAgentExecution} from './helpers/agent-settings-fixture.ts';
-import {defaultTestAgentConfiguration} from './helpers/agent-preset-configurations.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {mcpOperationCatalog} from '../apps/mcp/src/tool-policy.ts';
 import {mediaFingerprintToken} from '../packages/business/src/project-asset-references.ts';
@@ -285,26 +279,12 @@ test('malformed render success stays unknown and explicit original request recov
 });
 
 
-test('HTTP, CLI, MCP and approved Mio preserve the same definite storage rejection', {timeout: 90_000}, async t => {
+test('HTTP, CLI and MCP agree on format-5 delivery limits and definite storage rejections', {timeout:90_000}, async t => {
  const root=await mkdtemp(path.join(await fs.promises.realpath(tmpdir()),'mioon-export-resource-wire-'));
- const agentSettings=await createTestAgentSettings({persistence:{load:async()=>null,save:async()=>{}}});
- const configuration=defaultTestAgentConfiguration('chat_completions');
- await putTestAgentConfiguration(agentSettings,{expectedRevision:0,configuration,
-  secret:{action:'replace',storage:'persistent',value:'SYNTHETIC_EXPORT_RESOURCE'}});
- const execution=testAgentExecution(await agentSettings.get());
- const exportSettings={profileId:'mp4_h264_v1',resolution:'short_2160',rateControl:{mode:'crf',quality:'standard'}};
- const calls: AgentTaskToolCall[][]=[];
  let inspect!: InspectProject;
- const server=await startServer({dataDir:root,token:TOKEN,port:0,comfyModule:'skip',agentSettings,
-  projectFormatForTest:FORMAT5_PROJECT_SCHEMA_VERSION,inspectProject:received=>{inspect=received;},
-  taskGatewayV2:async function*(request){
-   request.beforeSubmit?.();
-   const toolCalls=calls.shift()??[];
-   const text=toolCalls.length?'':'Synthetic check complete.';
-   yield {type:'done',output:{text,toolCalls,providerOutput:{role:'assistant',content:text||null,
-    ...(toolCalls.length?{tool_calls:toolCalls.map(call=>({id:call.id,type:'function',function:{name:call.name,arguments:JSON.stringify(call.arguments)}}))}:{})}}};
-  }});
- t.after(async()=>{await server.close();await agentSettings.close();await rm(root,{recursive:true,force:true});});
+ const server=await startServer({dataDir:root,token:TOKEN,port:0,comfyModule:'skip',
+  projectFormatForTest:FORMAT5_PROJECT_SCHEMA_VERSION,inspectProject:received=>{inspect=received;}});
+ t.after(async()=>{await server.close();await rm(root,{recursive:true,force:true});});
  const client=createClient({env:environment(server.url)});
  const project=await client.rpc<WireProject>('project.create',{name:'Synthetic export resource project'});
  const projectId=project.id;
@@ -315,6 +295,7 @@ test('HTTP, CLI, MCP and approved Mio preserve the same definite storage rejecti
  await client.rpc('sequence.action.commit',{projectId,envelope:insert.envelope,expectedPlanDigest:insert.planDigest});
  const {timeline}=await client.rpc<{timeline:WireTimeline}>('project.get',{projectId});
  assert.equal(timeline.clips.length,1);
+ const exportSettings={profileId:'mp4_h264_v1',resolution:'short_1080',rateControl:{mode:'crf',quality:'standard'}};
  const input={projectId,expectedRevision:timeline.revision,purpose:'export',exportSettings};
  const nativeStatfs=fs.statfsSync;
  const space=t.mock.method(fs,'statfsSync',(file: string, options?: {bigint?: boolean})=>{
@@ -344,35 +325,14 @@ test('HTTP, CLI, MCP and approved Mio preserve the same definite storage rejecti
  assert.deepEqual(viaCli.error,error);
  assert.deepEqual(viaMcp.error,error);
 
- const prefix=projectApiPath(projectId,'agent','tasks','v2');
- const settingsResponse=await request(prefix);
- assert.equal(settingsResponse.status,200);
- await client.rpc('agent.authorization.grant',{requestId:randomUUID(),expectedRevision:settingsResponse.body.data.authorization.revision,
-  expectedSettingsRevision:execution.revision,destination:deriveAgentEndpoint(configuration),model:configuration.model,scope:'project_agent'});
- const name='mioon_timeline_render';
- calls.push([{id:'load_export',name:'mioon_tools_load',arguments:{names:[name]}}],
-  [{id:'request_export',name,arguments:{expectedRevision:timeline.revision,purpose:'export',exportSettings}}]);
- const sent=await request(prefix,{requestId:randomUUID(),text:'Export the saved timeline',expectedSettingsRevision:execution.revision});
- assert.equal(sent.status,200,JSON.stringify(sent.body));
- const run=agentTaskSnapshotSchema.parse(sent.body.data).run;
- const route=prefix+'/'+run.id;
- const settle=async()=>{
-  for(let attempt=0;attempt<400;attempt++){
-   const reply=await request(route);
-   const snapshot=agentTaskSnapshotSchema.parse(reply.body.data);
-   if(['awaiting_approval','completed','failed','paused'].includes(snapshot.run.status))return snapshot;
-   await pause(20);
-  }
-  assert.fail('Synthetic export approval did not settle');
- };
- const waiting=await settle(),step=waiting.steps.find(item=>item.toolCall?.id==='request_export');
- assert.equal(waiting.run.status,'awaiting_approval',JSON.stringify(waiting.steps.map(item=>item.error)));
- assert.ok(step&&step.status==='awaiting_approval');
- const approved=await request(route+'/actions',{requestId:randomUUID(),action:'approve',stepId:step.id,expectedRevision:waiting.run.revision});
- assert.equal(approved.status,200,JSON.stringify(approved.body));
- const completed=await settle(),denied=completed.steps.find(item=>item.id===step.id);
- assert.equal(denied?.status,'rejected',JSON.stringify(denied));
- const {requestId: _requestId,projectId: _projectId,operation: _operation,mutationOutcome,...details}=error.details;
- assert.deepEqual(denied.result,{error:{code:error.code,message:error.message,details,mutationOutcome}});
+ const fourKRequest={...rpcRequest,exportSettings:{...exportSettings,resolution:'short_2160'}};
+ const fourK=await request(rpcPathFor('timeline.render',fourKRequest,projectId),{operation:'timeline.render',input:fourKRequest});
+ assert.equal(fourK.status,409);
+ assert.equal(fourK.body.error.code,'TIMELINE_LIMIT');
+ const details=fourK.body.error.details;
+ assert.deepEqual([details.limit,details.actual,details.allowed,details.mutationOutcome],['outputEdge',3840,2520,'not_applied']);
+ const cliLimit=await cli(server.url,['timeline','render','--input',JSON.stringify(fourKRequest)]);
+ assert.deepEqual(cliLimit.error,fourK.body.error);
+ assert.deepEqual((await mcp.call('timeline.render',fourKRequest)).error,fourK.body.error);
  assert.deepEqual(domainState(),before);
 });

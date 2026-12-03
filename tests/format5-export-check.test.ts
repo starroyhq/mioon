@@ -164,7 +164,7 @@ test('format-5 capabilities, preflight and real render complete through the expo
   console.error('JOBROW',JSON.stringify((store.get('jobs',job) as any)));console.error('VERROW',JSON.stringify((store.get('versions',v1) as any)));console.error('ASSETROW',JSON.stringify((store.get('assets',fid(10)) as any)));
   const settings={profileId:'mp4_h264_v1',resolution:'native',rateControl:{mode:'crf',quality:'standard'}};
   availableBytes=1;
-  const resourceInput={projectId,expectedRevision:1,exportSettings:{...settings,resolution:'short_2160'}};
+  const resourceInput={projectId,expectedRevision:1,exportSettings:settings};
   const blocked=await services.call('timeline.export.preflight',resourceInput) as {status:string;issues:{code:string;details:unknown}[];checks:{checkedAssets:number}};
   assert.ok(isExportPreflightResponse(blocked,resourceInput));
   assert.equal(blocked.status,'blocked');assert.equal(blocked.checks.checkedAssets,0);
@@ -210,7 +210,7 @@ test('format-5 capabilities, preflight and real render complete through the expo
   assert.ok(Number(probe.format.duration)>3,'output duration follows the frozen 4s timeline');
 });
 
-test('format-5 managed images must fit the selected 4K staging budget before export admission', async t => {
+test('format-5 refuses 4K before admission even when the selected images would fit', async t => {
   const directory = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-format5-export-image-staging-'));
   const projectId = randomUUID(), timelineId = randomUUID(), sequenceNodeId = randomUUID(), trackId = randomUUID();
   const store = createProjectStore({projectId, projectFile: path.join(directory,'project.mioon'), targetFormat: 5,
@@ -269,26 +269,20 @@ test('format-5 managed images must fit the selected 4K staging budget before exp
     receipts:store.db.prepare('SELECT count(*) AS count FROM timeline_requests').get()?.count});
   const before = queueState();
   assert.deepEqual(before,{exports:0,receipts:0});
-  const result = exportPreflightResponseSchema.parse(await services.call('timeline.export.preflight',input));
-  assert.equal(result.status,'blocked');
-  assert.equal(result.checks.checkedAssets,0);
-  const issue = result.issues[0];
-  assert.equal(issue?.code,'EXPORT_4K_IMAGE_STAGING_LIMIT');
-  assert.ok(issue && 'details' in issue);
-  const details = {requiredPixels:132_710_400,maxPixels:128_000_000,requiredLayers:clipCount,maxLayers:100};
-  assert.deepEqual(issue.details,details);
-
-  const request = {...input,requestId:randomUUID(),purpose:'export'};
-  await assert.rejects(services.call('timeline.render',request), (raw:unknown) => {
-    const error = raw as {code:string;details:typeof details};
-    assert.equal(error.code,issue.code);
-    for (const [key,value] of Object.entries(details)) assert.equal(error.details[key as keyof typeof details],value);
-    assert.ok(hasRequestNotAppliedProof(error,request,{operation:'timeline.render'}));
+  const reject4K = (raw:unknown) => {
+    const error = raw as {code:string;status:number;details:{limit:string;actual:number;allowed:number}};
+    assert.equal(error.code,'TIMELINE_LIMIT');
+    assert.equal(error.status,409);
+    assert.deepEqual([error.details.limit,error.details.actual,error.details.allowed],['outputEdge',3840,2520]);
     return true;
-  });
+  };
+  await assert.rejects(services.call('timeline.export.preflight',input),reject4K);
+  const request = {...input,requestId:randomUUID(),purpose:'export'};
+  await assert.rejects(services.call('timeline.render',request), (error:unknown) =>
+    reject4K(error) && hasRequestNotAppliedProof(error,request,{operation:'timeline.render'}));
   assert.deepEqual(queueState(),before);
 
-  const narrowed = {...input,exportRange:{startFrame:0,endFrame:framesPerClip}};
+  const narrowed = {...input,exportSettings:{...input.exportSettings,resolution:'short_1080'},exportRange:{startFrame:0,endFrame:framesPerClip}};
   const allowed = exportPreflightResponseSchema.parse(await services.call('timeline.export.preflight',narrowed));
   assert.equal(allowed.status,'ready',JSON.stringify(allowed.issues));
   assert.deepEqual(allowed.summary?.exportRange,narrowed.exportRange);

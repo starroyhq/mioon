@@ -4,7 +4,7 @@ import {AppError} from '../../contracts/src/app-error.ts';
 import {OUTPUT_ARTIFACT_MAX_BYTES} from '../../contracts/src/output-artifact.ts';
 import {PROJECT_OUTPUT_FOLDERS} from '../../contracts/src/project-output-publication.ts';
 import {
-  TIMELINE_EXPORT_4K_MAX_FPS, TIMELINE_EXPORT_RESOLUTIONS,
+  TIMELINE_EXPORT_4K_MAX_FPS, TIMELINE_EXPORT_RESOLUTIONS,TIMELINE_LEGACY_EXPORT_RESOLUTIONS,
   timelineExport4KFrameRateSupported, timelineOutputPreset,
 } from '../../contracts/src/timeline-output-geometry.ts';
 import {
@@ -28,6 +28,7 @@ import {assertProjectStore} from './store-runtime.ts';
 import {readOwnedTimelineAsset} from './timeline-sources.ts';
 import {estimateVideoPicture} from './timeline-export-picture-estimate.ts';
 import {EXPORT_STAGING_DIRECTORY} from './output-artifact-storage.ts';
+import {projectSupports4kExport} from './timeline-export-format.ts';
 
 interface ExportBasis {
   readonly id: string;
@@ -287,10 +288,11 @@ export function createTimelineExportResourceServices(store: ProjectStore, {
     if (rangeIssue) throw new AppError(rangeIssue.code, rangeIssue.message, rangeIssue.status);
     const frames = outputFrames(input, timeline), space = readSpace();
     const raster = timelineExport4KFrameRateSupported(timeline.fps) ? rasterContext(timeline, input) : undefined;
+    const resolutions = projectSupports4kExport(store.db) ? TIMELINE_EXPORT_RESOLUTIONS : TIMELINE_LEGACY_EXPORT_RESOLUTIONS;
     return {
       projectId: input.projectId, timelineId: timeline.id, timelineRevision: timeline.revision,
       expectedRevision: input.expectedRevision, fps: timeline.fps, availableBytes: space.targetBytes,
-      estimates: TIMELINE_EXPORT_RESOLUTIONS.map(resolution => estimateTimelineExportRow(timeline,
+      estimates: resolutions.map(resolution => estimateTimelineExportRow(timeline,
         {profileId: input.profileId, rateControl: input.rateControl, resolution}, frames, space.targetBytes, memoryAllows, raster, space)),
     };
   }

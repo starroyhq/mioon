@@ -15,6 +15,7 @@ import {createTimelineLoudnessTransactions} from './timeline-loudness-transactio
 import {hasSelectedTimelineExportRange,timelineExportRangeBoundsIssue} from './timeline-export-range.ts';
 import {freezeFormat5RenderSnapshot} from './format5-timeline-render.ts';
 import {createTimelineExportResourceServices, readTimelineExportBasis, timelineExportResourceError} from './timeline-export-estimate.ts';
+import {assertProjectTimelineOutputLimits} from './timeline-export-format.ts';
 import {timeline4kImageStagingIssue} from './timeline-image-staging.ts';
 import {sequenceExportBindingHash} from './timeline-preflight.ts';
 import {createAgentTimelineMoveBoundary, createAgentTimelineGainBoundary} from './agent/timeline-edit-domain.ts';
@@ -401,8 +402,9 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
  function checkFormat5RenderResources(input: TimelineMutationInput): void{
   if(input.purpose!=='export')return;
   const basis=readTimelineExportBasis(store as ProjectStore,input.projectId);
-  if(!basis||basis.revision!==input.expectedRevision||basis.durationFrames===0||
-     timelineExportRangeBoundsIssue(input,basis.durationFrames))return;
+  if(!basis||basis.revision!==input.expectedRevision)return;
+  assertProjectTimelineOutputLimits(db,basis,input.exportSettings);
+  if(basis.durationFrames===0||timelineExportRangeBoundsIssue(input,basis.durationFrames))return;
   const problem=resources.selectedIssue(input,basis);
   if(problem)throw timelineExportResourceError(problem);
  }
@@ -434,6 +436,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
   if(!timeline.clips.length)throw new AppError('EMPTY_TIMELINE','请先向时间线添加片段');
   const rangeIssue=timelineExportRangeBoundsIssue(input,timeline.durationFrames);
   if(rangeIssue)throw new AppError(rangeIssue.code as string,rangeIssue.message as string,rangeIssue.status as number);
+  assertProjectTimelineOutputLimits(db,timeline,input.exportSettings);
   if(input.purpose==='export'){
    const problem=resources.selectedIssue(input,timeline);
    if(problem)throw timelineExportResourceError(problem);
@@ -681,6 +684,7 @@ export function createTimelineServices(store: TimelineStore,{required,check,hash
     if(!timeline.clips.length)throw new AppError('EMPTY_TIMELINE','请先向时间线添加片段');
     const rangeIssue=timelineExportRangeBoundsIssue(input,timeline.durationFrames);
     if(rangeIssue)throw new AppError(rangeIssue.code as string,rangeIssue.message as string,rangeIssue.status as number);
+    assertProjectTimelineOutputLimits(db,timeline,input.exportSettings);
    }catch{
     // A DB-only refusal must pass through the original transaction so its
     // not-applied proof retains the same rollback/owner/receipt evidence.
