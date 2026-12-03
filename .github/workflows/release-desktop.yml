@@ -90,6 +90,17 @@ jobs:
           fi
           SAME_CHECKS_WORKFLOW="$same_checks" node "$evidence_script"
 
+      - name: Check main macOS nightly release evidence
+        continue-on-error: ${{ steps.release.outputs.should_publish != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIOON_RELEASE_SHA: ${{ steps.release.outputs.release_sha }}
+        run: |
+          evidence_script="$RUNNER_TEMP/mioon-release-nightly-evidence.ts"
+          git show "$GITHUB_WORKFLOW_SHA:.github/scripts/release-nightly-evidence.ts" > "$evidence_script"
+          node "$evidence_script"
+
       - name: Upload source check decision
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

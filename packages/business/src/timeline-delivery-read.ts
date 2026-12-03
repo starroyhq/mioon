@@ -8,6 +8,9 @@ import {floatSnapshotSha256} from './timeline-float-outcome.ts';
 import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import {timelineDeliveryContentDisposition, timelineRenderDeliveryFields} from '@mioon/contracts/timeline-delivery';
+import {AppError} from '../../contracts/src/app-error.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
+import {timelineLimitError} from './timeline-format5-render-limits.ts';
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const RENDER_BYTES = 4 * 1024 * 1024;
@@ -101,16 +104,21 @@ function readTimelineExportOutputCore(
     const projectId = row.projectId;
     const record = parse(row.data);
     if (!object(record) || record.id !== requested.exportId || record.projectId !== projectId ||
-        record.mode !== 'timeline' || record.purpose !== 'export' || record.status !== 'succeeded' ||
-        !uuid(record.assetId) || requested.assetId !== undefined && record.assetId !== requested.assetId || record.url !== `/media/${record.assetId}` ||
+        record.mode !== 'timeline' || record.purpose !== 'export' ||
+        requested.assetId !== undefined && record.assetId !== requested.assetId ||
         typeof record.requestId !== 'string' || record.requestId.length < 8 || record.requestId.length > 200 ||
         !object(record.snapshot)) return null;
-    const assetId = record.assetId;
     const fields = timelineRenderDeliveryFields(record.snapshot);
     if (requireName && typeof fields.deliveryName !== 'string') return null;
     const input = {projectId, requestId: record.requestId, purpose: record.purpose, expectedRevision: record.timelineRevision,
       exportId: record.id, ...fields};
-    if (!guards.isTimelineRenderRecord(record, input)) return null;
+    if (record.status !== 'succeeded' || !guards.isTimelineRenderRecord(record, input)) {
+      const limit=retainedFormat5RenderLimit(db,record,{id:requested.exportId,projectId,input});
+      if(limit)throw timelineLimitError(limit);
+      return null;
+    }
+    if (!uuid(record.assetId) || record.url !== `/media/${record.assetId}`) return null;
+    const assetId = record.assetId;
 
     const receiptRow: unknown = db.prepare(`SELECT ${bounded('requestId', 800)},${bounded('requestHash', 64)},${bounded('response', RENDER_BYTES)} FROM timeline_requests WHERE requestId=? LIMIT 1`).get(record.requestId);
     if (!object(receiptRow) || receiptRow.requestId !== record.requestId || typeof receiptRow.requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(receiptRow.requestHash)) return null;
@@ -133,7 +141,8 @@ function readTimelineExportOutputCore(
     const identityDigest = createHash('sha256').update(JSON.stringify([row.data, receiptRow.requestHash, receiptRow.response, asset])).digest('hex');
     return Object.freeze({exportId: requested.exportId, assetId, projectId,
       ...mediaLocatorFields(asset), record, asset, snapshot: record.snapshot, identityDigest});
-  } catch {
+  } catch (error) {
+    if(error instanceof AppError&&error.code==='TIMELINE_LIMIT'&&error.status===409)throw error;
     return null;
   } finally {
     if (!outer && db.isOpen && db.isTransaction) db.exec('COMMIT');

@@ -301,6 +301,19 @@ test('macOS desktop group is an explicit reviewed manifest limited to macOS', as
   await assert.rejects(discoverTests(root, {suite: 'macos-desktop', platform: 'darwin', files: ['timeline-audio-continuous-types.test.ts']}),
     {code: 'TEST_SELECTION_INVALID'});
 });
+
+test('macOS test children retain an isolated canonical temp directory', {skip: process.platform !== 'darwin'}, async t => {
+  const directory = await mkdtemp(path.join(MACOS_TEST_TMPDIR, 'mioon-tooling-isolation-'));
+  t.after(() => rm(directory, {recursive: true, force: true}));
+  const home = path.join(directory, 'home'), temp = path.join(directory, 'tmp'), alias = path.join(directory, 'alias');
+  await mkdir(home, {mode: 0o700});
+  await mkdir(temp, {mode: 0o700});
+  await symlink(temp, alias);
+  const input = {HOME: home, CFFIXED_USER_HOME: home, TMPDIR: temp};
+  assert.equal(testEnvironment(input).TMPDIR, temp);
+  assert.equal(testEnvironment(input).CFFIXED_USER_HOME, home);
+  assert.equal(testEnvironment({...input, TMPDIR: alias}).TMPDIR, MACOS_TEST_TMPDIR);
+});
 test('macOS media group is the reviewed H0 media set and requires macOS plus the media toolchain', async t => {
   const {directory} = await fixture(t);
   assert.equal(parseArguments(['test', '--suite=macos-media']).suite, 'macos-media');

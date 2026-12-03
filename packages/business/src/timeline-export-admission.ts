@@ -3,6 +3,7 @@ import {AppError,timelineExportCapabilityResultSchema,resolveTimelineExportDeliv
 import {createTimelineRecoveryBoundary} from './timeline-recovery.ts';
 import {createFormat5ExportTicket,format5ExportBlockersFromTimeline,recheckFormat5ExportTicket} from './format5-timeline-export.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
+import {assertFormat5RenderShapeLimits} from './format5-timeline-render.ts';
 import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {inspectTimelineExportCapability} from './timeline-export-capabilities.ts';
@@ -91,6 +92,7 @@ export function createTimelineExportAdmissionServices(store: ExportAdmissionStor
   report.delivery=timeline?resolveTimelineExportDelivery(timeline as never,input.exportSettings):null;
   if(ticket.timelineRevision!==input.expectedRevision){report.status='stale';report.issues=[issue('EXPORT_CAPABILITY_STALE')];return report;}
   if(ticket.blockers.length){report.status='blocked';report.issues=[issue(ticket.blockers[0]!.code as string)];return report;}
+  if(timeline)assertFormat5RenderShapeLimits(timeline,range);
   const result=await inspectOwned(report.delivery,options) as InspectResult;
   const recheck=recheckFormat5ExportTicket(store as never,ticket);
   if(!recheck.ok){report.status='stale';report.issues=[issue('EXPORT_CAPABILITY_STALE')];return report;}
