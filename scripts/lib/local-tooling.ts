@@ -174,6 +174,7 @@ export const MACOS_FOCUS_TEST_FILES: readonly MacOSFocusEntry[] = Object.freeze(
   {file: 'fcp-export.test.ts', step: 'fcp', reason: 'fcp'},
   {file: 'project-output-publication.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'project-output-crash-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
+  {file: 'project-volume-fixture.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'project-copy-startup-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'project-template-server.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'image-generation-recovery.test.ts', step: 'project-volumes', reason: 'volume-fixture'},

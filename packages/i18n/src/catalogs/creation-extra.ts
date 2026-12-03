@@ -24,6 +24,7 @@ export const creationExtraMessages = {
   'tasks.error.providerFailed': { 'zh-Hans': '服务商生成失败', 'zh-Hant': '服務商生成失敗', en: 'The provider could not generate the result', ja: 'プロバイダーでの生成に失敗しました' },
   'tasks.error.submissionUnknown': { 'zh-Hans': '提交状态未确认，可能已受理并计费', 'zh-Hant': '提交狀態未確認，可能已受理並計費', en: 'Submission is unconfirmed; it may have been accepted and billed', ja: '送信状態が未確認です。受理・課金済みの可能性があります' },
   'tasks.error.outputFailed': { 'zh-Hans': '结果写入失败', 'zh-Hant': '結果寫入失敗', en: 'The result could not be written', ja: '結果を書き込めませんでした' },
+  'tasks.error.outputCompanionConflict': { 'zh-Hans': '保存位置已有同名文件的附加信息，已保留现有文件。', en: 'The destination has conflicting file metadata. Existing files were kept.', ja: '保存先に競合するファイルの付加情報があるため、既存のファイルを残しました。', 'zh-Hant': '儲存位置已有同名檔案的附加資訊，已保留現有檔案。' },
   'tasks.error.exportCancelled': { 'zh-Hans': '导出已取消', 'zh-Hant': '匯出已取消', en: 'The export was cancelled', ja: 'エクスポートはキャンセルされました' },
   'tasks.error.network': { 'zh-Hans': '连接中断，原任务结果未确认', 'zh-Hant': '連線中斷，原工作結果未確認', en: 'The connection was interrupted; the original task result is unconfirmed', ja: '接続が中断しました。元のタスクの結果は未確認です' },
   'tasks.error.authorization': { 'zh-Hans': '服务商鉴权失败', 'zh-Hant': '服務商驗證失敗', en: 'Provider authentication failed', ja: 'プロバイダーの認証に失敗しました' },

@@ -60,6 +60,10 @@ test('stored uncertainty notices re-render without changing filenames, outcomes,
     assert.equal(renderMessage(locale, message('shell.confirm.switchProject')), translate(locale, 'shell.confirm.switchProject'));
   }
   assert.equal(outputs.size, 4); assert.deepEqual(notice, before);
+  const conflict = importFeedback(input, 1, { kind: 'rejected', code: 'OUTPUT_COMPANION_CONFLICT' });
+  for (const locale of LOCALES) {
+    assert.ok(renderImportFeedback(locale, conflict).endsWith(translate(locale, 'redesign.export.failure.companionConflict')));
+  }
 });
 
 test('shell component controllers are not keyed or reconstructed by locale', () => {

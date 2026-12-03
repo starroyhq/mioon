@@ -27,6 +27,7 @@ const darwinGate = /(?:process\.platform|(?:os\.)?platform\(\))[^\n]*['"]darwin[
 const macOSOnlySeconds = new Map([
   ['fcp-export.test.ts', 131],
   ['project-release-downgrade.test.ts', 113],
+  ['project-volume-fixture.test.ts', 10],
   ['desktop-cli-install.test.ts', 20],
   ['desktop-cli-launcher.test.ts', 20],
   ['desktop-external-agents-host.test.ts', 5],
