@@ -289,7 +289,7 @@ const textOf = (tree: unknown): string => Array.isArray(tree) ? (tree as unknown
 const panelSource = readFileSync(new URL('../apps/web/src/TimelineExportPreflight.tsx', import.meta.url), 'utf8');
 function renderPanel(props: Record<string, unknown>): RenderNode {
   const module: {exports: {default?: unknown}} = { exports: {} }; const react: Record<string, unknown> = { createElement: element }; react.default = react;
-  Function('module', 'exports', 'require', transformSync(panelSource, { loader: 'tsx', format: 'cjs' }).code)(module, module.exports, (name: string) => name === './i18n/I18nProvider.tsx' ? i18nTestModule() : name === 'react' ? react : name.endsWith('export-preflight-state.ts') ? preflightState : name.endsWith('export-delivery-state.ts') ? deliveryHistory : name.endsWith('export-settings-state.ts') ? exportSettings : name.endsWith('export-range-state.ts') ? rangeState : name.endsWith('icons.tsx') ? { __esModule: true, default: 'Icon' } : { Button: 'Button' });
+  Function('module', 'exports', 'require', transformSync(panelSource, { loader: 'tsx', format: 'cjs' }).code)(module, module.exports, (name: string) => name === './i18n/I18nProvider.tsx' ? i18nTestModule() : name === 'react' ? react : name.endsWith('export-preflight-state.ts') ? preflightState : name.endsWith('export-delivery-state.ts') ? deliveryHistory : name.endsWith('export-settings-state.ts') ? exportSettings : name.endsWith('export-range-state.ts') ? rangeState : name.endsWith('icons.tsx') ? { __esModule: true, default: 'Icon' } : { Button: 'Button', WorkbenchButton: 'WorkbenchButton' });
   return ((module.exports as {default: (props: Record<string, unknown>) => RenderNode}).default)({ canCheck: true, onCheck() {}, onExport() {}, ...props });
 }
 
@@ -361,14 +361,32 @@ test('confirmation consumes its binding before prepare settles and shows the dis
 
 test('unconfirmed preparation exposes read-only check and explicit recovery in the result panel', () => {
   const actions: string[] = [];
-  const panel = renderPanel({pendingExport:true, pendingRecovery:'retained original',
-    onRetryPending: () => actions.push('check'), onContinuePending: () => actions.push('resume')});
+  const props = {pendingExport:true, pendingRecovery:'retained original',
+    onRetryPending: () => actions.push('check'), onContinuePending: () => actions.push('resume')};
+  const panel = renderPanel(props);
+  const check = findNode(panel.props.pendingRecoveryActions, 'reload-local-delivery');
+  const resume = findNode(panel.props.pendingRecoveryActions, 'recover-original-delivery');
+  assert.equal(check.type, 'WorkbenchButton');
+  assert.equal(check.props.variant, 'secondary');
+  assert.equal(resume.type, 'WorkbenchButton');
+  assert.equal(resume.props.variant, 'primary');
   assert.deepEqual(actions, []);
-  (findNode(panel.props.pendingRecovery, 'reload-local-delivery').props.onClick as () => void)();
+  (check.props.onClick as () => void)();
   assert.deepEqual(actions, ['check']);
-  (findNode(panel.props.pendingRecovery, 'recover-original-delivery').props.onClick as () => void)();
+  (resume.props.onClick as () => void)();
   assert.deepEqual(actions, ['check','resume']);
   assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+
+  const unavailable = renderPanel({...props, pendingExportCheck: {kind: 'unavailable'}});
+  assert.match(textOf(unavailable.props.pendingRecovery), /暂时查不到上次的导出/);
+  const retry = findNode(unavailable.props.pendingRecoveryActions, 'retry-pending-export');
+  assert.equal(retry.props.variant, 'secondary');
+  assert.equal(nodes(unavailable.props.pendingRecoveryActions).some(node => node.props.variant === 'primary'), false);
+
+  const notExecuted = renderPanel({...props, pendingExportCheck: {kind: 'not_executed'}});
+  assert.equal(notExecuted.props.pendingRecovery, null);
+  assert.equal(notExecuted.props.pendingRecoveryActions, null);
+  assert.equal(findNode(notExecuted, 'continue-pending-export').props.variant, 'primary');
 });
 
 test('primary settings precede optional recovery while recovery needing attention remains open',()=>{
