@@ -132,6 +132,21 @@ test('confirmation shows the frozen selected range and checks all source scope',
   const invalid = View({ rangeError: 'Invalid range', canCheck: true }); assert.equal(nodes(invalid).find(node => node.props['data-testid'] === 'preflight-check')!.props.disabled, true);
 });
 
+test('time limit is shown at duration and a recovered intent can be discarded', () => {
+  const View = component('TimelineExportPreflight.tsx').default;
+  const limitIssue = {limit:'durationFrames',actual:18001,maximum:18000};
+  let discarded = false;
+  const tree = View({state:{phase:'blocked', error:true, errorCode:'TIMELINE_LIMIT', capabilityPhase:'blocked', limitIssue},
+    exportSettings:TIMELINE_EXPORT_DEFAULT_SETTINGS,pendingExportCheck:{kind:'retained_limit',limitIssue},onDiscardPending:()=>{discarded=true;}});
+  assert.ok(nodes(tree).some(node=>node.type==='h3'&&textOf(node)==='总时长'));
+  assert.ok(nodes(tree).some(node=>node.props.role==='alert'&&textOf(node)==='时间线长 10:01，超过 10 分钟的上限，请缩短后再试。'));
+  assert.equal(nodes(tree).some(node=>node.props['data-testid']==='export-capability-status'),false);
+  const discard = nodes(tree).find(node=>node.props['data-testid']==='discard-pending-export')!;
+  assert.equal(discard.props.disabled,undefined);
+  (discard.props.onClick as ()=>void)();
+  assert.equal(discarded,true);
+});
+
 test('named and unnamed export history display immutable selected or original whole range while previews stay range-free', () => {
   const View = component('ExportHistoryList.tsx').default;
   const timeline = { width: 720, height: 1280, fps: 30, durationFrames: 120 };

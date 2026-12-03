@@ -19,11 +19,22 @@ function fixture({ rejected = false, pending = false, gated = false }: {rejected
   const waiting = new Promise<void>(done => { resolve = done; });
   const finalContext = { scope: 'owner', projectId, revision: 4, rangeVersion: 9, exportRange: finalRange };
   const binding = { projectId, expectedRevision: 4, exportRange: sampleRange };
+  let submission: typeof binding | null = null, consumed = false;
+  const samplePreflight = {
+    setContext() {},
+    takeExportBinding(value: unknown) {
+      assert.equal(value, binding);
+      if (consumed) return null;
+      consumed = true;
+      return (submission = structuredClone(binding));
+    },
+    finishSubmission(input: unknown) { assert.equal(input, submission); submission = null; },
+  };
   const env = { msg, locale: 'ja', isTimelineRenderRecord, isExportPreviewRange,
     dataRef: { current: { timeline: (record as {snapshot: {timeline: unknown}}).snapshot.timeline } }, dirtyRef: { current: false }, timelineFormatRef: { current: null },
     sampleExportContext: () => ({ ...finalContext, exportRange: sampleRange }), exportCheckContext: () => finalContext,
     sampleExportContextKey: () => liveKey,
-    sampleExportPreflight: { controller: { setContext() {}, takeExportBinding(value: unknown) { assert.equal(value, binding); return structuredClone(binding); } } },
+    sampleExportPreflight: { controller: samplePreflight },
     exportPreflight: { controller: { setContext() { assert.fail('sample must not mutate final preflight'); } } },
     isBusy: () => false, pendingForProject: () => pending ? [{ key: 'timeline:render:export' }] : [],
     currentProject: { current: projectId }, workspaceRef: { current: { restored: false } }, panelIntent: { current: 1 },
@@ -38,14 +49,14 @@ function fixture({ rejected = false, pending = false, gated = false }: {rejected
     setDeliveryAttempt() {}, setShowExports() {}, notify() {}, openTasks() {}, openExportHistory() { history.push(true); }, run() { assert.fail('normal workspace must use durable local delivery'); },
   };
   const render = execute('  async function renderTimeline(', '  async function previewSource(', env) as Render;
-  return { render, binding, finalContext, calls, history, attempt: () => attempt!, change: () => { liveKey = 'sample-two'; }, resolve };
+  return { render, binding, finalContext, calls, history, attempt: () => attempt!, submitting: () => submission !== null, change: () => { liveKey = 'sample-two'; }, resolve };
 }
 test('actual sample submission freezes exact short input through durable path without touching final range or opening history', async () => {
   const f = fixture(), before = structuredClone(f.finalContext);
   await f.render('export', f.binding, undefined, true);
   assert.deepEqual(f.finalContext, before); assert.equal(f.calls.length, 1);
   assert.deepEqual(f.calls[0].exportRange, { startFrame: 0, endFrame: 30 }); assert.equal(f.calls[0].purpose, 'export');
-  assert.equal(f.attempt().exportId, id(10)); assert.equal(f.attempt().input.requestId, f.calls[0].requestId); assert.equal(f.history.length, 0);
+  assert.equal(f.submitting(), false); assert.equal(f.attempt().exportId, id(10)); assert.equal(f.attempt().input.requestId, f.calls[0].requestId); assert.equal(f.history.length, 0);
 });
 test('failure and pending recovery never alter final range or silently submit a second request', async () => {
   for (const options of [{ rejected: true }, { pending: true }]) {
@@ -58,8 +69,8 @@ test('failure and pending recovery never alter final range or silently submit a 
 });
 test('sample settings/range changes while durable prepare waits prevent execution', async () => {
   const f = fixture({ gated: true }), waiting = f.render('export', f.binding, undefined, true);
-  f.change(); f.resolve(); await waiting;
-  assert.equal(f.attempt().receipt, null); assert.deepEqual(f.finalContext.exportRange, { startFrame: 0, endFrame: 60 });
+  assert.equal(f.submitting(), true); f.change(); f.resolve(); await waiting;
+  assert.equal(f.submitting(), false); assert.equal(f.attempt().receipt, null); assert.deepEqual(f.finalContext.exportRange, { startFrame: 0, endFrame: 60 });
 });
 test('actual trial-range setter owns only trial state; timeline preview excludes selected-range exports', () => {
   let draft: unknown = null;
