@@ -220,6 +220,34 @@ test('cancel confirms owned work and removes its stage, and retry has an exact s
   assert.deepEqual(f.processing.retry(request), {taskId: task.taskId});
 });
 
+test('two project processing services share one scheduler slot through a complete render', async t => {
+  const scheduler = createProcessingScheduler();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let secondStarted = false;
+  const first = await fixture(t, {scheduler, engine: {...fakeEngine, render: async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return fakeEngine.render(...args);
+  }}});
+  const second = await fixture(t, {scheduler, engine: {...fakeEngine, render: async (...args) => {
+    secondStarted = true;
+    return fakeEngine.render(...args);
+  }}});
+  try {
+    first.direction('reverse');
+    await entered.promise;
+    second.direction('reverse');
+    const queued = await until(() => second.processing.list({projectId: second.projectId}).items.find(item => item.status === 'queued'));
+    assert.equal(secondStarted, false);
+    assert.equal(first.processing.list({projectId: first.projectId}).items[0]?.status, 'running');
+    release.resolve();
+    const firstTask = first.processing.list({projectId: first.projectId}).items[0]!;
+    assert.equal((await first.processing.wait({projectId: first.projectId, taskId: firstTask.taskId})).item.status, 'ready');
+    assert.equal((await second.processing.wait({projectId: second.projectId, taskId: queued.taskId})).item.status, 'ready');
+    assert.equal(secondStarted, true);
+  } finally {release.resolve();}
+});
+
 test('source bytes changed while a task waits for admission and the original ID reopens without retry', async t => {
   const scheduler = createProcessingScheduler();
   const blocker = new AbortController();

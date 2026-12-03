@@ -1,13 +1,14 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {lstatSync, realpathSync} from 'node:fs';
 import {AppError} from '../../contracts/src/app-error.ts';
+import {BACKGROUND_TASK_INDEX_LIMITS} from '../../contracts/src/project-registry.ts';
 import {parseVideoBinding} from '../../contracts/src/video-providers.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {assertProjectStore} from './store-runtime.ts';
 import {agentTaskJobBinding} from './agent/task-effects-v2.ts';
 import {mioTable} from './agent/mio-table-layout.ts';
 import {isSqliteReadOnly, SQLITE_READONLY_DBMOVED} from './project-file/errors.ts';
-import {subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
+import {isIndexedBackgroundTask, MAX_ACTIVE_TIMELINE_PROCESSING_TASKS, subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
 import type {BackgroundTaskKind, BackgroundTaskRef} from './background-task-events.ts';
 
 export interface TaskProjection extends BackgroundTaskRef {
@@ -26,7 +27,9 @@ export interface ProjectBackgroundState {
   dispose(): void;
 }
 type Row = Record<string, unknown>;
-const PROJECT_LIMIT = 512;
+const PROJECT_LIMIT = BACKGROUND_TASK_INDEX_LIMITS.project;
+const indexCapacity = () => new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
+const processingCapacity = () => new AppError('SPEED_PROCESSING_UNAVAILABLE', '待查证的变速任务过多。', 409);
 const tables = {job: 'jobs', export: 'exports', edit_task: 'edit_tasks', image_task: 'image_tasks',
   frame_task: 'frame_tasks', scene_task: 'scene_tasks', subject_variant_batch: 'subject_variant_batches',
   'timeline-processing': 'timeline_processing_tasks'} as const;
@@ -256,6 +259,12 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     trim();
     if (changed) notify();
   };
+  const assertCapacity = (tasks: readonly TaskProjection[]) => {
+    const pending = tasks.filter(task => task.classification !== 'terminal');
+    const indexed = pending.filter(isIndexedBackgroundTask).length;
+    if (indexed > PROJECT_LIMIT) throw indexCapacity();
+    if (pending.length - indexed > MAX_ACTIVE_TIMELINE_PROCESSING_TASKS) throw processingCapacity();
+  };
   for (const [kind, table] of Object.entries(tables) as [BackgroundTaskKind, string][]) {
     if (kind === 'timeline-processing' && !hasTimelineProcessing) continue;
     const unfinished = kind === 'job' ? `CASE WHEN json_valid(data) THEN
@@ -269,26 +278,24 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
             ON t.requestId=i.imageRequestId AND t.projectId=i.projectId WHERE i.batchId=subject_variant_batches.id AND i.projectId=subject_variant_batches.projectId
             AND i.versionId IS NULL AND (t.id IS NULL OR t.state NOT IN ('failed','cancelled_before_dispatch')))`
             : "state NOT IN ('succeeded','failed','cancelled','cancelled_before_start','cancelled_before_dispatch','undone')";
-    const rows = db.prepare(`SELECT ${columns(kind)} FROM ${table} WHERE ${unfinished} ORDER BY id LIMIT ${PROJECT_LIMIT + 1}`).all();
+    const limit = kind === 'timeline-processing' ? MAX_ACTIVE_TIMELINE_PROCESSING_TASKS : PROJECT_LIMIT;
+    const rows = db.prepare(`SELECT ${columns(kind)} FROM ${table} WHERE ${unfinished} ORDER BY id LIMIT ?`).all(limit + 1);
     // Do not let malformed candidates that classify as terminal consume this
     // bounded page and silently hide later genuine unfinished identities.
-    if (rows.length > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
+    if (rows.length > limit) throw kind === 'timeline-processing' ? processingCapacity() : indexCapacity();
     for (const row of rows) {
       const ref = {kind, taskId: String(row.id)}, value = classify(ref, row);
       if (value.classification !== 'terminal') cache.set(key(ref), value);
     }
-    if (cache.size > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
   }
+  assertCapacity(snapshot());
   const unsubscribe = subscribeBackgroundTaskChanges(db, refs => {
     // A successful explicit recovery/terminal write can retire a pause. A due
     // metadata refresh alone cannot prove the unavailable owner recovered.
     for (const ref of refs) paused.delete(key(ref));
     refresh(refs);
   });
-  const unbindAdmission = subscribeBackgroundTaskAdmission(db, refs => {
-    const count = preview(refs).filter(task => task.classification !== 'terminal').length;
-    if (count > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
-  });
+  const unbindAdmission = subscribeBackgroundTaskAdmission(db, refs => assertCapacity(preview(refs)));
   const unbindUncertainty = subscribeBackgroundTaskUncertainty(db, refs => {
     const errors: unknown[] = [];
     for (const ref of refs) if (cache.get(key(ref))?.classification !== 'terminal') try {instances.get(db)?.pause(ref, 'BACKGROUND_TASK_INDEX_UNCERTAIN');} catch (error) {errors.push(error);}

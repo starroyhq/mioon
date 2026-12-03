@@ -38,9 +38,9 @@ function fixture(t: TestContext) {
   };
   return {root, start};
 }
-function records(dataDir: string, projectId: string, text = 'not a SQLite history database'): string {
+function records(dataDir: string, projectId: string, text = 'not a SQLite history database', name = 'history.db'): string {
   const folder = path.join(dataDir, PROJECT_RECORDS_DIRECTORY, projectId);
-  mkdirSync(folder, {recursive: true, mode: 0o700}); writeFileSync(path.join(folder, 'history.db'), text, {mode: 0o600});
+  mkdirSync(folder, {recursive: true, mode: 0o700}); writeFileSync(path.join(folder, name), text, {mode: 0o600});
   return folder;
 }
 function tombstone(dataDir: string): string {
@@ -81,7 +81,7 @@ function hotSuperJournal(folder: string): void {
   writeFileSync(superFile, `${journal}\0`);
 }
 
-test('application list/delete use real orphan records without opening their invalid history or any project', async t => {
+test('listing leaves orphan records intact; deletion refuses unreadable history and permits records without history', async t => {
   const f = fixture(t), dataDir = path.join(f.root, 'app'), orphan = randomUUID(), registered = randomUUID();
   const orphanFolder=records(dataDir, orphan),backupFolder=path.join(orphanFolder,'backups',randomUUID());
   mkdirSync(backupFolder,{recursive:true,mode:0o700});writeFileSync(path.join(backupFolder,'project.mioon'),'backup bytes, no reader',{mode:0o600});
@@ -100,6 +100,11 @@ test('application list/delete use real orphan records without opening their inva
   assert.equal(snapshot.records.find(row => row.projectId === registered)?.name, 'Named project');
   assert.equal(snapshot.records.find(row => row.projectId === registered)?.projectFile, missingFile);
   assert.deepEqual(tree(path.join(dataDir, PROJECT_RECORDS_DIRECTORY)), before);
+  const blocked = await rpc(server, 'local.records.delete', deletion(snapshot, orphan));
+  refused(blocked, 409, 'LOCAL_RECORDS_IN_USE');
+  assert.deepEqual(blocked.body.error?.details, {projectId: orphan, reason: 'PROCESSING_HISTORY_UNVERIFIED'});
+  assert.deepEqual(tree(path.join(dataDir, PROJECT_RECORDS_DIRECTORY)), before);
+  rmSync(path.join(orphanFolder, 'history.db'));
   const result = await rpc(server, 'local.records.delete', deletion(snapshot, orphan));
   assert.equal(result.status, 200); assert.deepEqual(localRecordsDeleteResponseSchema.parse(result.body.data),
     {projectId: orphan, deleted: true, appLibraryScope: snapshot.appLibraryScope, instanceId: snapshot.instanceId});
@@ -126,7 +131,7 @@ test('strict input, authentication, origin and both expected identities reject b
 });
 
 test('the same origin/token after a same-library restart rejects the old instance before any file effect', async t => {
-  const f = fixture(t), dataDir = path.join(f.root, 'app'), projectId = randomUUID(); records(dataDir, projectId);
+  const f = fixture(t), dataDir = path.join(f.root, 'app'), projectId = randomUUID(); records(dataDir, projectId, 'safe orphan', 'keep');
   const first = await f.start(dataDir), old = await list(first.server), port = first.server.port;
   await first.server.close(); const {server} = await f.start(dataDir, port);
   tombstone(dataDir); const before = tree(path.join(dataDir, PROJECT_RECORDS_DIRECTORY));
@@ -139,7 +144,7 @@ test('the same origin/token after a same-library restart rejects the old instanc
 
 test('a replacement library on the identical origin/token cannot execute an old confirmation for its same project ID', async t => {
   const f = fixture(t), dataA = path.join(f.root, 'app-a'), dataB = path.join(f.root, 'app-b'), projectId = randomUUID();
-  records(dataA, projectId, 'A only'); records(dataB, projectId, 'B only');
+  records(dataA, projectId, 'A only'); records(dataB, projectId, 'B only', 'keep');
   const first = await f.start(dataA), old = await list(first.server), port = first.server.port;
   await first.server.close(); const {server} = await f.start(dataB, port);
   tombstone(dataB); const beforeA = tree(dataA), beforeB = tree(path.join(dataB, PROJECT_RECORDS_DIRECTORY));
@@ -187,7 +192,7 @@ test('a local-record operation at a project address is rejected before project/h
 });
 
 test('an uncertain deletion result cannot be fabricated as not-found, not-applied or successful receipt', async t => {
-  const f = fixture(t), dataDir = path.join(f.root, 'app'), id = randomUUID(), folder = records(dataDir, id);
+  const f = fixture(t), dataDir = path.join(f.root, 'app'), id = randomUUID(), folder = records(dataDir, id, 'safe orphan', 'keep');
   const library = openAppLibrary({dataDir}); t.after(() => library.close());
   const identity = {appLibraryScope: 'a'.repeat(64), instanceId: randomUUID()}; let calls = 0;
   const service = createLocalRecordRpc({readIdentity: () => identity, assertMutationAllowed: createProjectServiceApplication(library).assertMutationAllowed,
@@ -203,7 +208,7 @@ test('an uncertain deletion result cannot be fabricated as not-found, not-applie
 });
 
 test('owner retirement after rename refuses rm and reports unknown while the confirmed tombstone remains recoverable', async t => {
-  const f = fixture(t), dataDir = path.join(f.root, 'app'), id = randomUUID(), folder = records(dataDir, id, 'retain until recovery');
+  const f = fixture(t), dataDir = path.join(f.root, 'app'), id = randomUUID(), folder = records(dataDir, id, 'retain until recovery', 'keep');
   const library = openAppLibrary({dataDir}); t.after(() => library.close());
   const owner = createProjectServiceApplication(library).assertMutationAllowed;
   const identity = {appLibraryScope: 'a'.repeat(64), instanceId: randomUUID()}; let guards = 0;
@@ -218,7 +223,7 @@ test('owner retirement after rename refuses rm and reports unknown while the con
   assert.equal(guards, 3); assert.equal(existsSync(folder), false);
   const remaining = readdirSync(path.dirname(folder)); assert.equal(remaining.length, 1);
   assert.match(remaining[0]!, new RegExp(`^\\.deleting-${id}-[0-9a-f-]{36}$`, 'u'));
-  assert.equal(readFileSync(path.join(path.dirname(folder), remaining[0]!, 'history.db'), 'utf8'), 'retain until recovery');
+  assert.equal(readFileSync(path.join(path.dirname(folder), remaining[0]!, 'keep'), 'utf8'), 'retain until recovery');
   await assert.rejects(service.call('local.records.list', {}));
   const reopened = openAppLibrary({dataDir}); t.after(() => reopened.close());
   assert.deepEqual(await reopened.localRecords.list(), []); assert.deepEqual(readdirSync(path.dirname(folder)), []);

@@ -9,6 +9,7 @@ import {isProjectId, PROJECT_RECORDS_DIRECTORY} from '../../../contracts/src/pro
 import {localRecordsEntrySchema} from '../../../contracts/src/project-registry.ts';
 import type {LocalRecordsEntry, ProjectFileIdentity, RecentProject} from '../../../contracts/src/project-registry.ts';
 import {isSuperJournalInUse, superJournalsIn} from '../project-file/index.ts';
+import {inspectClosedHistoryProcessing} from '../project-file/closed-copy.ts';
 import {FORMAT4_RESTORE_ACTIVE} from '../project-file/format4-backup.ts';
 import {appLibraryError} from './errors.ts';
 import {sameProjectFileIdentity} from './identity.ts';
@@ -200,6 +201,14 @@ export function createLocalRecords({dataDir, registry, identity, isProjectOpen, 
       if (lstatSync(path.join(folder, FORMAT4_RESTORE_ACTIVE), {throwIfNoEntry: false})) throw appLibraryError('LOCAL_RECORDS_IN_USE', {projectId});
       if (hasSuperJournalInUse(folder)) throw appLibraryError('LOCAL_RECORDS_SUPER_JOURNAL', {projectId});
       validatePrivateDirectory(folder);
+      // A cold history can own an interrupted processing attempt without an
+      // application index entry. Keep both the attempt and unreadable evidence.
+      let pending: boolean;
+      try {pending = inspectClosedHistoryProcessing(folder, projectId);}
+      catch {throw new AppError('LOCAL_RECORDS_IN_USE', '无法确认本机记录里的变速处理状态，请先重新打开项目。', 409,
+        {projectId, reason: 'PROCESSING_HISTORY_UNVERIFIED'});}
+      if (pending) throw new AppError('LOCAL_RECORDS_IN_USE', '本机记录里有未查证的变速任务，请先重新打开项目。', 409,
+        {projectId, reason: 'PROCESSING_TASK_PENDING'});
       // Renamed first, so a removal that stops halfway never leaves a records
       // folder the kernel would open again; list() and delete() sweep the rest.
       const tombstone = path.join(recordsDir, `.deleting-${projectId}-${randomUUID()}`);
