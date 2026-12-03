@@ -42,6 +42,16 @@ function receipt(f: DeliveryFixture){
 }
 const rejects=(schema: {safeParse(value: unknown): {success: boolean}}, value: unknown)=>assert.equal(schema.safeParse(value).success,false);
 
+test('a bound historical failure is an envelope and check result, never a stored outcome',()=>{
+  const f=fixture(), outcome={status:'failed',code:'TIMELINE_LIMIT',details:{limit:'durationFrames',actual:18001,maximum:18000}};
+  const intent={...f.intent,outcome};
+  assert.deepEqual(schemas.envelope.parse({...f.envelope,intent}),{...f.envelope,intent});
+  assert.deepEqual(localDeliveryCheckResultSchema.parse({projectId:f.projectId,intentId:f.intentId,...outcome}),
+    {projectId:f.projectId,intentId:f.intentId,...outcome});
+  rejects(schemas.slot,{...f.slot,intent});
+  rejects(schemas.envelope,{...f.envelope,intent:{...intent,outcome:{...outcome,details:{...outcome.details,extra:'extra'}}}});
+});
+
 test('local title stores invalid-but-bounded raw Unicode exactly without becoming a render schema',()=>{
   for(const deliveryName of ['', ' ', '\t\n\0', 'x'.repeat(121), 'x'.repeat(512), '🎬'.repeat(256), '  e\u0301  ']){
     const raw={deliveryName};assert.deepEqual(localDeliveryDraftRawSchema.parse(raw),raw);

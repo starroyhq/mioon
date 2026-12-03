@@ -226,7 +226,9 @@ export function createExportPreflightController({ read, readCapabilities, getCon
         if (!current(captured)) return null;
         const code = errorCode(error);
         const limitIssue = code === 'TIMELINE_LIMIT' ? readTimelineLimitIssue(property(error, 'details')) : null;
-        emit({ phase: limitIssue ? 'blocked' : 'error', capabilityPhase: state.checkingStep === 'capability' ? (limitIssue ? 'blocked' : 'incomplete') : state.capabilityPhase, checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: code, limitIssue });
+        emit({ phase: limitIssue ? 'blocked' : 'error',
+          ...(limitIssue ? {capabilityPhase:'idle', capability:null, report:null} : {capabilityPhase:state.checkingStep === 'capability' ? 'incomplete' : state.capabilityPhase}),
+          checkingStep: null, binding: null, uncheckedIntent: null, error: preflightErrorMessage(error), errorCode: code, limitIssue });
         if (errorCode(error) === 'UNAUTHORIZED') onUnauthorized();
         return null;
       } finally { if (activeRead === abort) activeRead = null; }

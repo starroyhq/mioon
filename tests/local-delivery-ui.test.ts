@@ -69,6 +69,24 @@ const pendingSupport = (): LocalDeliverySupported => ({...empty(), intentRevisio
   intent: {intentId: id(70), timelineId, baseRevision: 4, draft: null, createdAt: stamp,
     input: {projectId, expectedRevision: 4, requestId: 'original-request', purpose: 'export'}, outcome: {status: 'pending'}}});
 
+test('a historical limit failure leaves autosave available and a checked export can replace the intent', async t => {
+  const pending = pendingSupport();
+  const f = fixture(t,{context:{timelineRevision:5},stored:{...pending,intentTargetStatus:'changed',intent:{...pending.intent!,outcome:{
+    status:'failed',code:'TIMELINE_LIMIT',details:{limit:'durationFrames',actual:18001,maximum:18000},
+  }}}});
+  await f.controller.load();
+  assert.equal(f.state().intentPhase,'failed');
+  assert.equal(f.state().autosavePaused,false);
+  assert.equal(f.state().pending,false);
+  assert.equal(f.controller.canPrepare(),true);
+  assert.equal(await f.controller.recover(),null);
+  assert.deepEqual(f.calls.map(call=>call.method),['get']);
+  const result = await f.controller.submit({...f.input(),requestId:'new-request'});
+  assert.ok(result);
+  assert.deepEqual(f.calls.map(call=>call.method),['get','prepare','execute']);
+  assert.equal(f.state().intentPhase,'accepted');
+});
+
 test('controller checks a retained intent read-only and discards it through the dedicated operation', async t => {
   const f = fixture(t, {stored: pendingSupport()}); await f.controller.load();
   assert.equal((await f.controller.checkIntent())!.status, 'not_executed');

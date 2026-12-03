@@ -25,7 +25,7 @@ export interface LocalDeliveryState {
   deliveryName: string; dirty: boolean; baseline: { timelineId: string; baseRevision: number } | null; baselineConflict: boolean;
   candidate: LocalDeliveryDraftValue | null; savedAt: string | null; draftFailure: LocalDeliveryFailure | null; draftError: string; draftErrorDisplay?: MessageDescriptor;
   autosavePaused: boolean; leaveWithoutSaving: boolean; draftRetry: 'same' | 'current' | null; retainedDraftWrite: LocalDeliveryDraftPut | null;
-  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'error';
+  retainedPreparation: LocalDeliveryPrepare | null; intent: LocalDeliveryIntent | null; intentPhase: 'idle' | 'preparing' | 'pending' | 'executing' | 'accepted' | 'not_applied' | 'failed' | 'error';
   intentUncertain: boolean; intentFailure: LocalDeliveryFailure | null; intentError: string; intentErrorDisplay?: MessageDescriptor; busy: boolean; pending: boolean;
 }
 export interface LocalDeliveryAccepted {
@@ -386,6 +386,10 @@ export function createLocalDeliveryController({ context: initial, getContext, cl
           receive(next, previous, 'intent'); previous = copy(next);
         }
         if (!previous.intent || retained && (previous.intent.intentId !== retained.intentId || !sameRenderRequest(previous.intent, retained))) throw localDeliveryProtocolError();
+        if (previous.intent.outcome.status === 'failed') {
+          emit({intentErrorDisplay:timelineRenderLimitMessage(previous.intent.outcome), intentError:'TIMELINE_LIMIT'});
+          return null;
+        }
         const accepted = previous.intent.outcome.status === 'accepted';
         if (!isCurrent(token) || !context.visible || !context.connected || context.busy || context.timelineId !== token.timelineId ||
             (!accepted && context.timelineRevision !== token.baseRevision)) return null;

@@ -1,6 +1,9 @@
 import {AppError, hasRequestNotAppliedProof, publicValue, schemas} from '@mioon/contracts';
 import {isTimelineMutationResponseFor,timelineRecordFormatOf} from '@mioon/business/timeline-record-format';
 import {freezeFormat5RenderSnapshot} from '../../../../packages/business/src/format5-timeline-render.ts';
+import {retainedFormat5RenderLimit} from '../../../../packages/business/src/timeline-retained-render-limit.ts';
+import type {LocalDeliveryRenderInput} from '@mioon/contracts/local-delivery';
+import {FORMAT5_RENDER_LIMITS} from '../../../../packages/contracts/src/timeline-limits.ts';
 import {FORMAT5_TIMELINE_FORMAT} from '../../../../packages/contracts/src/timeline-replacement.ts';
 import {createLocalDrafts, LocalDraftError, safeLocalDraftError} from '@mioon/business/local-drafts';
 import {createLocalDelivery, LocalDeliveryError, safeLocalDeliveryError} from '@mioon/business/local-delivery';
@@ -64,6 +67,13 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
     const clip = createLocalDrafts({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read(),
       readClipAsset: (projectId, value) => createTimelineRecoveryBoundary(store.db, {projectId}).clipSource(value)}});
+    const boundRenderReceipt = (input: LocalDeliveryRenderInput) => {
+      const saved = readTimelineReceipt(store.db, input, 'timeline.render');
+      if (saved && saved.requestHash !== hash({operation: 'timeline.render', input})) {
+        throw new AppError('IDEMPOTENCY_CONFLICT', '原导出请求身份与内容不一致。', 409);
+      }
+      return saved;
+    };
     const delivery = createLocalDelivery({...common, guards: {ownsLock,
       readTimeline: projectId => createTimelineRecoveryBoundary(store.db, {projectId}).read({sourceSemantics: false}),
       assertRenderAdmission: input => {
@@ -89,15 +99,26 @@ export function createProjectDraftsFactory({store, channel, services, call, owns
         return readTimelineReceipt(store.db, input, 'timeline.render') == null;
       },
       readReceipt: input => {
-        const saved = readTimelineReceipt(store.db, input, 'timeline.render');
+        const saved = boundRenderReceipt(input);
+        return saved ? publicValue(createTimelineRecoveryBoundary(store.db, input).replay('timeline.render', saved.response as string)) : null;
+      },
+      readRetainedLimit: input => {
+        const saved = boundRenderReceipt(input);
         if (!saved) return null;
-        if (saved.requestHash !== hash({operation: 'timeline.render', input})) throw new AppError('IDEMPOTENCY_CONFLICT', '原导出请求身份与内容不一致。', 409);
-        return publicValue(createTimelineRecoveryBoundary(store.db, input).replay('timeline.render', saved.response as string));
+        const receipt = JSON.parse(String(saved.response)) as Record<string, unknown>;
+        const issue = retainedFormat5RenderLimit(store.db, receipt, {projectId: store.projectId, input});
+        if (!issue || receipt.status !== 'queued' || receipt.updatedAt !== receipt.createdAt || receipt.error !== null) return null;
+        const row = store.db.prepare('SELECT data FROM main.exports WHERE id=? AND projectId=? AND length(CAST(data AS BLOB))<=?')
+          .get(receipt.id as string, store.projectId, FORMAT5_RENDER_LIMITS.recordBytes);
+        if (typeof row?.data !== 'string') return null;
+        const record = JSON.parse(row.data) as Record<string, unknown>;
+        if (!retainedFormat5RenderLimit(store.db, record, {id: receipt.id, projectId: store.projectId, input}) ||
+            record.createdAt !== receipt.createdAt || hash(record.snapshot) !== hash(receipt.snapshot)) return null;
+        return {receipt: publicValue(receipt), issue};
       },
       readExportReceipt: input => {
-        const saved = readTimelineReceipt(store.db, input, 'timeline.render');
+        const saved = boundRenderReceipt(input);
         if (!saved) return null;
-        if (saved.requestHash !== hash({operation: 'timeline.render', input})) throw new AppError('IDEMPOTENCY_CONFLICT', '原导出请求身份与内容不一致。', 409);
         const receipt = publicValue(createTimelineRecoveryBoundary(store.db, input).replay('timeline.render', saved.response as string)) as Record<string, unknown>;
         const exportId = receipt?.id;
         if (typeof exportId !== 'string') throw new AppError('INVALID_TIMELINE_SNAPSHOT', '导出回执不可用。', 409);

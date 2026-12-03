@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFile, execFileSync} from 'node:child_process';
 import {createHash, randomUUID} from 'node:crypto';
-import {existsSync, mkdirSync, readFileSync, readdirSync} from 'node:fs';
+import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync} from 'node:fs';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
@@ -12,6 +12,7 @@ import {promisify} from 'node:util';
 import {publicValue} from '../../packages/contracts/src/index.ts';
 import {timelineExportFloatSettingsSchema} from '../../packages/contracts/src/timeline-export-float.ts';
 import {timelineRenderDeliveryFields} from '../../packages/contracts/src/timeline-delivery.ts';
+import type {LocalDeliveryEnvelope,LocalDeliveryExecution,LocalDeliveryRenderInput} from '../../packages/contracts/src/local-delivery.ts';
 import {isTimelineRenderRecordFor} from '../../packages/business/src/timeline-record-format.ts';
 import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../../packages/contracts/src/images.ts';
 import * as currentKernel from '../../packages/business/src/project-file/index.ts';
@@ -24,6 +25,7 @@ import {assertProjectStore} from '../../packages/business/src/store-runtime.ts';
 import {setProjectOutputPublicationTestHooks} from '../../packages/business/src/project-output-publication.ts';
 import {createTimelineServices} from '../../packages/business/src/timeline.ts';
 import {timelineSnapshotHash} from '../../packages/business/src/timeline-preflight.ts';
+import {mediaMtimeMs} from '../../packages/business/src/media-reference/fingerprint.ts';
 import type {Format5Clip} from '../../packages/contracts/src/project-format5.ts';
 import {projectLocation, serverAppDirectories} from '../../apps/server/src/project-host/directories.ts';
 import {png} from './timeline-image-fixtures.ts';
@@ -583,6 +585,134 @@ function fileTreeAt(directory: string): string[] {
   return existsSync(directory) ? readdirSync(directory, {recursive: true, encoding: 'utf8'}).sort() : [];
 }
 
+type DeliveryView = Extract<LocalDeliveryEnvelope,{supported:true}>;
+function localDelivery(server: Server, projectId: string) {
+  const url = server.url + projectApiPath(projectId, 'local-delivery');
+  return async <T = DeliveryView>(route = '', input?: object): Promise<T> => {
+    const response = await fetch(url + (input ? route : '?projectId=' + projectId), {signal:AbortSignal.timeout(30_000),
+      headers:{authorization:'Bearer ' + server.token,'content-type':'application/json'},
+      ...(input ? {method:'POST',body:JSON.stringify(input)} : {})});
+    const packet = await response.json() as {ok:boolean;data:T;error?:{code:string;details:unknown}};
+    if (!packet.ok) throw Object.assign(Error(`local delivery ${route} returned ${response.status} ${packet.error?.code}`),
+      {status:response.status,code:packet.error?.code,details:packet.error?.details});
+    return packet.data;
+  };
+}
+
+function deliveryAuthority({workspaceScope,instanceId,projectId}: DeliveryView) {
+  return {workspaceScope,instanceId,projectId};
+}
+
+function intentAuthority(view: DeliveryView) {
+  assert.ok(view.intent);
+  return {...deliveryAuthority(view),intentId:view.intent.intentId,expectedIntentRevision:view.intentRevision};
+}
+
+function prepareDelivery(delivery: ReturnType<typeof localDelivery>, view: DeliveryView, timelineId: string, input: LocalDeliveryRenderInput) {
+  return delivery('/prepare',{...deliveryAuthority(view),expectedIntentRevision:view.intentRevision,expectedIntentId:view.intent?.intentId??null,
+    intentId:randomUUID(),timelineId,baseRevision:input.expectedRevision,draft:null,input});
+}
+
+async function retainedLocalDeliveryRoundTrip(t: TestContext, startWriter: Start, options: ServerOptions, root: string,
+  newStore: (file:string)=>LimitFixtureStore) {
+  const source = path.join(root,'Short sound.mp4');
+  await exec(process.env.MIOON_FFMPEG_PATH || 'ffmpeg', ['-v','error','-f','lavfi','-i','color=s=96x64:r=30:d=0.5',
+    '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=0.5','-c:v','libx264','-threads:v','1',
+    '-pix_fmt','yuv420p','-c:a','aac','-shortest',source],{timeout:30_000,env:testEnv()});
+  for (const discard of [false,true]) await t.test(discard ? 'explicit discard before a new export' : 'direct replacement by a new export', async () => {
+    const file = fixtureProjectFile(options.projectsDir!,discard ? 'Discard oversized delivery' : 'Replace oversized delivery');
+    const store = newStore(file), {projectId} = store, longClipId = randomUUID();
+    const timelineId = randomUUID(), rootId = randomUUID(), mainTrack = randomUUID(), trackId = randomUUID();
+    const media = path.join(path.dirname(file),'media');
+    const at = limitFixtureDate;
+    try {
+      mkdirSync(media,{mode:0o700});
+      store.tx(()=>{
+        store.put('projects',{id:projectId,name:'Old local delivery',description:'',revision:1,createdAt:at,updatedAt:at});
+        store.put('nodes',{id:rootId,projectId,type:'sequence_root',name:'Synthetic sequence',position:{x:0,y:0},createdAt:at});
+        const clips = [{name:'Short.mp4',mimeType:'video/mp4',bytes:readFileSync(source),hasAudio:true,width:96,height:64},
+          {name:'Still.png',mimeType:'image/png',bytes:png({width:8,height:8}),hasAudio:false,width:8,height:8}].map((asset,index)=>{
+          const {bytes,name,mimeType,hasAudio,width,height} = asset;
+          const assetId = randomUUID(), sourceFile=path.join(media,name), sha256=createHash('sha256').update(bytes).digest('hex');
+          writeFileSync(sourceFile,bytes,{mode:0o600});
+          store.put('assets',{id:assetId,projectId,name,mimeType,hasAudio,hasVideo:true,width,height,sha256,sizeBytes:bytes.length,
+            duration:hasAudio?0.5:null,referenceRevision:1,reference:{pathForm:'relative',path:'media/'+name,volume:null,sizeBytes:bytes.length,
+              mtimeMs:mediaMtimeMs(lstatSync(sourceFile,{bigint:true})),sampledSha256:sha256,fullSha256:sha256},createdAt:at});
+          return {id:index===1?longClipId:randomUUID(),trackId,assetId,name,startFrame:index===1?12:0,durationFrames:index===1?17_989:12,
+            sourceInFrame:0,gain:1,sourceState:'ready',anchor:null,rect:{x:0,y:0,width:720,height:1280},...(hasAudio?{audioRole:'human'}:{})};
+        });
+        store.put('timelines',{id:timelineId,projectId,revision:1,fps:30,width:720,height:1280,durationFrames:18_001,createdAt:at,updatedAt:at,
+          mainTrack:{trackId:mainTrack,sequenceNodeId:rootId},tracks:[{id:mainTrack,name:'V1',kind:'video',orderIndex:0,hidden:false,muted:false},
+            {id:trackId,name:'V2',kind:'video',orderIndex:1,hidden:false,muted:false}],clips});
+        store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
+          .run(timelineId,projectId,rootId,1,JSON.stringify({version:1,board:[],track:[]}));
+      });
+    } finally {store.close();}
+    const oldRequest = {...renderLimitInput(projectId,'export'),purpose:'export' as const};
+    const oldRequestId = oldRequest.requestId;
+    type Timeline = {id:string;revision:number;durationFrames:number};
+    const readTimeline = async (call: ReturnType<typeof rpc>) => (await call<{timeline:Timeline}>('project.get',{projectId})).timeline;
+    const oldHistory = (db: Pick<DatabaseSync,'prepare'>) => ({
+      export:db.prepare("SELECT data FROM main.exports WHERE json_extract(data,'$.requestId')=?").get(oldRequestId)?.data,
+      receipt:db.prepare('SELECT response FROM main.timeline_requests WHERE requestId=?').get(oldRequestId)?.response,
+    });
+    await withHost(startWriter, options, async host => {
+      await host.open(file);
+      const delivery = localDelivery(host.server,projectId);
+      const prepared = await prepareDelivery(delivery,await delivery(),timelineId,oldRequest);
+      assert.equal(prepared.intent?.outcome.status,'pending');
+      await assert.rejects(delivery('/execute',intentAuthority(prepared)),{status:503,code:'LOCAL_DELIVERY_STORAGE_UNAVAILABLE'});
+      assert.ok(host.inspect(projectId,oldHistory).receipt);
+    },true);
+    const directories = serverAppDirectories(options.dataDir!,{projectsDir:options.projectsDir!});
+    const offline = currentKernel.openProjectStore({projectFile:file,locate:id=>projectLocation(directories,id)});
+    const readSlot = (db: Pick<DatabaseSync,'prepare'>) => db.prepare('SELECT * FROM main.local_delivery_drafts').get();
+    const {historical,oldSlot} = (()=>{
+      try {return {historical:oldHistory(offline.db),oldSlot:readSlot(offline.db)};}
+      finally {offline.close();}
+    })();
+    assert.ok(historical.export && historical.receipt && oldSlot);
+    await withHost(startServer, options, async host => {
+      await host.open(file);
+      const read = rpc(host.server,projectId),delivery = localDelivery(host.server,projectId);
+      const view = await delivery();
+      assert.equal(view.intent?.input.requestId,oldRequestId);
+      const outcome = {status:'failed',code:'TIMELINE_LIMIT',details:{limit:'durationFrames',actual:18_001,maximum:18_000}};
+      assert.deepEqual(view.intent?.outcome,outcome);
+      const {intentId} = intentAuthority(view);
+      assert.deepEqual(await delivery('/check',{...deliveryAuthority(view),intentId}),{projectId,intentId,...outcome});
+      await assert.rejects(delivery('/recover',intentAuthority(view)),{status:409,code:'TIMELINE_LIMIT'});
+      assert.deepEqual(host.inspect(projectId,readSlot),oldSlot);
+      assert.deepEqual(host.inspect(projectId,oldHistory),historical);
+      await sequenceEdit(read,projectId)('sequence.action.edit',{kind:'remove',clipId:longClipId});
+      const timeline = await readTimeline(read);
+      assert.equal(timeline.durationFrames,12);
+      const fields = {projectId,expectedRevision:timeline.revision,exportSettings:timelineExportFloatSettingsSchema.parse({
+        profileId:'mp4_h264_float_checked_v2',resolution:'short_360',rateControl:{mode:'crf',quality:'standard'},
+      })};
+      const checked = await read<{status:string;snapshotHash:string}>('timeline.export.preflight',fields);
+      assert.equal(checked.status,'ready');
+      const afterEdit = await delivery();
+      assert.deepEqual(afterEdit.intent?.outcome,outcome);
+      assert.equal(afterEdit.intentTargetStatus,'changed');
+      const slot = discard ? await delivery('/discard-intent',intentAuthority(afterEdit)) : afterEdit;
+      if (discard) assert.equal(slot.intent,null);
+      const input = {...fields,purpose:'export' as const,requestId:randomUUID(),preflightSnapshotHash:checked.snapshotHash};
+      const prepared = await prepareDelivery(delivery,slot,timeline.id,input);
+      assert.notEqual(prepared.intent?.intentId,intentId);
+      const result = await delivery<LocalDeliveryExecution>('/execute',intentAuthority(prepared));
+      assert.ok(result.envelope.supported && result.envelope.intent?.outcome.status==='accepted');
+      const {exportId} = result.envelope.intent.outcome;
+      const finished = await settled(() => read<Render>('export.get',{exportId}),
+        value=>value.status==='succeeded'||value.status==='failed','new short export');
+      assert.equal(finished.status,'succeeded',finished.error?.code);
+      assert.ok(finished.assetId);
+      assert.match(await mediaDigest(host.server,projectId,finished.assetId,'new short export'),/^[0-9a-f]{64}$/u);
+      assert.deepEqual(host.inspect(projectId,oldHistory),historical);
+    });
+  });
+}
+
 export async function format5RenderLimitRoundTrip(t: TestContext, release: Release, root: string): Promise<void> {
   const {startServer: startPrior} = await release.load('apps/server/src/index.ts') as {startServer: Start};
   const {isTimelineRenderRecordFor: validatePrior} = await release.load('packages/business/src/timeline-record-format.ts') as
@@ -664,7 +794,7 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
           const {limit, actual, maximum, mutationOutcome, requestId} = error.details as JsonObject;
           assert.deepEqual({limit, actual, maximum, mutationOutcome, requestId},
             {limit: 'durationFrames', actual: 18_001, maximum: 18_000, mutationOutcome: 'not_applied', requestId: input.requestId});
-          assert.match(String(error.remoteMessage), /18001.*18000/u);
+          assert.match(String(error.remoteMessage), /时间线长 10:01，超过 10 分钟/u);
           return true;
         });
       }
@@ -770,5 +900,9 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
     await withHost(startServer, options, async host => {
       await assert.rejects(host.open(file), {code: 'WORKSPACE_OPACITY_INVALID'});
     });
+  });
+  await t.test('old local delivery can be discarded or replaced after shortening the timeline', async sub => {
+    const {startServer: startWriter} = await poisonRelease.load('apps/server/src/index.ts') as {startServer: Start};
+    await retainedLocalDeliveryRoundTrip(sub, startWriter, options, root, file=>newStore(file,createPriorStore));
   });
 }

@@ -83,8 +83,8 @@ test('the render limit blocks confirmation and shows the checked dimension and b
   assert.equal(f.state().uncheckedIntent, null);
   assert.equal(f.controller.takeExportBinding(old), null);
   assert.deepEqual(f.state().limitIssue, details);
-  assert.match(preflightErrorMessage(failure), /时间线时长.*18001.*18000/u);
-  assert.match(preflightErrorMessage(failure, 'en'), /18001 frames.*18000/u);
+  assert.match(preflightErrorMessage(failure), /时间线长 10:01，超过 10 分钟的上限/u);
+  assert.match(preflightErrorMessage(failure, 'en'), /10:01 long.*10-minute limit/u);
   assert.doesNotMatch(preflightErrorMessage({...failure, details: {...details, maximum: 100}}), /18001/u);
 });
 

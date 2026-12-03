@@ -258,7 +258,7 @@ test('a retained render over the legacy duration limit is inert, while the same 
   assert.equal(view.status,'failed');
   assert.equal(Object.hasOwn(view,'snapshot'),false);
   assert.equal(view.assetId,null);
-  assert.match(String((view.error as {message:string}).message),/18001/);
+  assert.match(String((view.error as {message:string}).message),/10:01/);
   await assert.rejects(async()=>runtime.serviceCall('export.cancel',{projectId,exportId:original.id}),{code:'TIMELINE_LIMIT',status:409});
   assert.equal(reopened.db.prepare('SELECT data FROM main.exports WHERE id=?').get(original.id)?.data,frozen);
   assert.equal(reopened.db.prepare('SELECT response FROM main.timeline_requests WHERE requestId=?').get(requestId)?.response,frozen);

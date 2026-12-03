@@ -13,6 +13,11 @@ export const FORMAT5_RENDER_LIMITS = Object.freeze({
 });
 export type TimelineLimitIssue = {limit: keyof typeof FORMAT5_RENDER_LIMITS; actual: number; maximum: number};
 
+export function formatRenderLimitDuration(frames: number): string {
+  const seconds = Math.ceil(frames / 30);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
 /** Read only the bounded numeric detail, never arbitrary backend prose. */
 export function readTimelineLimitIssue(value: unknown): TimelineLimitIssue | null {
   if (!value || typeof value !== 'object') return null;

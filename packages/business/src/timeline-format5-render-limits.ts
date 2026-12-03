@@ -1,5 +1,5 @@
 import {AppError} from '../../contracts/src/app-error.ts';
-import {FORMAT5_RENDER_LIMITS, type TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
+import {FORMAT5_RENDER_LIMITS, formatRenderLimitDuration, type TimelineLimitIssue} from '../../contracts/src/timeline-limits.ts';
 import {isTimelineRenderRecord} from '../../contracts/src/timeline-acknowledgement.ts';
 import {FORMAT5_TIMELINE_FORMAT} from '../../contracts/src/timeline-replacement.ts';
 
@@ -13,15 +13,19 @@ const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value
 const violation = (limit: TimelineLimitIssue['limit'], actual: unknown): TimelineLimitIssue | null =>
   typeof actual === 'number' && Number.isSafeInteger(actual) && actual > FORMAT5_RENDER_LIMITS[limit]
     ? {limit, actual, maximum: FORMAT5_RENDER_LIMITS[limit]} : null;
-const labels: Record<TimelineLimitIssue['limit'], readonly [string, string]> = {
-  durationFrames: ['时间线时长', ' 帧'], clips: ['片段数', ' 个'], assets: ['素材数', ' 个'],
-  subtitleCues: ['字幕数', ' 条'], timelineBytes: ['时间线数据大小', ' 字节'],
-  snapshotBytes: ['渲染数据大小', ' 字节'], recordBytes: ['渲染记录大小', ' 字节'],
-};
+const countLabels = {clips: ['片段','个'], assets: ['素材','个'], subtitleCues: ['字幕','条']} as const;
+
+function limitMessage({limit,actual,maximum}: TimelineLimitIssue): string {
+  if (limit === 'durationFrames') return `时间线长 ${formatRenderLimitDuration(actual)}，超过 10 分钟的上限，请缩短后再试。`;
+  if (limit === 'clips' || limit === 'assets' || limit === 'subtitleCues') {
+    const [label,unit] = countLabels[limit];
+    return `时间线有 ${actual} ${unit}${label}，超过 ${maximum} ${unit}的上限。`;
+  }
+  return '时间线内容超出上限，请减少片段或字幕后再试。';
+}
 
 export function timelineLimitError(issue: TimelineLimitIssue, proof?: Format5RenderProof): AppError {
-  const [label, unit] = labels[issue.limit];
-  return new AppError('TIMELINE_LIMIT', `${label}超出渲染上限（实际 ${issue.actual}${unit}，上限 ${issue.maximum}${unit}）。`, 409, {
+  return new AppError('TIMELINE_LIMIT', limitMessage(issue), 409, {
     ...issue, maxClips: FORMAT5_RENDER_LIMITS.clips, maxDurationFrames: FORMAT5_RENDER_LIMITS.durationFrames,
     ...(proof ? {mutationOutcome: 'not_applied', operation: 'timeline.render', ...proof} : {}),
   });

@@ -5,6 +5,7 @@ import Icon from './icons.tsx';
 import { preflightErrorMessage, preflightIssueMessage, exportCapabilityMessage } from './export-preflight-state.ts';
 import type { TimelineExportSettings as ExportSettings } from '@mioon/contracts/timeline-export-float';
 import type { TimelineOutputRatio } from '../../../packages/contracts/src/timeline-output-geometry.ts';
+import type { TimelineLimitIssue } from '../../../packages/contracts/src/timeline-limits.ts';
 import type { ReactNode } from 'react';
 import type { DisplayMessage, MessageArguments, MessageKey } from '../../../packages/i18n/src/index.ts';
 
@@ -13,8 +14,9 @@ const pass = <T,>(value: unknown): T => value as T;
 export interface PreflightIssueView { code: string; severity: string; assetId?: string | null; clipId?: string | null; [key: string]: unknown }
 export interface PreflightSummaryView { deliveryName?: unknown; width?: number; height?: number; fps?: number; delivery?: { effective?: { width?: number; height?: number; fps?: number } } | null; exportRange?: unknown; durationFrames: number; trackCount?: number; clipCount?: number; assetCount?: number; visualClipCount?: number; audibleClipCount?: number; mutedTrackCount?: number; hiddenVideoTrackCount?: number; [key: string]: unknown }
 export interface PreflightReportView { summary?: PreflightSummaryView | null; timelineRevision?: unknown; issues: readonly PreflightIssueView[]; checkedAt: string; checks: { subtitles?: { fontVerified?: boolean } | null; checkedAssets: number; totalAssets: number; bytesHashed: number }; [key: string]: unknown }
-export interface PreflightStateView { phase?: string; report?: PreflightReportView | null; binding?: unknown; uncheckedIntent?: unknown; attempted?: boolean; capabilityPhase?: string; error?: boolean; errorCode?: string | null; checkingStep?: string; [key: string]: unknown }
-export interface PendingExportCheckView { kind: 'not_executed' | 'not_executed_reason' | 'timeline_changed' | 'unavailable'; errorCode?: string }
+export interface PreflightStateView { phase?: string; report?: PreflightReportView | null; binding?: unknown; uncheckedIntent?: unknown; attempted?: boolean; capabilityPhase?: string; error?: boolean; errorCode?: string | null; limitIssue?: TimelineLimitIssue | null; checkingStep?: string; [key: string]: unknown }
+export type PendingExportCheckView = {kind: 'not_executed' | 'not_executed_reason' | 'timeline_changed' | 'unavailable'; errorCode?: string}
+  | {kind:'retained_limit'; limitIssue:TimelineLimitIssue};
 /** The settings step's content choice, offered once the timeline has clips. App owns the value; this view stays stateless. */
 export interface ExportContentChoice { value: 'timeline' | 'storyboard'; onChange: (value: 'timeline' | 'storyboard') => unknown; storyboardDisabledReason?: string | null; storyboardBusy?: boolean; onStoryboardExport: () => unknown }
 export interface TimelineExportPreflightProps {
@@ -49,6 +51,7 @@ import './export-content-choice.css';
 export default function TimelineExportPreflight({ contentChoice = null, preview, recovery,recoveryRequired=true,loudness, state, projectName, timeline, exportSettings, settingsDisabled, aspectFrameRatio, onSettingsChange, deliveryName = '', deliveryNameError, deliveryNameDisabled, onDeliveryNameChange, rangeDraft, exportRange, rangeError, rangeDisabled, onRangeChange, canCheck, exportBusy, pendingExport, dirty, onCheck, onExport, onUncheckedExport, renderRecord, onTasks, downloadEnabled,fileRecoveryEnabled, reviewVersion,projectId,activity,output,onCancel,cancelBusy,onClose,onHistory,onReexport,onLocateClip,pendingExportCheck,onContinuePending,onDiscardPending,onRetryPending }: TimelineExportPreflightProps): React.ReactElement {
   const { t, locale, formatDate, formatNumber, renderMessage } = useI18n();
   const phase = state?.phase || 'idle', report = state?.report ?? null, summary = report?.summary;
+  const limitIssue = phase === 'blocked' && state?.errorCode === 'TIMELINE_LIMIT' ? state.limitIssue : null;
   const oldReport = Boolean(report && ['checking', 'stale', 'error'].includes(phase));
   const canExport = Boolean(state?.binding && ['ready', 'incomplete'].includes(phase) && !exportBusy && !pendingExport && !state.attempted);
   const canExportUnchecked = Boolean(state?.uncheckedIntent && phase === 'incomplete' && !exportBusy && !pendingExport && !state.attempted);
@@ -76,7 +79,8 @@ export default function TimelineExportPreflight({ contentChoice = null, preview,
       : t('export.pending.reasonGeneric');
   const pendingBanner = pendingExportCheck ? (() => {
     const kind = pendingExportCheck.kind;
-    const title = kind === 'timeline_changed' ? t('export.pending.timelineChanged')
+    const title = kind === 'retained_limit' ? t('export.pending.retainedLimit', {reason:preflightErrorMessage({code:'TIMELINE_LIMIT',details:pendingExportCheck.limitIssue},locale)})
+      : kind === 'timeline_changed' ? t('export.pending.timelineChanged')
       : kind === 'unavailable' ? t('export.pending.unavailable')
         : kind === 'not_executed_reason' ? t('export.pending.notExecuted', {reason: pendingReason(pendingExportCheck.errorCode)})
           : t('export.pending.notStarted');
@@ -84,7 +88,7 @@ export default function TimelineExportPreflight({ contentChoice = null, preview,
       <strong>{title}</strong>
       <div className="export-pending-actions">
         {kind === 'not_executed' && onContinuePending && <Button type="button" variant="outline" size="sm" data-testid="continue-pending-export" disabled={exportBusy} onClick={() => onContinuePending()}>{t('export.pending.continue')}</Button>}
-        {(kind === 'not_executed' || kind === 'timeline_changed') && onDiscardPending && <Button type="button" variant="ghost" size="sm" data-testid="discard-pending-export" disabled={exportBusy} onClick={() => onDiscardPending()}>{t('export.pending.discard')}</Button>}
+        {(kind === 'not_executed' || kind === 'timeline_changed' || kind === 'retained_limit') && onDiscardPending && <Button type="button" variant="ghost" size="sm" data-testid="discard-pending-export" disabled={exportBusy} onClick={() => onDiscardPending()}>{t('export.pending.discard')}</Button>}
         {kind === 'unavailable' && onRetryPending && <Button type="button" variant="outline" size="sm" data-testid="retry-pending-export" disabled={exportBusy} onClick={() => onRetryPending()}>{t('export.pending.retry')}</Button>}
       </div>
     </div>;
@@ -102,14 +106,17 @@ export default function TimelineExportPreflight({ contentChoice = null, preview,
       <ExportWorkflowSection steps={[1]}>
       {pendingBanner}
       <div className="export-check-result" data-state={phase} data-testid="export-check-result"><Icon name={phase==='ready'?'check':phase==='checking'?'refresh':'info'} size={17}/><strong>{t(`export.preflight.phase.${phase}` as MessageKey)}</strong>{report&&<span>{t('redesign.export.attentionCount',{count:report.issues.length})}</span>}</div>
+      {limitIssue ? <><h3 className="export-check-group-title">{t(limitIssue.limit === 'durationFrames' ? 'export.preflight.duration' : 'shell.timeline')}</h3>
+        <p className="notice error" role="alert">{preflightErrorMessage({code:'TIMELINE_LIMIT',details:limitIssue},locale)}</p></> : <>
       <h3 className="export-check-group-title">{t('redesign.export.encodingChecks')}</h3>
       {exportSettings && <div className={`export-capability-status is-${state?.capabilityPhase || 'idle'}`} data-testid="export-capability-status" data-status={state?.capabilityPhase || 'idle'} role="status" aria-live="polite"><strong>{t('export.preflight.capability')}</strong>{exportCapabilityMessage(state?.capabilityPhase || 'idle', locale) && <p>{exportCapabilityMessage(state?.capabilityPhase || 'idle', locale)}</p>}</div>}
       <div className="export-check-row"><Icon name="film" size={15}/><strong>{t('redesign.export.videoCodec')}</strong></div><div className="export-check-row"><Icon name="volume" size={15}/><strong>{t('redesign.export.audioCodec')}</strong></div>
       <h3 className="export-check-group-title">{t('redesign.export.mediaChecks')}</h3>
       {report&&<div className="export-check-row"><Icon name={report.checks.checkedAssets===report.checks.totalAssets?'check':'info'} size={15}/><strong>{t('redesign.export.assetCheckCount',{checked:report.checks.checkedAssets,total:report.checks.totalAssets})}</strong></div>}
+      </>}
       {dirty && <p className="export-preflight-draft" data-testid="preflight-unsaved">{t('export.preflight.unsaved')}</p>}
       <div className={`export-preflight-status is-${phase}`} role="status" aria-live="polite"><span>{phase === 'checking' && <span className="spinner" />}{t(`export.preflight.phase.${phase}` as MessageKey)}</span>{report && report.timelineRevision != null && <small>{t('export.preflight.snapshotRevision', { label: t(oldReport ? 'export.preflight.last' : 'export.preflight.snapshot'), revision: report.timelineRevision as string | number })}</small>}</div>
-      {state?.error && <p className="notice error" role="alert">{preflightErrorMessage({ code: state.errorCode, details: state.limitIssue }, locale)}</p>}
+      {state?.error && !limitIssue && <p className="notice error" role="alert">{preflightErrorMessage({ code: state.errorCode, details: state.limitIssue }, locale)}</p>}
       {Array.isArray(timeline?.clips) && timeline.clips.length === 0 && <p className="notice warning" data-testid="preflight-empty-timeline">{t('export.preflight.empty')}</p>}
       {phase === 'stale' && <p className="notice warning">{t('export.preflight.stale')}</p>}
       {report && <div className={oldReport ? 'export-preflight-report is-old' : 'export-preflight-report'} data-testid="preflight-report">

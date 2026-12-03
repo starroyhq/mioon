@@ -140,7 +140,7 @@ test('known workspace, storage and video recovery diagnostics retain actionable 
   const pending = message('shell.error.workspacePinned');
   assert.equal(readableError({ displayMessage: pending }), pending, 'Existing exact sidecars retain precedence');
   const overLimit = {code: 'TIMELINE_LIMIT', message: 'Raw provider diagnostic', details: {limit: 'durationFrames', actual: 18001, maximum: 18000}};
-  assert.equal(renderMessage('zh-Hans', readableError(overLimit)), '时间线时长为 18001 帧，渲染上限为 18000 帧。');
+  assert.equal(renderMessage('zh-Hans', readableError(overLimit)), '时间线长 10:01，超过 10 分钟的上限，请缩短后再试。');
   assert.equal(readableError({...overLimit, displayMessage: pending}), pending);
   assert.equal(readableError({ code: 'NEW_UNKNOWN', message: 'Secret backend details' }).key, 'shell.error.incomplete');
 });
