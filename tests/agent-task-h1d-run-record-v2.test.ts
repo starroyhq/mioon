@@ -159,12 +159,23 @@ test('Mio projects an owned Final Cut Pro export from its saved origin and treat
   const finished = {...row, status: 'done', revision: 2,
     result: {bundleName: 'Cut.fcpxmld', displayPath: marker, bytes: 0, missingCount: 0}};
   f.store.put('exports', finished);
-  // The run's pending check knows Final Cut Pro's terminal status. The overall
-  // project count currently uses the ordinary export terminal statuses.
-  assert.deepEqual(read(), {pending: false, history: history('done'), overview: 1});
+  assert.deepEqual(read(), {pending: false, history: history('done'), overview: 0});
   assert.deepEqual(f.store.get('exports', exportId), finished);
 
-  f.store.db.prepare('DELETE FROM exports WHERE id=?').run(exportId);
+  const malformed = {...finished, id: randomUUID(), mode: 'timeline'};
+  const unrelated = {...finished, id: randomUUID(), kind: 'unknown', mode: 'unknown'};
+  const {result: _result, ...withoutResult} = finished;
+  const missingResult = {...withoutResult, id: randomUUID()};
+  const unfinished = [malformed, unrelated, missingResult];
+  for (const value of unfinished) f.store.put('exports', value);
+  assert.equal(read().overview, 3, 'a damaged FCP row or foreign task cannot claim the terminal FCP status');
+  const remove = f.store.db.prepare('DELETE FROM exports WHERE id=?');
+  for (const value of unfinished) {
+    assert.deepEqual(f.store.get('exports', value.id), value);
+    remove.run(value.id);
+  }
+
+  remove.run(exportId);
   assert.deepEqual(read(), {pending: true, history: history('unknown'), overview: 0});
 });
 

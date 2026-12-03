@@ -135,15 +135,29 @@ test('canvas dependencies recognize related active exports and refuse unverified
   const related = storyboard(randomUUID(), shot.id, 'queued');
   const unrelated = storyboard(randomUUID(), otherShot.id, 'running');
   const cancelled = storyboard(randomUUID(), shot.id, 'failed');
-  const completedFcp = {id: randomUUID(), projectId, mode: 'fcpxml-export', kind: 'fcpxml-export', status: 'done'};
+  const completedFcp = {id: randomUUID(), projectId, requestId: randomUUID(), title: 'Cut', mode: 'fcpxml-export',
+    kind: 'fcpxml-export', status: 'done', revision: 2, createdAt: at, updatedAt: at,
+    progress: {files: 0, totalFiles: 0, bytes: 0, totalBytes: 0},
+    result: {bundleName: 'Cut.fcpxmld', displayPath: 'Cut.fcpxmld', bytes: 100, missingCount: 0}};
+  const mismatchedMarker = {...completedFcp, id: randomUUID(), mode: 'timeline'};
+  const mismatchedOwner = {...completedFcp, id: randomUUID(), projectId: randomUUID()};
+  const missingResult = {...completedFcp, id: randomUUID(), result: undefined};
+  const invalidId = {...completedFcp, id: 'DEADBEEF-0000-4000-8000-000000000001'};
+  const duplicateStatus = {...completedFcp, id: randomUUID()};
   const corrupt = randomUUID();
   const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
-  for (const row of [related, unrelated, cancelled, completedFcp]) insert.run(row.id, projectId, JSON.stringify(row));
+  for (const row of [related, unrelated, cancelled, completedFcp, mismatchedMarker, mismatchedOwner, missingResult, invalidId]) {
+    insert.run(row.id, projectId, JSON.stringify(row));
+  }
+  insert.run(duplicateStatus.id, projectId, JSON.stringify(duplicateStatus).replace('"status":"done"', '"status":"done","status":"unknown"'));
   insert.run(corrupt, projectId, '{');
   const read = () => db.prepare('SELECT id,data FROM exports ORDER BY id').all();
   const before = read();
   assert.deepEqual(new Map(f.inspect([shot]).blocked.map(({id, reason}) => [id, reason])), new Map([
-    [related.id, 'EXPORT_ACTIVE'], [completedFcp.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [related.id, 'EXPORT_ACTIVE'], [mismatchedMarker.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [mismatchedOwner.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], [duplicateStatus.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [missingResult.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], ['exports', 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
   ]));
   assert.deepEqual(f.inspect([f.node]).blocked, []);
   assert.deepEqual(read(), before);

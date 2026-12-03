@@ -13,6 +13,7 @@ import {pendingPrevisPublications} from './previs-publication.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {assertProjectStore} from './store-runtime.ts';
+import {FCPXML_EXPORT_DONE_SQL, installFcpExportDoneCheck} from './fcpxml-export-task.ts';
 
 export type MioCanvasRequester = {readonly runId: string; readonly stepId: string};
 
@@ -222,12 +223,13 @@ export function inspectCanvasDependencies(store: ProjectStore, targets: readonly
 
   let bytes = 0;
   function activeRows(table: 'jobs' | 'exports'): Array<{id: unknown; data: Record<string, unknown>}> {
+    if (table === 'exports') installFcpExportDoneCheck(db);
     // Filter only known terminal states in SQL. Unknown or corrupt data must
     // fail closed rather than making an in-flight write appear absent.
     const predicate = table === 'jobs' ? ` OR (json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.cancelScope')='local_only'
-      AND (json_extract(data,'$.providerJobId') IS NOT NULL OR coalesce(json_extract(data,'$.submissionCount'),0)>0))` : '';
-    const rows = db.prepare(`WITH scoped AS (SELECT id,${bounded('data', MAX_PROCESS_DATA)} AS data FROM main.${table} WHERE projectId=?),
-      decoded AS (SELECT id,CASE WHEN json_valid(data) THEN data END AS data FROM scoped)
+      AND (json_extract(data,'$.providerJobId') IS NOT NULL OR coalesce(json_extract(data,'$.submissionCount'),0)>0))` : ` AND NOT (${FCPXML_EXPORT_DONE_SQL})`;
+    const rows = db.prepare(`WITH scoped AS (SELECT id,projectId,${bounded('data', MAX_PROCESS_DATA)} AS data FROM main.${table} WHERE projectId=?),
+      decoded AS (SELECT id,projectId,CASE WHEN json_valid(data) THEN data END AS data FROM scoped)
       SELECT id,data FROM decoded WHERE coalesce(json_extract(data,'$.status'),'invalid') NOT IN ('failed','succeeded','cancelled')${predicate}
       ORDER BY id LIMIT ${MAX_PROOFS + 1}`).iterate(projectId);
     const result: Array<{id: unknown; data: Record<string, unknown>}> = [];

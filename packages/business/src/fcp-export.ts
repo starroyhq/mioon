@@ -6,18 +6,18 @@ import type {FileHandle} from 'node:fs/promises';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {AppError} from '../../contracts/src/app-error.ts';
-import {fcpExportGetOutputSchema, fcpExportResultSchema} from '../../contracts/src/fcp-export.ts';
+import {fcpExportResultSchema} from '../../contracts/src/fcp-export.ts';
 import type {FcpExportError, FcpExportStartInput, FcpExportGetInput, FcpExportGetOutput, FcpExportPreviewInput, FcpExportCancelOutput, FcpExportCancelInput, FcpExportProgress, FcpExportResult} from '../../contracts/src/fcp-export.ts';
 import type {Allocation, FcpCleanupJournal, FcpContentProof, FcpCopySourceProof, FcpFileProof, FileIdentity} from '../../contracts/src/fcp-export-recovery.ts';
 import {FCPXML_EXPORT_TASK_KIND} from '../../contracts/src/project-registry.ts';
-import type {FcpExportTask} from '../../contracts/src/project-registry.ts';
 import type {AppOperationReceiptStore, OutsidePathConfirmationStore} from './app-db/stores.ts';
 import {assertAgentTaskJobEffect, assertTaskEffectOrigin, bindAgentTaskJobInside, taskEffectOrigin} from './agent/task-effects-v2.ts';
 import {fcpDisplayPath, fcpFileIdentity, FcpExportFailure, fcpMissingMarkdown, fcpSafeName, fcpSourceIdentity, planFcpExport} from './fcp-export-plan.ts';
 import type {FcpMediaCopy, FcpSource} from './fcp-export-plan.ts';
 import {serializeFcpXml} from './fcp-xml.ts';
 import type {FcpXmlAsset} from './fcp-xml.ts';
-import {discloseFcpExportTask, FCPXML_EXPORT_TASK_SQL} from './fcpxml-export-task.ts';
+import {isInvalidFcpExportRecord, readFcpExportTaskRecord, FCPXML_EXPORT_TASK_SQL} from './fcpxml-export-task.ts';
+import type {FcpExportTaskRecord} from './fcpxml-export-task.ts';
 import {createProjectAssetReferenceServices} from './project-asset-references.ts';
 import {createPreparedMediaFileFence} from './prepared-media-file.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
@@ -25,7 +25,7 @@ import type {ProjectStore} from './project-file/store.ts';
 import {isFormat5Project} from './sequence-edit.ts';
 import {captureFcpCompanion, clearFcpPackage, createFcpCleanupJournals, hasFcpCompanion} from './fcp-export-cleanup.ts';
 
-type Row = FcpExportTask & Pick<FcpExportGetOutput, 'result' | 'error'> & {cleanupPending?: true};
+type Row = FcpExportTaskRecord;
 type Destination = {directory: FileIdentity; expires: number};
 const zeroProgress = (): FcpExportProgress => ({files: 0, totalFiles: 0, bytes: 0, totalBytes: 0});
 type Publication = Allocation & {xml: FileIdentity; result: FcpExportResult};
@@ -245,19 +245,13 @@ export function createFcpExportServices(store: ProjectStore, options: {
     row.updatedAt = now();
     store.put('exports', row);
   };
+  function lookupRow(id: string): Row | null {
+    return readFcpExportTaskRecord(store.get('exports', id), {id, projectId});
+  }
   function readRow(id: string): Row {
-    const value = store.get('exports', id);
-    const task = discloseFcpExportTask(value, {id, projectId});
-    if (!task) throw missing();
-    const {result, error, cleanupPending} = value as Row;
-    const output = fcpExportGetOutputSchema.safeParse({
-      status: task.status, progress: task.progress,
-      ...(task.status === 'done' ? {result} : task.status === 'failed' ? {error} : {}),
-    });
-    if (!output.success || task.status === 'done' && !output.data.result || task.status === 'failed' && !output.data.error) {
-      throw new AppError('EXPORT_FAILED', '无法读取 Final Cut Pro 导出任务。', 409);
-    }
-    return {...task, ...output.data, ...(cleanupPending === true && {cleanupPending})};
+    const row = lookupRow(id);
+    if (!row) throw missing();
+    return row;
   }
   function remember<T>(operation: string, id: string, response: T): void {
     options.receipts.write({operation, requestId: receiptKey(id), digest: receiptDigest(id), response, createdAt: now()});
@@ -407,14 +401,28 @@ export function createFcpExportServices(store: ProjectStore, options: {
   async function recoverPending(): Promise<void> {
     if (!isFormat5Project(store)) return;
     const interrupted = db.prepare(`SELECT id FROM exports WHERE projectId=? AND (${FCPXML_EXPORT_TASK_SQL})
-        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status')='running' OR json_extract(data,'$.cleanupPending')=1 END`).all(projectId);
+        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.status')='running' OR json_extract(data,'$.cleanupPending')=1 END
+        ORDER BY id`).all(projectId);
     let tracked: string[] = [];
     try {tracked = journals.list();} catch { /* A missing or unsafe proof grants no cleanup authority. */ }
+    let reportedInvalidRow = false;
     for (const id of new Set([...interrupted.map(record => String(record.id)), ...tracked])) {
       if (options.signal?.aborted) return;
       if (active.has(id)) continue;
-      if (!discloseFcpExportTask(store.get('exports', id), {id, projectId})) continue;
-      const row = readRow(id);
+      let row: Row | null;
+      try {
+        row = lookupRow(id);
+      } catch (error) {
+        // Invalid JSON can also be reached through a retained journal. With no
+        // trustworthy task row, neither the journal nor the package is ours to clear.
+        if (!isInvalidFcpExportRecord(error)) throw error;
+        if (!reportedInvalidRow) {
+          console.error('Skipped invalid local Final Cut Pro export record.');
+          reportedInvalidRow = true;
+        }
+        continue;
+      }
+      if (!row) continue;
       const complete = retained(published, id, publicationShape);
       if (complete) {
         if (row.status !== 'done' || row.cleanupPending) {
