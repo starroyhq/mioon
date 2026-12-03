@@ -17,7 +17,7 @@ import {
   readFormat5TimelineState, readFormat5TimelineStateForIds,
 } from '../packages/business/src/project-file/format5-timeline.ts';
 import {TIMELINE_SUBTITLE_PROFILE_ID} from '../packages/contracts/src/timeline-subtitle-profile.ts';
-import {checkPerformanceBudget} from './helpers/performance-budget.ts';
+import {checkPerformanceBudget, recordPerformanceBudget} from './helpers/performance-budget.ts';
 import {compileOpenSyncProbe, countOpenSyncs, format5PerformanceOpenOptions} from './helpers/format5-performance-open.ts';
 import {testEnv} from './helpers/test-env.ts';
 
@@ -295,10 +295,9 @@ for (const total of [100, 500, 1500]) test(`format 5 persisted K1 row-editing bu
           + ' (fsync=' + openSyncs.fsync + ', fdatasync=' + openSyncs.fdatasync + ')');
       checkPerformanceBudget({file, name: 'tmpfs cold open with ' + total + ' clips', actual: tmpfsOpen.coldOpenMs, budget: 400, unit: 'ms'});
       checkPerformanceBudget({file, name: 'tmpfs first project open with ' + total + ' clips', actual: tmpfsOpen.firstOpenMs, budget: 400, unit: 'ms'});
-    } else if (process.platform === 'darwin') {
-      const evidence = {platform: 'darwin', recordOnly: true} as const;
-      checkPerformanceBudget({file, name: 'cold open with ' + total + ' clips', actual: coldOpenMs, budget: 200, unit: 'ms'}, evidence);
-      checkPerformanceBudget({file, name: 'first project open with ' + total + ' clips', actual: firstOpenMs, budget: 200, unit: 'ms'}, evidence);
+    } else {
+      recordPerformanceBudget({file, name: 'cold open with ' + total + ' clips', actual: coldOpenMs, budget: 200, unit: 'ms'});
+      recordPerformanceBudget({file, name: 'first project open with ' + total + ' clips', actual: firstOpenMs, budget: 200, unit: 'ms'});
     }
     // Like the steady-state samples, the first edit reports native COMMIT
     // separately on shared Linux runners and gates end-to-end time on macOS.
