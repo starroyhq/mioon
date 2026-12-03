@@ -80,6 +80,8 @@ export interface OpenProjectConnectionOptions {
   readonly locate: (projectId: string) => ProjectLocation;
   readonly checkCopy?: ProjectCopyCheck;
   readonly format4?: Format4Options;
+  /** Internal legacy conversion keeps its source descriptors until SQLite closes. */
+  readonly retainLegacyUpgradeSources?: true;
 }
 
 export interface Format4UpgradePreview extends ProjectIdentity {
@@ -636,6 +638,15 @@ export function openStagedProjectConnection(options: StagedProjectConnectionOpti
   return openConnection({projectFile:options.projectFile,locate:()=>options.location,format4:options.format4},{...options,historyFile});
 }
 
+type UpgradeBackupSources = Readonly<{project: number; history: number}>;
+const legacyUpgradeSources = new WeakMap<DatabaseSync, UpgradeBackupSources>();
+
+export function lockedLegacyUpgradeSources(db: DatabaseSync): UpgradeBackupSources {
+  const sources = legacyUpgradeSources.get(db);
+  if (!sources || !db.isOpen || db.isTransaction) throw new TypeError('Backup requires the locked legacy source pair');
+  return sources;
+}
+
 interface AttachedDatabases {
   readonly db: DatabaseSync;
   readonly historyState: ProjectHistoryState;
@@ -767,6 +778,7 @@ export function clearLockedFormat4RestoreCache(db: DatabaseSync): void {
 function attachDatabases(
   projectFile: string, projectKey: string, identity: ProjectFormatIdentity, historyFile: string, cacheFile: string,
   staged?: StagedProjectConnectionOptions, format4?: Format4Options, approvedWithoutHistory?: Format4UpgradePreview,
+  retainLegacyUpgradeSources = false,
 ): AttachedDatabases {
   const {projectId} = identity;
   let database: DatabaseKind = 'history';
@@ -779,14 +791,24 @@ function attachDatabases(
     if (!isRegularFileOrMissing(historyFile)) throw invalid('history', 'not-a-regular-file', projectId);
     const priorHistory = lstatSync(historyFile, {bigint: true, throwIfNoEntry: false});
     if (priorHistory && projectFileOwnerKind(identityOf(priorHistory, historyFile)) !== undefined) throw projectFileError('PROJECT_LOCKED', describe('history', 'locked', projectId));
-    const historySource = mayUpgrade && priorHistory && priorHistory.size > 0n
+    let historySource = (mayUpgrade || retainLegacyUpgradeSources) && priorHistory && priorHistory.size > 0n
       ? pinBackupDescriptor(historyFile, identityOf(priorHistory, historyFile), 'history') : undefined;
     if (historySource !== undefined) backupDescriptors.push(historySource);
     if (!staged) assertNoFormat4Restore(path.dirname(historyFile), projectId);
     const db = openDatabase(historyFile);
     opened = db;
-    lock(db);
+    if (!retainLegacyUpgradeSources) lock(db);
     const historyKey = identityOf(lstatSync(historyFile, {bigint: true}), historyFile);
+    if (retainLegacyUpgradeSources && historySource === undefined) {
+      // Opening SQLite creates a missing history file. Pin it before taking
+      // its native lock, including when the upgrade must initialize it.
+      historySource = pinBackupDescriptor(historyFile, historyKey, 'history');
+      backupDescriptors.push(historySource);
+    }
+    if (retainLegacyUpgradeSources) {
+      lock(db);
+      if (identityOf(lstatSync(historyFile, {bigint: true}), historyFile) !== historyKey) throw invalid('history', 'unusable', projectId);
+    }
     if (priorHistory && historyKey !== identityOf(priorHistory, historyFile)) throw invalid('history', 'unusable', projectId);
     const fresh = isEmpty(db, HISTORY);
     let upgrade: HistoryUpgrade | undefined;
@@ -798,7 +820,7 @@ function attachDatabases(
       if (states[0].projectId !== projectId) throw invalid('history', 'project-mismatch', projectId);
     }
     database = 'project';
-    const projectSource = mayUpgrade ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
+    const projectSource = mayUpgrade || retainLegacyUpgradeSources ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
     if (projectSource !== undefined) backupDescriptors.push(projectSource);
     db.prepare(`ATTACH DATABASE ? AS ${PROJECT}`).run(existingFile(projectFile));
     lock(db);
@@ -980,6 +1002,8 @@ function attachDatabases(
     if (!directory || !history) throw invalid('history', 'unusable', projectId);
     const currentHistory = lstatSync(historyFile, {bigint: true});
     if (!currentHistory.isFile() || identityOf(currentHistory, historyFile) !== held[1]![0]) throw invalid('history', 'unusable', projectId);
+    if (retainLegacyUpgradeSources && projectSource !== undefined && historySource !== undefined)
+      legacyUpgradeSources.set(db, {project: projectSource, history: historySource});
     return {db, held, backupDescriptors, historyIdentity: {directory: privateStorageIdentity(directory), db: privateStorageIdentity(history), birthtimeMs: history.birthtimeMs}, historyState: historyAdmission.state, historyAdmission};
   } catch (error) {
     try { opened?.close(); } catch {}
@@ -1028,7 +1052,7 @@ function movedAlone(projectFile: string, projectKey: string): boolean {
 export function openProjectConnection(options: OpenProjectConnectionOptions): ProjectConnection {
   return openConnection(options);
 }
-function openConnection({projectFile: requested, locate, checkCopy, format4}: OpenProjectConnectionOptions, staged?: StagedProjectConnectionOptions): ProjectConnection {
+function openConnection({projectFile: requested, locate, checkCopy, format4, retainLegacyUpgradeSources}: OpenProjectConnectionOptions, staged?: StagedProjectConnectionOptions): ProjectConnection {
   const projectFile = path.resolve(requested);
   let info: BigIntStats | undefined;
   try {
@@ -1063,7 +1087,7 @@ function openConnection({projectFile: requested, locate, checkCopy, format4}: Op
     approvedWithoutHistory = preview;
   }
   for (const directory of [localDir, cacheDir, tempDir]) ensurePrivateDirectory(directory, {create: true});
-  const {db, held: files, backupDescriptors, historyState, historyAdmission, historyIdentity} = attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory);
+  const {db, held: files, backupDescriptors, historyState, historyAdmission, historyIdentity} = attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory, retainLegacyUpgradeSources);
   const {directory: directoryIdentity, db: historyFileIdentity, birthtimeMs: historyBirthtime} = historyIdentity;
   let closed = false;
   const close = () => {
