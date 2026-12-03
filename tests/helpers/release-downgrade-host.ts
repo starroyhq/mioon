@@ -18,6 +18,7 @@ import {registeredProjectStoreForDatabase} from '../../packages/business/src/pro
 import {assertProjectStore} from '../../packages/business/src/store-runtime.ts';
 import {setProjectOutputPublicationTestHooks} from '../../packages/business/src/project-output-publication.ts';
 import {png} from './timeline-image-fixtures.ts';
+import {testEnv} from './test-env.ts';
 import {startServer, type InspectProject, type ServerOptions} from './test-server.ts';
 import type {prepareDowngradeRelease} from './release-downgrade-fixture.ts';
 
@@ -421,7 +422,7 @@ export async function rangeRecordRoundTrip(t: TestContext, release: Release, roo
   const projectFile = fixtureProjectFile(options.projectsDir!, 'Range');
   const source = path.join(root, 'Synthetic.mp4');
   execFileSync(process.env.MIOON_FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x32:r=30:d=2',
-    '-an', '-c:v', 'libx264', '-threads:v', '1', '-pix_fmt', 'yuv420p', source], {timeout: 30_000});
+    '-an', '-c:v', 'libx264', '-threads:v', '1', '-pix_fmt', 'yuv420p', source], {timeout: 30_000, env: testEnv()});
   let projectId = '';
   let request: object | undefined;
   let accepted: RecordIdentity | undefined;
