@@ -18,7 +18,8 @@ import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
 import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
-import {readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5RenderShapeLimits, readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5PreflightRecordReadable, assertFormat5RenderSnapshotLimits} from './timeline-format5-render-limits.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import type {TimelinePreflightSnapshot,TimelinePreflightSnapshotAsset} from './timeline-sources.ts';
 import type {TimelineRecord} from './timeline-inputs.ts';
@@ -106,10 +107,11 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
  const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null;rangeTailId?:string}=>{
   if(timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION){
    const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
-   const projection=readFormat5RenderProjection(store as never,range);
+   const projection=readFormat5RenderProjection(store as never,range,{assertRenderLimits:true});
    if(!projection)return {timeline:null,snapshot:null};
-   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,
-    snapshot:freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot};
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,assertFormat5RenderSnapshotLimits) as TimelinePreflightSnapshot;
+   if(projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input);
+   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
@@ -151,11 +153,12 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
     if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
      report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
     }
+    assertFormat5RenderShapeLimits(format5Timeline,requestedRange);
    }
   }
   let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;
   try{if(!hasSampledTimelineReferences(store,input.projectId))initial=readSnapshot(input);}
-  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
+  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
   if(initial?.timeline){report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;}
   const referenceController=new AbortController(),referenceSignal=external?AbortSignal.any([external,referenceController.signal]):referenceController.signal;
   const referenceEntry: PreflightAttempt={controller:referenceController,task:null};active.add(referenceEntry);
@@ -168,7 +171,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   try{await awaitProvider(()=>referenceEntry.task!,referenceSignal);referenceFence();referencePreparation=await referenceWork;initial=readSnapshot(input);}
   catch(error){
    checkpoint(external);if(stopped)checkpoint(referenceController.signal);if(hostEffectFailure)throw hostEffectFailure;
-   const failure=error as {code?: string};if(failure.code==='NOT_FOUND')throw error;
+   const failure=error as {code?: string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;
    const [status,code]=referenceTimedOut?['incomplete','PREFLIGHT_TIMEOUT']:classify(error);
    report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];
    if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot,initial.rangeTailId);report.checks.totalAssets=initial.snapshot.assets.length;}
