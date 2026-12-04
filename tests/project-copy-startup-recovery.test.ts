@@ -232,6 +232,8 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     const {root, mount} = volume;
     const projectsDir = path.join(mount, 'projects'), targets = path.join(mount, 'copies');
     fs.mkdirSync(projectsDir); fs.mkdirSync(targets);
+    const sourceDirectory = path.join(projectsDir, 'source');
+    fs.mkdirSync(sourceDirectory);
     const dataDir = path.join(root, 'app');
     const options: ServerOptions = {dataDir, projectsDir, port: 0, token,
       localDraftChannel: 'development', projectFormatForTest: 5};
@@ -248,7 +250,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     };
     try {
       let native = await launch();
-      const source = await native.create({projectFile: path.join(projectsDir, 'Source.mioon'), name: 'Portable source'});
+      const source = await native.create({projectFile: path.join(sourceDirectory, 'Source.mioon'), name: 'Portable source'});
       const sourceStat = fs.lstatSync(source.projectFile, {bigint: true});
       assert.ok(sourceStat.size > 0n);
       assert.deepEqual(source.fileIdentity, fileIdentityOfStats(sourceStat));
@@ -340,9 +342,13 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         assert.equal(partial.phase, 'captured'); assert.ok(partial.fatStage?.file); assert.ok(partial.stageDirectory);
         assert.equal(fs.statSync(path.join(partial.stageDirectory, 'project.mioon')).size, 64 * 1024);
         assert.equal(fs.existsSync(request.projectFile), false);
-        const displaced = source.projectFile + '.displaced';
-        fs.renameSync(source.projectFile, displaced);
+        // Make the original path unavailable without renaming the database's
+        // own FAT32 directory entry, whose timestamps can surface later.
+        // Startup also skips hidden directories when looking for moved projects.
+        const displaced = path.join(projectsDir, '.source-displaced');
+        fs.renameSync(sourceDirectory, displaced);
         try {
+          assert.equal(fs.existsSync(source.projectFile), false);
           native = await launch();
           const invoke = () => family === 'duplicate' ? native.duplicate!(duplicateInput) : native.copyTo!(copyToInput);
           const result = await invoke();
@@ -350,7 +356,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
           assert.deepEqual(await invoke(), result);
           assert.equal(fs.existsSync(partial.stageDirectory), false, 'recovery clears only the exact half-written private stage');
           await close();
-        } finally {fs.renameSync(displaced, source.projectFile);}
+        } finally {fs.renameSync(displaced, sourceDirectory);}
       }
 
       const crash = {...input, requestId: randomUUID(), projectFile: path.join(targets, 'Crashed.mioon')};
