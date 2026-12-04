@@ -159,12 +159,48 @@ test('Mio projects an owned Final Cut Pro export from its saved origin and treat
   const finished = {...row, status: 'done', revision: 2,
     result: {bundleName: 'Cut.fcpxmld', displayPath: marker, bytes: 0, missingCount: 0}};
   f.store.put('exports', finished);
-  // The run's pending check knows Final Cut Pro's terminal status. The overall
-  // project count currently uses the ordinary export terminal statuses.
-  assert.deepEqual(read(), {pending: false, history: history('done'), overview: 1});
+  assert.deepEqual(read(), {pending: false, history: history('done'), overview: 0});
   assert.deepEqual(f.store.get('exports', exportId), finished);
 
-  f.store.db.prepare('DELETE FROM exports WHERE id=?').run(exportId);
+  const malformed = {...finished, id: randomUUID(), mode: 'timeline'};
+  const unrelated = {...finished, id: randomUUID(), kind: 'unknown', mode: 'unknown'};
+  const {result: _result, ...withoutResult} = finished;
+  const missingResult = {...withoutResult, id: randomUUID()};
+  const unfinished = [malformed, unrelated, missingResult];
+  for (const value of unfinished) f.store.put('exports', value);
+  assert.equal(read().overview, 3, 'a damaged FCP row or foreign task cannot claim the terminal FCP status');
+  const remove = f.store.db.prepare('DELETE FROM exports WHERE id=?');
+  for (const value of unfinished) {
+    assert.deepEqual(f.store.get('exports', value.id), value);
+    remove.run(value.id);
+  }
+
+  const cleanFailed = {...withoutResult, status: 'failed', error: {code: 'NOT_WRITABLE'}};
+  const cleanCancelled = {...withoutResult, status: 'cancelled'};
+  const cases: [string, boolean, (data: string, id: string) => string][] = [
+    ['duplicate request identity', true, data => `{"requestId":"${randomUUID()}",${data.slice(1)}`],
+    ['duplicate result', true, data => `{"result":null,${data.slice(1)}`],
+    ['duplicate result member', true, data => data.replace('"result":{', '"result":{"bytes":-1,')],
+    ['ordinary terminal status first', true, data => `{"status":"succeeded",${data.slice(1)}`],
+    ['FCP discriminators after other discriminators', true,
+      data => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`],
+    ['done awaiting cleanup', true, data => `{"cleanupPending":true,${data.slice(1)}`],
+    ['failed awaiting cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: true})],
+    ['failed with a numeric cleanup flag', true, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: 1})],
+    ['failed without cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id})],
+    ['cancelled without cleanup', false, (_data, id) => JSON.stringify({...cleanCancelled, id})],
+  ];
+  const insert = f.store.db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  const raw = f.store.db.prepare('SELECT data FROM exports WHERE id=?');
+  for (const [label, pending, rewrite] of cases) {
+    const id = randomUUID(), data = rewrite(JSON.stringify({...finished, id}), id);
+    insert.run(id, f.projectId, data);
+    assert.equal(read().overview, Number(pending), label);
+    assert.equal(raw.get(id)?.data, data, label);
+    remove.run(id);
+  }
+
+  remove.run(exportId);
   assert.deepEqual(read(), {pending: true, history: history('unknown'), overview: 0});
 });
 

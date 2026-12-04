@@ -271,12 +271,18 @@ test('FCP owns recovery of its interrupted exports and rejects other export kind
   const completed = JSON.parse(String(read(accepted.exportId))) as Record<string, unknown>;
   const {result, ...identity} = completed;
   assert.ok(result);
-  const interrupted = {...identity, id: randomUUID(), requestId: randomUUID(), status: 'running'};
+  const interrupted = {...identity, id: 'ffffffff-ffff-4fff-8fff-ffffffffffff', requestId: randomUUID(), status: 'running'};
   const terminal = {...completed, id: randomUUID(), requestId: randomUUID(), mode: 'premiere-export', kind: 'premiere-export'};
-  const invalid = {...interrupted, id: randomUUID(), requestId: randomUUID(), mode: 'timeline'};
+  const invalid = {...interrupted, id: '00000000-0000-4000-8000-000000000001', requestId: randomUUID(), mode: 'timeline'};
+  const brokenJsonId = randomUUID();
   // A single matching marker fences off damaged FCP records from the legacy worker.
   const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
-  for (const row of [interrupted, terminal, invalid]) insert.run(row.id, projectId, JSON.stringify(row));
+  for (const row of [invalid, terminal, interrupted]) insert.run(row.id, projectId, JSON.stringify(row));
+  insert.run(brokenJsonId, projectId, '{');
+  const journalDir = path.join(f.locations.localDir, 'fcpxml-recovery-v1');
+  const journalPath = path.join(journalDir, brokenJsonId + '.json');
+  mkdirSync(journalDir, {recursive: true, mode: 0o700});
+  writeFileSync(journalPath, 'Synthetic retained journal with no valid task', {mode: 0o600});
 
   const services = f.ordinary({deferBackgroundRecovery: true});
   const worker = startWorker(f.store, services, new Map());
@@ -284,10 +290,9 @@ test('FCP owns recovery of its interrupted exports and rejects other export kind
   assert.equal(read(interrupted.id), JSON.stringify(interrupted));
   assert.equal(read(invalid.id), JSON.stringify(invalid));
 
-  await assert.rejects(services.fcpExport.recover(), {code: 'EXPORT_FAILED', status: 409, details: {}});
-  assert.equal(read(invalid.id), JSON.stringify(invalid));
-  db.prepare('UPDATE exports SET data=? WHERE id=?').run(JSON.stringify({...invalid, status: 'failed'}), invalid.id);
+  const diagnostics = t.mock.method(console, 'error', () => {});
   await services.fcpExport.recover();
+  assert.deepEqual(diagnostics.mock.calls.map(call => call.arguments), [['Skipped invalid local Final Cut Pro export record.']]);
   assert.deepEqual(services.fcpExport.get({projectId, exportId: interrupted.id}).error, {code: 'EXPORT_FAILED'});
   assert.throws(() => services.fcpExport.get({projectId, exportId: invalid.id}), {code: 'EXPORT_FAILED', status: 409, details: {}});
   assert.throws(() => services.fcpExport.get({projectId, exportId: terminal.id}), {code: 'NOT_FOUND', status: 404, details: {}});
@@ -297,7 +302,9 @@ test('FCP owns recovery of its interrupted exports and rejects other export kind
   await assert.rejects(services.call('export.activity.get', {projectId, exportId: terminal.id}),
     {code: 'INVALID_TIMELINE_SNAPSHOT', status: 409, details: {}});
   assert.equal(read(terminal.id), JSON.stringify(terminal));
-  assert.equal(read(invalid.id), JSON.stringify({...invalid, status: 'failed'}));
+  assert.equal(read(invalid.id), JSON.stringify(invalid));
+  assert.equal(read(brokenJsonId), '{');
+  assert.equal(readFileSync(journalPath, 'utf8'), 'Synthetic retained journal with no valid task');
   assert.equal(read(accepted.exportId), JSON.stringify(completed));
 });
 

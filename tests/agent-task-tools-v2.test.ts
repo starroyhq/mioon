@@ -14,6 +14,7 @@ import {openServerTestStore,openStore} from '../packages/business/src/project-fi
 import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
 import {FORMAT4_PROJECT_SCHEMA_VERSION,PROJECT_FILE_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {collectTaskProjectOverview} from '../packages/business/src/agent/task-context-observations-v2.ts';
+import {inspectCanvasDependencies} from '../packages/business/src/canvas-dependencies.ts';
 import {createServices} from '../packages/business/src/services.ts';
 import {run as runMedia} from '../packages/business/src/media-runtime.ts';
 import {projectAgentTaskUndo,createAgentTaskTools,listAgentTaskToolsForChannel,agentTaskExplicitTargets,AGENT_TASK_OPERATION_ADMISSION,assertAgentTaskOperationCoverage} from '../packages/business/src/agent/task-tools-v2.ts';
@@ -25,6 +26,7 @@ import {agentTaskSnapshotSchema} from '../packages/contracts/src/agent-tasks-v2.
 import type {AgentTaskJson,AgentTaskChange} from '../packages/contracts/src/agent-tasks-v2.ts';
 import {deriveAgentEndpoint} from '../packages/contracts/src/agent-protocol.ts';
 import {projectApiPath} from '../packages/contracts/src/project-file.ts';
+import {FCPXML_EXPORT_TASK_KIND} from '../packages/contracts/src/project-registry.ts';
 import {projectFormatReadOnlyViewSchema} from '../packages/contracts/src/project-format-upgrade.ts';
 import {setAgentTaskEffectGate,assertAgentTaskJobEffect,allowAgentTaskJobTargetMutation,resumeAgentTaskJobs,stopAgentTaskJobs,isAgentTaskJobStopped,withAgentTaskJobOrigin,recordAgentTaskJobDispatch} from '../packages/business/src/agent/task-effects-v2.ts';
 import {AGENT_TASK_TOOL_SCHEMAS,AGENT_TASK_TOOL_SCHEMA_HASH,AGENT_TASK_THUMBNAIL_READ_PARAMETERS} from '../packages/business/src/agent/task-tool-schemas-v2.ts';
@@ -79,11 +81,12 @@ function expandSchemaReferences(root:unknown,value:unknown=root):unknown{
  if(Object.hasOwn(value,'$ref')){const target=expandSchemaReferences(root,schemaReference(root,value.$ref));assert.ok(record(target));return {...target,...Object.fromEntries(Object.entries(value).filter(([key])=>key!=='$ref').map(([key,child])=>[key,expandSchemaReferences(root,child)]))};}
  return Object.fromEntries(Object.entries(value).map(([key,child])=>[key,expandSchemaReferences(root,child)]));
 }
-async function fixture(t:TestContext,options:CreateServicesOptions={},providers:ReadonlyMap<string,Provider>=new Map(),candidate=false){
+async function fixture(t:TestContext,options:CreateServicesOptions={},providers:ReadonlyMap<string,Provider>=new Map(),candidate=false,targetFormat?:5|6){
  const root=await mkdtemp(path.join(await realpath(tmpdir()),'mioon-task-tools-v2-'));
  const projectFile=path.join(root,'Film.mioon'),format4={};
- if(candidate)createProjectFile(projectFile,{format4});
- const store=candidate?openServerTestStore({projectFile,format4,locate:()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'temp')})},path.join(root,'app')):openStore(root);
+ if(candidate)createProjectFile(projectFile,{format4,targetFormat});
+ const formatOptions = targetFormat === 6 ? {allowFormat6:true as const} : targetFormat === 5 ? {} : {format4};
+ const store=candidate?openServerTestStore({projectFile,...formatOptions,locate:()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'temp')})},path.join(root,'app')):openStore(root);
  const services=createServices(store,providers,options);
  const value=await services.call('project.create',{name:'Tools fixture'});if(!record(value)||typeof value.id!=='string')throw Error('Invalid test project');
  const projectId=value.id,journal=createAgentTaskJournal(store),tools=createAgentTaskTools({store,services});
@@ -456,6 +459,57 @@ test('Mio canvas rejects edit owners and unresolved Mio steps before writing the
   for(const operation of ['canvas.layout','canvas.archive'])
    assert.throws(()=>prepare(operation),{code:'CANVAS_EDIT_BLOCKED',details:{blocked:[{kind:'mio-step',id:step.id,reason}]}});
   unchanged();
+ }
+});
+for (const format of [5, 6] as const) test(`format ${format} FCP cleanup is terminal only for a verified failed export`, async t => {
+ const {store, projectId, tools} = await fixture(t, {}, new Map(), true, format);
+ assert.equal(store.db.prepare('PRAGMA project.user_version').get()?.user_version, format);
+ const id = randomUUID(), shotId = randomUUID(), trackId = randomUUID(), rootId = randomUUID(), timelineId = randomUUID();
+ const stamp = '2026-11-13T00:00:00.000Z';
+ store.put('shots', {id:shotId, projectId, title:'Archive target', prompt:'', revision:1, orderIndex:0,
+  duration:2, aspectRatio:'9:16', selectedVersionId:null, createdAt:stamp, updatedAt:stamp});
+ store.tx(() => {
+  store.put('nodes', {id:rootId, projectId, type:'sequence_root', name:'Film', position:{x:0,y:0}, createdAt:stamp});
+  store.put('timelines', {id:timelineId, projectId, revision:1, width:720, height:1280, fps:30, durationFrames:0,
+   createdAt:stamp, updatedAt:stamp, mainTrack:{trackId,sequenceNodeId:rootId},
+   tracks:[{id:trackId, name:'V1', kind:'video', orderIndex:0, hidden:false, muted:false}], clips:[]});
+  store.db.prepare('INSERT INTO project.sequence_sync_state(timelineId,projectId,sequenceNodeId,revision,baseline) VALUES(?,?,?,?,?)')
+   .run(timelineId, projectId, rootId, 1, JSON.stringify({version:1, board:[], track:[]}));
+ });
+ const targets = [{kind:'shot' as const, id:shotId}];
+ const common = {id, projectId, requestId:randomUUID(), title:'Synthetic FCP export',
+  mode:FCPXML_EXPORT_TASK_KIND, kind:FCPXML_EXPORT_TASK_KIND, revision:2, createdAt:stamp, updatedAt:stamp,
+  progress:{files:0, totalFiles:0, bytes:0, totalBytes:0}};
+ const failed = {...common, status:'failed', error:{code:'NOT_WRITABLE'}, cleanupPending:true};
+ const done = {...common, status:'done', cleanupPending:true,
+  result:{bundleName:'Cut.fcpxmld', displayPath:'Cut.fcpxmld', bytes:100, missingCount:0}};
+ const prepare = () => tools.prepare({projectId, operation:'canvas.archive', input:{targets}});
+ const data = (row: object) => JSON.stringify(row);
+ const cases = [
+  {label:'failed on a missing or unwritable volume', raw:data(failed), pending:false},
+  {label:'done awaiting cleanup', raw:data(done), pending:true},
+  {label:'running awaiting cleanup', raw:data({...common, status:'running', cleanupPending:true}), pending:true},
+  ...[1, 'true', false, null].map(value => ({
+   label:`invalid cleanup flag ${JSON.stringify(value)}`, raw:data({...failed, cleanupPending:value}), pending:true,
+  })),
+  {label:'duplicate top-level extension', raw:`{"extension":0,"extension":1,${data(failed).slice(1)}`, pending:true},
+  {label:'duplicate cleanup flag', raw:`{"cleanupPending":true,${data(failed).slice(1)}`, pending:true},
+  {label:'mismatched marker', raw:data({...failed, mode:'timeline'}), pending:true},
+  {label:'missing failure details', raw:data({...failed, error:undefined}), pending:true},
+  {label:'oversized record', raw:data({...failed, extra:'x'.repeat(4 * 1024 * 1024)}), pending:true},
+ ];
+ const insert = store.db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+ const remove = store.db.prepare('DELETE FROM exports WHERE id=?');
+ const read = store.db.prepare('SELECT data FROM exports WHERE id=?');
+ const blocked = [{kind:'exports', id, reason:'CANVAS_DEPENDENCY_UNVERIFIED'}];
+ for (const {label, raw, pending} of cases) {
+  insert.run(id, projectId, raw);
+  assert.equal(collectTaskProjectOverview(store, projectId).counts.pendingBackground, Number(pending), label);
+  assert.deepEqual(inspectCanvasDependencies(store, targets).blocked, pending ? blocked : [], label);
+  if (pending) assert.throws(prepare, {code:'CANVAS_EDIT_BLOCKED',details:{blocked}}, label);
+  else assert.ok(prepare().canvas, label);
+  assert.equal(read.get(id)?.data === raw, true, label);
+  remove.run(id);
  }
 });
 test('every actual model tool catalog has self-contained schema references in both protocols',async t=>{
