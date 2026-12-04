@@ -1,5 +1,6 @@
+import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-render.ts';
 import {translate} from '../../i18n/src/index.ts';
-import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {exportAssetName, generatedVideoAssetName, outputLocaleFor} from './output-asset-names.ts';
 import {CLIP_AUDIO_EXPORT_MODE, isClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
@@ -466,17 +467,16 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const commit = () => tx(()=>{if(projectOwner){checkOutput();if(published)assertPublishedProjectOutput(projectOwner,published.publication);}const previous=list('versions',j!.projectId).map(value=>recordValue(value)).find(v=>v?.jobId===j!.id);if(previous){if(artifact&&(previous.id!==artifact.versionId||previous.assetId!==artifact.assetId||previous.sha256!==artifact.info.sha256))throw Object.assign(Error('Generation result conflicts with completed artifact'),{code:'INVALID_OUTPUT_ARTIFACT'});services.saveJob(j!,{status:'succeeded',phase:'complete',versionId:previous.id,progress:100,error:null});return;}
      const asset={id:artifact?.assetId??randomUUID(),projectId:j!.projectId,name:generatedVideoAssetName(store.db,j!,String(property(j!.snapshot,'title'))),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'generation',id:j!.id}}:{relativePath}),url:null as string|null,provenance:j!.providerId==='mock'?'synthetic-mock':'generated',createdAt:now()};asset.url=`/media/${asset.id}`;put('assets',asset);
      const version={id:artifact?.versionId??randomUUID(),projectId:j!.projectId,shotId:j!.shotId,jobId:j!.id,number:list('versions',j!.projectId).filter(value=>property(value,'shotId')===j!.shotId).length+1,providerId:j!.providerId,model:j!.model,isMock:j!.providerId==='mock',snapshot:j!.snapshot,assetId:asset.id,url:asset.url,sha256:info.sha256,createdAt:now()};put('versions',version);
-     const format5=projectOwner!==null&&projectOwner!==undefined&&Number(projectOwner.db.prepare('PRAGMA project.user_version').get()?.user_version)===5;
-     // Format-5 adoption is a background mutation of the generated shot. It
+     const sequenceTimeline=projectOwner&&isSequenceProjectFormat(Number(projectOwner.db.prepare('PRAGMA project.user_version').get()?.user_version));
+     // Native timeline adoption is a background mutation of the generated shot. It
      // uses the same Mio target gate as the version selection below (one call
      // records the skipped/conflict event); user-owned jobs have no binding and
      // pass. A denied check leaves the placeholder and version untouched.
-     const targetAllowed=!format5||allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId});
-     const adopted=format5&&projectOwner&&targetAllowed?adoptFormat5GeneratedVersionInside(projectOwner,j!,version):false;
-     // Format-5 edit-created shots adopt only while their placeholder and the
-     // frozen shot revision still match. A late result records the version but
-     // never rewrites a moved-on shot.
-     const shot=recordValue(get('shots',j!.shotId));if(shot&&!shot.selectedVersionId&&typeof shot.revision==='number'&&!isCanvasArchived(store.db,'shots',j!.shotId)&&(format5?targetAllowed:allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId})))put('shots',{...shot,selectedVersionId:version.id,revision:shot.revision+1,updatedAt:now()});services.saveJob(j!,{status:'succeeded',phase:'complete',progress:100,versionId:version.id,error:null});
+     const targetAllowed=!sequenceTimeline||allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId});
+     if(sequenceTimeline&&projectOwner&&targetAllowed)adoptFormat5GeneratedVersionInside(projectOwner,j!,version);
+     // Adoption resolves the first usable placeholder. A later result records
+     // its version without overwriting the selected shot or timeline source.
+     const shot=recordValue(get('shots',j!.shotId));if(shot&&!shot.selectedVersionId&&typeof shot.revision==='number'&&!isCanvasArchived(store.db,'shots',j!.shotId)&&(sequenceTimeline?targetAllowed:allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId})))put('shots',{...shot,selectedVersionId:version.id,revision:shot.revision+1,updatedAt:now()});services.saveJob(j!,{status:'succeeded',phase:'complete',progress:100,versionId:version.id,error:null});
     });
     if (projectOwner && published) {
       try {
@@ -645,6 +645,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   try {
    beforeEffect?.();
    const outputGeometry=e.mode==='timeline'?property(e.snapshot,'timeline'):storyboardOutputGeometry(e);
+   if(e.mode==='timeline')assertTimelineSpeedRenderable(outputGeometry);
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
@@ -773,7 +774,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
      :code==='OUTPUT_COMPANION_CONFLICT'?'redesign.export.failure.companionConflict':null;
     if(deliveryFailure){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans',deliveryFailure);failure.retryable=false;}
     const sourceChanged=e.mode==='timeline'&&e.purpose==='export'&&failure.code==='MANAGED_SOURCE_CHANGED'&&
-     timelineStorageFormat(store.db,timelineStorageSchema(store.db))===FORMAT5_PROJECT_SCHEMA_VERSION;
+     isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)));
     if(sourceChanged){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans','redesign.export.failure.sourceChanged');failure.retryable=false;}
     put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...failure,...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
     return !signal.aborted;

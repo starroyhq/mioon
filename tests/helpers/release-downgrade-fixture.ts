@@ -6,6 +6,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {testEnv} from './test-env.ts';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
+const stableTag = /^v\d+\.\d+\.\d+$/u;
 interface Manifest {
   name: string;
   version: string;
@@ -43,11 +44,21 @@ function linkDependencies(source: string): void {
   visit('apps/server');
 }
 
+export function previousStableReleaseTag(directory: string): string {
+  const tags = (...args: string[]) => execFileSync('git', ['-C', directory, 'tag', '--no-column', ...args],
+    {encoding: 'utf8', env: testEnv()}).trim().split(/\r?\n/u);
+  const checkoutTags = new Set(tags('--points-at', 'HEAD'));
+  // Merge parents can carry a newer release than the first-parent chain.
+  // Compare stable versions and exclude tags on the release under test.
+  const tag = tags('--merged', 'HEAD', '--sort=-version:refname')
+    .find(candidate => stableTag.test(candidate) && !checkoutTags.has(candidate));
+  assert.ok(tag, 'No preceding stable release is reachable from the checkout');
+  return tag;
+}
+
 export function prepareDowngradeRelease(root: string, releaseTag?: string) {
-  // A release-ref build must exercise its predecessor even if HEAD is tagged.
-  const tag = releaseTag ?? execFileSync('git', ['-C', repository, 'describe', '--first-parent', '--tags', '--abbrev=0',
-    '--match=v[0-9]*.[0-9]*.[0-9]*', '--exclude=*-*', 'HEAD^'], {encoding: 'utf8', env: testEnv()}).trim();
-  assert.match(tag, /^v\d+\.\d+\.\d+$/u);
+  const tag = releaseTag ?? previousStableReleaseTag(repository);
+  assert.match(tag, stableTag);
   const revision = execFileSync('git', ['-C', repository, 'rev-parse', `refs/tags/${tag}^{commit}`], {encoding: 'utf8', env: testEnv()}).trim();
   const source = path.join(root, 'release'), archive = path.join(root, 'release.tar');
   mkdirSync(source, {mode: 0o700});

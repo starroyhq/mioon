@@ -179,7 +179,8 @@ for (const {route, prepared, endFrame, issue} of cases) {
       // Retain only [0,30) with content. The removed main clip used to own the
       // overlay, which stays at [60,90) when detached by the sequence action.
       const read = () => rpc<{timeline: {revision: number; durationFrames: number; tracks: {id: string; name: string}[];
-        clips: {id: string; startFrame: number; durationFrames: number; sourceState: string; anchor?: unknown}[]}}>('project.get', {projectId});
+        clips: {id: string; startFrame: number; durationFrames: number; sourceState: string; anchor?: unknown}[];
+        capabilities: {speed: boolean}}}>('project.get', {projectId});
       const initial = (await read()).timeline;
       for (const clip of [...initial.clips].reverse()) await apply('sequence.action.edit', {kind: 'remove', clipId: clip.id});
       for (const [startFrame, outFrame] of [[0, 30], [30, 60]]) {
@@ -198,6 +199,8 @@ for (const {route, prepared, endFrame, issue} of cases) {
           shotId: randomUUID(), clipId: randomUUID(), title: 'Overlay placeholder'}}});
       await apply('sequence.action.edit', {kind: 'remove', clipId: tail.id});
       const saved = (await read()).timeline;
+      const {capabilities, ...legacyTimeline} = saved;
+      assert.deepEqual(capabilities, {speed: false});
       assert.equal(saved.durationFrames, 90);
       assert.deepEqual(saved.clips.map(clip => [clip.startFrame, clip.durationFrames, clip.sourceState, clip.anchor]),
         [[0, 30, 'ready', undefined], [60, 30, 'placeholder', null]]);
@@ -308,7 +311,8 @@ for (const {route, prepared, endFrame, issue} of cases) {
       await server.close();
       server = undefined;
       const verify = async (open: typeof openServerTestStore, assemble: typeof createServices,
-        scan: typeof readMioProjectImportDependencies, expectedFailureReplay: ExportRecord) => {
+        scan: typeof readMioProjectImportDependencies, expectedTimeline: typeof legacyTimeline,
+        expectedFailureReplay: ExportRecord) => {
         const store = open({projectFile, locate}, path.join(root, 'app'));
         const rows = () => store.db.prepare('SELECT id,data FROM main.exports ORDER BY id').all();
         const receipts = () => store.db.prepare('SELECT requestId,requestHash,response FROM main.timeline_requests ORDER BY requestId').all();
@@ -317,7 +321,7 @@ for (const {route, prepared, endFrame, issue} of cases) {
         try {
           services = assemble(store, new Map());
           const detail = await services.call('project.get', {projectId}) as {timeline: unknown; exports: ExportRecord[]};
-          assert.deepEqual(detail.timeline, saved);
+          assert.deepEqual(detail.timeline, expectedTimeline);
           for (const expected of [final, failed]) {
             assert.deepEqual(detail.exports.find(exported => exported.id === expected.id), expected);
             assert.deepEqual(await services.call('export.get', {exportId: expected.id}), expected);
@@ -368,9 +372,10 @@ for (const {route, prepared, endFrame, issue} of cases) {
         const {createServices: assemble} = await prior.load('packages/business/src/services.ts') as {createServices: typeof createServices};
         const {readMioProjectImportDependencies: scan} = await prior.load('packages/business/src/agent/mio-project-import-dependencies.ts') as
           {readMioProjectImportDependencies: typeof readMioProjectImportDependencies};
-        await verify(open, assemble, scan, acceptedFailure);
+        // Previous releases return the same stored timeline without the read-only capability.
+        await verify(open, assemble, scan, legacyTimeline, acceptedFailure);
       });
-      await verify(openServerTestStore, createServices, readMioProjectImportDependencies, failed);
+      await verify(openServerTestStore, createServices, readMioProjectImportDependencies, saved, failed);
       assert.deepEqual(await readFile(file), outputBytes);
     });
 

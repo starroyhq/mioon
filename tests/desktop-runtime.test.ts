@@ -21,14 +21,16 @@ test('desktop data location is stable and independent of working directory', () 
 
 test('utility process inherits only required provider configuration and explicit tools', () => {
   const env = utilityEnvironment({ PATH: '/poison', NODE_OPTIONS: '--require evil', ELECTRON_RUN_AS_NODE: '1',
-    UNRELATED_API_KEY: 'secret', HOME: '/home/u', RUNWAYML_API_SECRET: 'provider-secret', },
+    UNRELATED_API_KEY: 'secret', HOME: '/home/u', RUNWAYML_API_SECRET: 'provider-secret', MIOON_FORMAT6_DEV: '1' },
   { ffmpeg: '/tools/ffmpeg', ffprobe: '/tools/ffprobe' });
   assert.equal(env.MIOON_FFMPEG_PATH, '/tools/ffmpeg'); assert.equal(env.MIOON_FFPROBE_PATH, '/tools/ffprobe');
   assert.equal(env.HOME, '/home/u'); assert.equal(env.RUNWAYML_API_SECRET, 'provider-secret');
+  assert.equal(env.MIOON_FORMAT6_DEV, '1');
   for (const key of ['PATH', 'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE', 'UNRELATED_API_KEY']) assert.equal(env[key], undefined);
-  const production = utilityEnvironment({RUNWAYML_API_SECRET: 'provider-secret'},
+  const production = utilityEnvironment({RUNWAYML_API_SECRET: 'provider-secret', MIOON_FORMAT6_DEV: '1'},
     {ffmpeg: '/tools/ffmpeg', ffprobe: '/tools/ffprobe'}, undefined, 'production');
   assert.equal(production.RUNWAYML_API_SECRET, undefined);
+  assert.equal(production.MIOON_FORMAT6_DEV, undefined);
   assert.equal(production.MIOON_FFMPEG_PATH, '/tools/ffmpeg');
 });
 

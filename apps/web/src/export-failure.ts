@@ -1,6 +1,7 @@
 /** Plain-language reason for a terminal export failure. Unknown codes stay
  * bounded and never expose server paths, probe output or raw error codes. */
 export type ExportFailureKey =
+  | 'timeline.speed.renderNotReady'
   | 'redesign.export.failure.changed'
   | 'redesign.export.failure.sourceChanged'
   | 'redesign.export.failure.nameExhausted'
@@ -12,6 +13,7 @@ export type ExportFailureKey =
 
 export function exportFailureKey(error: unknown): ExportFailureKey {
   const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : '';
+  if (code === 'SPEED_RENDER_NOT_READY') return 'timeline.speed.renderNotReady';
   if (code === 'MANAGED_SOURCE_CHANGED') return 'redesign.export.failure.sourceChanged';
   if (code === 'EXPORT_OUTPUT_NAME_EXHAUSTED') return 'redesign.export.failure.nameExhausted';
   if (code === 'OUTPUT_COMPANION_CONFLICT') return 'redesign.export.failure.companionConflict';
