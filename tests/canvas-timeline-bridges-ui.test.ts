@@ -147,6 +147,7 @@ function loadPreflight() {
   const Preflight = load('TimelineExportPreflight.tsx', {
     './i18n/I18nProvider.tsx': i18nTestModule(), './timeline-removal.ts': removal, './export-preflight-state.ts': preflightState, './export-delivery-state.ts': deliveryState,
     './export-settings-state.ts': settingsState, './export-range-state.ts': rangeState, './icons.tsx': { __esModule: true, default: 'Icon' }, '@mioon/ui/components/button': { Button: 'Button' },
+    '@mioon/ui/components/workbench-controls': { WorkbenchButton: 'WorkbenchButton' },
     './ExportWorkflow.tsx': { __esModule: true, default: 'ExportWorkflow', ExportWorkflowSection: 'ExportWorkflowSection', ExportWorkflowBack: 'ExportWorkflowBack' },
     './ExportRangeControls.tsx': { __esModule: true, default: 'ExportRangeControls' }, './ExportRangeSummary.tsx': { __esModule: true, default: 'ExportRangeSummary' },
     './TimelineExportSettings.tsx': { __esModule: true, default: 'TimelineExportSettings' }, './TimelineDeliveryName.tsx': { __esModule: true, default: 'TimelineDeliveryName', TimelineDeliveryNameSnapshot: 'TimelineDeliveryNameSnapshot' },

@@ -26,7 +26,7 @@ test('four-locale pending copy uses plain product language', () => {
   for (const locale of LOCALES) {
     for (const key of ['export.pending.notStarted', 'export.pending.notExecuted', 'export.pending.continue',
       'export.pending.discard', 'export.pending.timelineChanged', 'export.pending.unavailable', 'export.pending.retry',
-      'export.pending.reasonConflict', 'export.pending.reasonBlocked', 'export.pending.reasonGeneric', 'export.pending.retainedLimit'] as const) {
+      'export.pending.reasonConflict', 'export.pending.reasonBlocked', 'export.pending.retainedLimit'] as const) {
       const text = translate(locale, key, {reason: 'x'} as never);
       assert.ok(text.length > 0, `${locale}:${key}`);
       assert.doesNotMatch(text, /请求|請求|还原入口|還原入口|重送|核对同一请求|核對同一請求|リクエスト/u, `${locale}:${key}`);

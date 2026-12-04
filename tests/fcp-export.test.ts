@@ -15,6 +15,7 @@ import {CLIP_TRANSITION_PROFILE} from '../packages/contracts/src/timeline-clip-t
 import {createProjectServiceApplication} from '../packages/business/src/project-service-application.ts';
 import {openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import {createServices} from '../packages/business/src/services.ts';
+import {startWorker} from '../packages/business/src/jobs.ts';
 import {fcpExportSchemas} from '../packages/contracts/src/fcp-export.ts';
 import type {FcpExportGetOutput, FcpExportOperation} from '../packages/contracts/src/fcp-export.ts';
 import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
@@ -103,7 +104,9 @@ async function fixture(t: test.TestContext, {large = false, external = false, pa
             versionMode: 'follow', appliedVersionId: null}]}));
   });
   return {directory, projectDir, files, store, library, bytes, projectId, projectFile, locations, dataDir, close, outputDir: path.join(projectDir, '导出'),
-    ordinary() {const services = createServices(store, new Map(), {application}); service = services; return services;},
+    ordinary({deferBackgroundRecovery = false} = {}) {
+      const services = createServices(store, new Map(), {application, deferBackgroundRecovery}); service = services; return services;
+    },
     core(overrides?: Partial<Parameters<typeof createFcpExportServices>[1]>) {
       const core = createFcpExportServices(store, {...application, ...overrides}); service = core; return core;
     }};
@@ -251,6 +254,51 @@ test('project RPC previews without writing and exports one copy for equal SHA-25
   renameSync(bundle, parked);
   symlinkSync(parked, bundle);
   assert.equal(services.fcpExport.completedBundle(get), null);
+});
+
+test('FCP owns recovery of its interrupted exports and rejects other export kinds', async t => {
+  const f = await fixture(t);
+  const fcp = f.core();
+  const {projectId} = f;
+  const input = {projectId, requestId: randomUUID(), name: 'Recovery source', copyMedia: false,
+    destination: {kind: 'project'}} as const;
+  const accepted = fcp.start(input);
+  assert.equal((await settle(() => fcp.get({projectId, ...accepted}))).status, 'done');
+  assert.equal(JSON.stringify(fcp.start(input)), JSON.stringify(accepted));
+  await fcp.drain();
+
+  const db = f.store.db, read = (id: string) => db.prepare('SELECT data FROM exports WHERE id=?').get(id)?.data;
+  const completed = JSON.parse(String(read(accepted.exportId))) as Record<string, unknown>;
+  const {result, ...identity} = completed;
+  assert.ok(result);
+  const interrupted = {...identity, id: randomUUID(), requestId: randomUUID(), status: 'running'};
+  const terminal = {...completed, id: randomUUID(), requestId: randomUUID(), mode: 'premiere-export', kind: 'premiere-export'};
+  const invalid = {...interrupted, id: randomUUID(), requestId: randomUUID(), mode: 'timeline'};
+  // A single matching marker fences off damaged FCP records from the legacy worker.
+  const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  for (const row of [interrupted, terminal, invalid]) insert.run(row.id, projectId, JSON.stringify(row));
+
+  const services = f.ordinary({deferBackgroundRecovery: true});
+  const worker = startWorker(f.store, services, new Map());
+  try {await worker.tick();} finally {await worker.stop();}
+  assert.equal(read(interrupted.id), JSON.stringify(interrupted));
+  assert.equal(read(invalid.id), JSON.stringify(invalid));
+
+  await assert.rejects(services.fcpExport.recover(), {code: 'EXPORT_FAILED', status: 409, details: {}});
+  assert.equal(read(invalid.id), JSON.stringify(invalid));
+  db.prepare('UPDATE exports SET data=? WHERE id=?').run(JSON.stringify({...invalid, status: 'failed'}), invalid.id);
+  await services.fcpExport.recover();
+  assert.deepEqual(services.fcpExport.get({projectId, exportId: interrupted.id}).error, {code: 'EXPORT_FAILED'});
+  assert.throws(() => services.fcpExport.get({projectId, exportId: invalid.id}), {code: 'EXPORT_FAILED', status: 409, details: {}});
+  assert.throws(() => services.fcpExport.get({projectId, exportId: terminal.id}), {code: 'NOT_FOUND', status: 404, details: {}});
+  // Premiere is still on a separate branch. These are the current generic reader's
+  // results for a foreign kind, without a Premiere writer or recovery service.
+  assert.equal(JSON.stringify(await services.call('export.get', {exportId: terminal.id})), JSON.stringify(terminal));
+  await assert.rejects(services.call('export.activity.get', {projectId, exportId: terminal.id}),
+    {code: 'INVALID_TIMELINE_SNAPSHOT', status: 409, details: {}});
+  assert.equal(read(terminal.id), JSON.stringify(terminal));
+  assert.equal(read(invalid.id), JSON.stringify({...invalid, status: 'failed'}));
+  assert.equal(read(accepted.exportId), JSON.stringify(completed));
 });
 
 test('directory capability is bound to the selected directory and retries keep that selection', async t => {

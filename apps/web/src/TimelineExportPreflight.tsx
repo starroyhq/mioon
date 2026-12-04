@@ -1,6 +1,7 @@
 import { useI18n } from './i18n/I18nProvider.tsx';
 import React from 'react';
 import { Button } from '@mioon/ui/components/button';
+import { WorkbenchButton } from '@mioon/ui/components/workbench-controls';
 import Icon from './icons.tsx';
 import { preflightErrorMessage, preflightIssueMessage, exportCapabilityMessage } from './export-preflight-state.ts';
 import type { TimelineExportSettings as ExportSettings } from '@mioon/contracts/timeline-export-float';
@@ -78,34 +79,40 @@ export default function TimelineExportPreflight({ contentChoice = null, preview,
   </div>;
   const pendingReason = (code?: string): string => code === 'REVISION_CONFLICT' || code === 'PREFLIGHT_STALE' ? t('export.pending.reasonConflict')
     : code === 'SPEED_RENDER_NOT_READY' ? t('timeline.speed.renderNotReady')
-      : code === 'EXPORT_BLOCKED' || code === 'PLACEHOLDER_CLIP' || code === 'EXPORT_RANGE_BOUNDS' ? t('export.pending.reasonBlocked')
-      : t('export.pending.reasonGeneric');
+    : code === 'EXPORT_BLOCKED' || code === 'PLACEHOLDER_CLIP' || code === 'EXPORT_RANGE_BOUNDS' ? t('export.pending.reasonBlocked')
+      : '';
+  const pendingKind = pendingExportCheck?.kind;
+  const verifiedNotExecuted = pendingKind === 'not_executed' || pendingKind === 'timeline_changed';
+  const showPendingRecovery = Boolean(pendingRecovery) && !verifiedNotExecuted;
+  const recoveryBusy = submitting || recoveryDisabled;
+  const pendingCheckActions = <>
+    {(pendingKind === 'not_executed' || pendingKind === 'timeline_changed' || pendingKind === 'retained_limit') && onDiscardPending && <WorkbenchButton type="button" variant="ghost" data-testid="discard-pending-export" disabled={recoveryBusy} onClick={onDiscardPending}>{t('export.pending.discard')}</WorkbenchButton>}
+    {pendingKind === 'not_executed' && onContinuePending && <WorkbenchButton type="button" variant="primary" data-testid="continue-pending-export" disabled={recoveryBusy} onClick={onContinuePending}>{t('export.pending.continue')}</WorkbenchButton>}
+    {pendingKind === 'unavailable' && onRetryPending && <WorkbenchButton type="button" variant="secondary" data-testid="retry-pending-export" disabled={recoveryBusy} onClick={onRetryPending}>{t('export.pending.retry')}</WorkbenchButton>}
+  </>;
   const pendingBanner = pendingExportCheck ? (() => {
     const kind = pendingExportCheck.kind;
+    const reason = kind === 'not_executed_reason' ? pendingReason(pendingExportCheck.errorCode) : '';
     const title = kind === 'retained_limit' ? t('export.pending.retainedLimit', {reason:preflightErrorMessage({code:'TIMELINE_LIMIT',details:pendingExportCheck.limitIssue},locale)})
       : kind === 'timeline_changed' ? t('export.pending.timelineChanged')
       : kind === 'unavailable' ? t('export.pending.unavailable')
-        : kind === 'not_executed_reason' ? t('export.pending.notExecuted', {reason: pendingReason(pendingExportCheck.errorCode)})
+        : reason ? t('export.pending.notExecuted', {reason})
           : t('export.pending.notStarted');
     return <div className="notice warning export-pending-export" data-testid="export-pending-recovery" data-kind={kind} role="status" aria-live="polite">
       <strong>{title}</strong>
-      <div className="export-pending-actions">
-        {kind === 'not_executed' && onContinuePending && <Button type="button" variant="outline" size="sm" data-testid="continue-pending-export" disabled={submitting || recoveryDisabled} onClick={() => onContinuePending()}>{t('export.pending.continue')}</Button>}
-        {(kind === 'not_executed' || kind === 'timeline_changed' || kind === 'retained_limit') && onDiscardPending && <Button type="button" variant="ghost" size="sm" data-testid="discard-pending-export" disabled={submitting || recoveryDisabled} onClick={() => onDiscardPending()}>{t('export.pending.discard')}</Button>}
-        {kind === 'unavailable' && onRetryPending && <Button type="button" variant="outline" size="sm" data-testid="retry-pending-export" disabled={submitting || recoveryDisabled} onClick={() => onRetryPending()}>{t('export.pending.retry')}</Button>}
-      </div>
+      {(!showPendingRecovery || state?.submissionRejected) && <div className="export-pending-actions">{pendingCheckActions}</div>}
     </div>;
   })() : null;
-  const verifiedNotExecuted = pendingExportCheck?.kind === 'not_executed' || pendingExportCheck?.kind === 'timeline_changed';
-  const pendingRecoveryPanel = pendingRecovery && !verifiedNotExecuted ? <>
+  const pendingRecoveryPanel = showPendingRecovery ? <>
     {pendingRecovery}
-    {pendingBanner ?? <div className="export-pending-actions">
-      {onRetryPending && <Button type="button" variant="ghost" size="sm" data-testid="reload-local-delivery" disabled={submitting || recoveryDisabled} onClick={onRetryPending}>{t('recovery.common.recheck')}</Button>}
-      {onContinuePending && <Button type="button" variant="outline" size="sm" data-testid="recover-original-delivery" disabled={submitting || recoveryDisabled} onClick={onContinuePending}>{t('recovery.delivery.recover')}</Button>}
-    </div>}
+    {pendingBanner}
   </> : null;
+  const pendingRecoveryActions = !showPendingRecovery ? null : pendingExportCheck ? pendingCheckActions : <>
+    {onRetryPending && <WorkbenchButton type="button" variant="secondary" data-testid="reload-local-delivery" disabled={recoveryBusy} onClick={onRetryPending}>{t('recovery.common.recheck')}</WorkbenchButton>}
+    {onContinuePending && <WorkbenchButton type="button" variant="primary" data-testid="recover-original-delivery" disabled={recoveryBusy} onClick={onContinuePending}>{t('recovery.delivery.recover')}</WorkbenchButton>}
+  </>;
   const storyboardAction=contentChoice&&<Button variant="ghost" className="button primary" data-testid="export-storyboard-draft" disabled={Boolean(contentChoice.storyboardDisabledReason)||Boolean(contentChoice.storyboardBusy)} title={contentChoice.storyboardDisabledReason??undefined} onClick={()=>contentChoice.onStoryboardExport()}><Icon name="download" size={14} />{t('export.content.storyboardAction')}</Button>;
-  return <ExportWorkflow nextAction={storyboard?storyboardAction:undefined} checkAction={storyboard?<ExportWorkflowSection steps={[1]}>{checkAction}</ExportWorkflowSection>:checkAction} settingsEstimate={storyboard?null:settingsEstimate} projectId={projectId} activity={activity} output={output} onCancel={onCancel} cancelBusy={cancelBusy} onClose={onClose} onHistory={onHistory} onReexport={onReexport} preview={preview} phase={phase} submitting={state?.attempted} pendingRecovery={pendingRecoveryPanel} submissionRejected={state?.submissionRejected} exportBusy={exportBusy} pendingExport={pendingExport} record={pass(renderRecord)} resultDetails={resultRecord && <><strong>{completedDelivery?.name || filename}</strong>{completedPicture && <span>{completedPicture.ratio} · {t('redesign.export.resultFormat', completedPicture)}</span>}</>} onTasks={onTasks} downloadEnabled={downloadEnabled} fileRecoveryEnabled={fileRecoveryEnabled} reviewVersion={pass(reviewVersion)}><aside className="export-preflight" data-testid="export-preflight" data-phase={phase} aria-label={t('export.preflight.label')}>
+  return <ExportWorkflow nextAction={storyboard?storyboardAction:undefined} checkAction={storyboard?<ExportWorkflowSection steps={[1]}>{checkAction}</ExportWorkflowSection>:checkAction} settingsEstimate={storyboard?null:settingsEstimate} projectId={projectId} activity={activity} output={output} onCancel={onCancel} cancelBusy={cancelBusy} onClose={onClose} onHistory={onHistory} onReexport={onReexport} preview={preview} phase={phase} submitting={state?.attempted} pendingRecovery={pendingRecoveryPanel} pendingRecoveryActions={pendingRecoveryActions} submissionRejected={state?.submissionRejected} exportBusy={exportBusy} pendingExport={pendingExport} record={pass(renderRecord)} resultDetails={resultRecord && <><strong>{completedDelivery?.name || filename}</strong>{completedPicture && <span>{completedPicture.ratio} · {t('redesign.export.resultFormat', completedPicture)}</span>}</>} onTasks={onTasks} downloadEnabled={downloadEnabled} fileRecoveryEnabled={fileRecoveryEnabled} reviewVersion={pass(reviewVersion)}><aside className="export-preflight" data-testid="export-preflight" data-phase={phase} aria-label={t('export.preflight.label')}>
     <header className="export-preflight-heading"><div><h2>{t('export.preflight.title')}</h2><p title={projectName ?? undefined}>{projectName || t('export.preflight.selectProject')}</p></div><Icon name="info" size={15} /></header>
     <div className="export-preflight-body">
       <ExportWorkflowSection steps={[2]} className="export-settings-primary">{choice}<div className="export-timeline-settings" hidden={storyboard} inert={storyboard}><TimelineDeliveryName value={deliveryName} error={pass(deliveryNameError)} disabled={deliveryNameDisabled || settingsDisabled || exportBusy || pendingExport} onChange={onDeliveryNameChange} />

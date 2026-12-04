@@ -59,6 +59,56 @@ test('a read-only closed project and mismatched history are snapshotted together
  unchanged(f.projectFile,projectBefore);unchanged(f.history,historyBefore);assert.deepEqual(readdirSync(f.projectDir),entries);assert.equal(existsSync(f.projectFile+'-journal'),false);
 });
 
+for(const outcome of ['flush','unsupported','unknown'] as const)test(
+ `Darwin closed-copy verifies the source when preparation is ${outcome}`,
+ {skip:process.platform!=='darwin'?'Uses macOS filesystem preparation':false},async t=>{
+ const f=fixture(t),before=evidence(f.projectFile),statfs=fs.statfsSync,fsync=fs.fsyncSync;
+ const dataType=statfs('/System/Volumes/Data').type;
+ assert.notEqual(dataType,0);
+ t.mock.method(fs,'statfsSync',(...args:Parameters<typeof statfs>)=>{
+  if(args[0]!==f.projectFile)return statfs(...args);
+  if(outcome==='unknown')throw Object.assign(Error('Volume type unavailable'),{code:'EIO'});
+  return {...statfs(...args),type:dataType===1?2:1};
+ });
+ let sourceSyncs=0;
+ t.mock.method(fs,'fsyncSync',(fd:number)=>{
+  const info=fs.fstatSync(fd,{bigint:true});
+  if(info.dev!==before.stat.dev||info.ino!==before.stat.ino)return fsync(fd);
+  sourceSyncs++;
+  if(outcome==='unsupported')throw Object.assign(Error('Sync unavailable'),{code:'ENOTSUP'});
+  fsync(fd);
+  // Apply the test's delayed timestamp at the kernel barrier without
+  // writing source bytes. The snapshot must start against this baseline.
+  fs.utimesSync(f.projectFile,before.stat.atime,Number(before.stat.mtimeMs)/1000+16);
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+ const captured=await captureClosedProjectSnapshot(f.options);
+ assert.equal(captured.identity.projectId,f.projectId);
+ assert.equal(sourceSyncs,outcome==='unknown'?0:1);
+ assert.deepEqual(readFileSync(f.projectFile),before.bytes);
+ if(outcome==='flush')assert.ok(fs.lstatSync(f.projectFile,{bigint:true}).mtimeNs>before.stat.mtimeNs);
+ else unchanged(f.projectFile,before);
+});
+
+test('a real change after the macOS source flush remains a copy refusal',{
+ skip:process.platform!=='darwin'?'Uses macOS filesystem preparation':false,
+},async t=>{
+ const f=fixture(t),before=evidence(f.projectFile),statfs=fs.statfsSync;
+ const dataType=statfs('/System/Volumes/Data').type;
+ t.mock.method(fs,'statfsSync',(...args:Parameters<typeof statfs>)=>{
+  const actual=statfs(...args);
+  return args[0]===f.projectFile?{...actual,type:dataType===1?2:1}:actual;
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+ await assert.rejects(captureClosedProjectSnapshot({...f.options,onBoundary(phase){
+  if(phase==='project-copied')fs.utimesSync(f.projectFile,before.stat.atime,Number(before.stat.mtimeMs)/1000-16);
+ }}),{code:'PROJECT_INVALID',status:422});
+ assert.deepEqual(readFileSync(f.projectFile),before.bytes);
+ assert.deepEqual(readdirSync(f.directory),[]);
+});
+
 test('no history means no source records or shadow cache are created',async t=>{
  const f=fixture(t);rmSync(f.location.localDir,{recursive:true});rmSync(f.location.cacheDir,{recursive:true});
  const before=evidence(f.projectFile),captured=await captureClosedProjectSnapshot(f.options);

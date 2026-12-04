@@ -14,6 +14,7 @@ import {run} from '../packages/business/src/media-runtime.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {sequenceExportBindingHash} from '../packages/business/src/timeline-preflight.ts';
 import {createClient} from '../packages/client/src/index.ts';
+import {publicValue} from '@mioon/contracts';
 import {exportPreflightResponseSchema} from '../packages/contracts/src/export-preflight.ts';
 import {projectApiPath, projectRpcPath} from '../packages/contracts/src/project-file.ts';
 import type {SequenceEditEnvelope} from '../packages/contracts/src/sequence-edit.ts';
@@ -328,6 +329,33 @@ for (const {route, prepared, endFrame, issue} of cases) {
           assert.deepEqual(await services.call('timeline.render', renderInput), queued);
           assert.deepEqual(await services.call('timeline.render', failedInput), expectedFailureReplay);
           assert.deepEqual({rows: rows(), receipts: receipts()}, before);
+          if (assemble === createServices) await sub.test('live failure is disclosed only for the exact bounded row', async () => {
+            const original = before.rows.find(row => row.id === failed.id)?.data;
+            const acknowledgement = before.receipts.find(row => row.requestId === failedInput.requestId)?.response;
+            assert.equal(typeof original, 'string');
+            assert.equal(typeof acknowledgement, 'string');
+            const publicAcknowledgement = JSON.stringify(publicValue(JSON.parse(String(acknowledgement))));
+            assert.equal(JSON.stringify(acceptedFailure), publicAcknowledgement);
+            assert.equal(JSON.stringify(await services!.call('timeline.render', failedInput)), JSON.stringify(failed));
+            const terminal = JSON.parse(String(original)) as ExportRecord;
+            const update = store.db.prepare('UPDATE main.exports SET data=? WHERE id=?');
+            const damaged = [
+              {...terminal, requestId: randomUUID()},
+              {...terminal, error: {code: 'EXPORT_FAILED', message: 'Other failure'}},
+              {...terminal, error: {code: 'MANAGED_SOURCE_CHANGED', message: '界'.repeat(1400)}},
+              {...terminal, audioCheck: {padding: '界'.repeat(5500)}},
+            ];
+            try {
+              for (const row of damaged) {
+                const bytes = JSON.stringify(row);
+                update.run(bytes, failed.id);
+                assert.equal(JSON.stringify(await services!.call('timeline.render', failedInput)), publicAcknowledgement);
+                assert.equal(rows().find(row => row.id === failed.id)?.data, bytes);
+                assert.deepEqual(receipts(), before.receipts);
+              }
+            } finally {update.run(original!, failed.id);}
+            assert.deepEqual({rows: rows(), receipts: receipts()}, before);
+          });
         } finally {try {await services?.drain();} finally {store.close();}}
         const scanStore = open(scanOptions, scanRoot);
         try {

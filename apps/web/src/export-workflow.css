@@ -164,6 +164,8 @@
 .export-confirmation-warnings{display:grid;gap:6px}.export-confirmation-warnings>div{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--wb-warning);border-radius:var(--wb-radius-control);color:var(--wb-warning);background:var(--wb-hover)}.export-confirmation-warnings p{flex:1;margin:0;font-size:var(--wb-text-caption);line-height:1.5}
 .export-workflow-result{flex:1;min-height:0;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:0;text-align:left}
 .export-workflow-result-body{flex:1;min-height:0;overflow:auto;padding:4px 0}
+.export-workflow-recovery-actions{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:12px}
+.export-pending-actions{display:flex;align-items:center;gap:8px;margin-top:8px}
 .export-workflow-result-heading{display:flex;align-items:center;gap:12px;margin:0 0 22px}.export-workflow-result-heading h2{font-size:var(--wb-text-section);margin:0 0 6px}.export-workflow-result-symbol{flex:none;width:36px;height:36px;border-radius:8px;background:var(--wb-selected)}
 .export-workflow-result-details{gap:4px;font-size:var(--wb-text-caption);line-height:1.5}
 .export-progress-heading{display:flex;justify-content:space-between;gap:10px;font-size:var(--wb-text-label);margin-bottom:8px}
