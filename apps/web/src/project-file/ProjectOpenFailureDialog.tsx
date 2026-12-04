@@ -50,6 +50,7 @@ export interface ProjectOpenFailureDialogProps {
 export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): ReactElement {
   const { t } = useI18n();
   const { failure, action } = props;
+  const copySourceChanged = failure.code === 'PROJECT_INVALID' && failure.reason === 'unusable' && failure.copySourceChanged === true;
   const current = useRef(props); current.current = props;
   const working = action.kind === 'working', locked = Boolean(props.interactionBlocked) || working || action.kind === 'unknown';
   const name = props.projectName ?? (failure.projectFile ? stemOf(failure.projectFile) : t('projectFile.open.unknownName'));
@@ -95,6 +96,12 @@ export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): 
       break;
     }
     case 'PROJECT_INVALID': {
+      if (copySourceChanged) {
+        title = t('projectFile.open.copySourceChanged.title');
+        body = t('projectFile.open.copySourceChanged.body');
+        buttons = <>{close(t('common.close'), !props.onRetry)}{run('retry', t('projectFile.common.retry'), props.onRetry, true)}</>;
+        break;
+      }
       title = t('projectFile.open.invalid.title', { file: failure.projectFile ? fileNameOf(failure.projectFile) : name });
       if (failure.reason === 'read-only') {
         title = t('projectFile.open.readOnly.title', {name});
@@ -146,7 +153,7 @@ export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): 
   return <Dialog open={props.open} onOpenChange={next => {const value = current.current; if (!next && !value.interactionBlocked && value.action.kind !== 'working' && value.action.kind !== 'unknown') value.onClose(); }}>
     <WorkbenchDialogContent inert={props.interactionBlocked || undefined} title={title} description={body} size="confirm" showCloseButton={false} className="pf-dialog pf-open-dialog" data-testid="pf-open-dialog" data-code={failure.code} footer={buttons}>
       {props.notice && <WorkbenchAlert tone="warning" data-testid="pf-open-notice">{props.notice}</WorkbenchAlert>}
-      {action.kind === 'error' && !props.notice && <WorkbenchAlert tone="danger" data-testid="pf-open-error" icon={<WorkbenchIcon name="warning" size={16} />}>{t(`projectFile.open.failed.${action.action}`)}</WorkbenchAlert>}
+      {action.kind === 'error' && !props.notice && !copySourceChanged && <WorkbenchAlert tone="danger" data-testid="pf-open-error" icon={<WorkbenchIcon name="warning" size={16} />}>{t(`projectFile.open.failed.${action.action}`)}</WorkbenchAlert>}
       {action.kind === 'unknown' && <WorkbenchAlert tone="warning" data-testid="pf-open-unknown">{t('projectFile.open.outcomeUnknown')}{run('recheck', t('projectFile.create.recheck'), props.onRecheck, true)}</WorkbenchAlert>}
     </WorkbenchDialogContent>
   </Dialog>;
