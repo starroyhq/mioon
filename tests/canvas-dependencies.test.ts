@@ -143,19 +143,36 @@ test('canvas dependencies recognize related active exports and refuse unverified
   const mismatchedOwner = {...completedFcp, id: randomUUID(), projectId: randomUUID()};
   const missingResult = {...completedFcp, id: randomUUID(), result: undefined};
   const invalidId = {...completedFcp, id: 'DEADBEEF-0000-4000-8000-000000000001'};
-  const duplicateStatus = {...completedFcp, id: randomUUID()};
+  const cleanFailure = {...missingResult, id: randomUUID(), status: 'failed', error: {code: 'NOT_WRITABLE'}};
+  const runningFcp = {...missingResult, id: randomUUID(), status: 'running'};
   const corrupt = randomUUID();
   const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
-  for (const row of [related, unrelated, cancelled, completedFcp, mismatchedMarker, mismatchedOwner, missingResult, invalidId]) {
+  for (const row of [related, unrelated, cancelled, completedFcp, mismatchedMarker, mismatchedOwner, missingResult, invalidId, cleanFailure, runningFcp]) {
     insert.run(row.id, projectId, JSON.stringify(row));
   }
-  insert.run(duplicateStatus.id, projectId, JSON.stringify(duplicateStatus).replace('"status":"done"', '"status":"done","status":"unknown"'));
+  const badFcpIds = [
+    (data: string) => data.replace('"status":"done"', '"status":"done","status":"unknown"'),
+    (data: string) => `{"status":"succeeded",${data.slice(1)}`,
+    (data: string) => `{"requestId":"${randomUUID()}",${data.slice(1)}`,
+    (data: string) => `{"result":null,${data.slice(1)}`,
+    (data: string) => data.replace('"result":{', '"result":{"bytes":-1,'),
+    (data: string) => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`,
+    (data: string) => `{"cleanupPending":true,${data.slice(1)}`,
+  ].map(rewrite => {
+    const id = randomUUID();
+    insert.run(id, projectId, rewrite(JSON.stringify({...completedFcp, id})));
+    return id;
+  });
+  const failedCleanup = {...cleanFailure, id: randomUUID(), cleanupPending: true};
+  insert.run(failedCleanup.id, projectId, JSON.stringify(failedCleanup));
   insert.run(corrupt, projectId, '{');
   const read = () => db.prepare('SELECT id,data FROM exports ORDER BY id').all();
   const before = read();
   assert.deepEqual(new Map(f.inspect([shot]).blocked.map(({id, reason}) => [id, reason])), new Map([
     [related.id, 'EXPORT_ACTIVE'], [mismatchedMarker.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
-    [mismatchedOwner.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], [duplicateStatus.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [mismatchedOwner.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    ...badFcpIds.map(id => [id, 'CANVAS_DEPENDENCY_UNVERIFIED'] as const),
+    [failedCleanup.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
     [missingResult.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], ['exports', 'CANVAS_DEPENDENCY_UNVERIFIED'],
     [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
   ]));

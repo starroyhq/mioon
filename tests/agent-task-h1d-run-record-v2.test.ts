@@ -175,6 +175,30 @@ test('Mio projects an owned Final Cut Pro export from its saved origin and treat
     remove.run(value.id);
   }
 
+  const cleanFailed = {...withoutResult, status: 'failed', error: {code: 'NOT_WRITABLE'}};
+  const cleanCancelled = {...withoutResult, status: 'cancelled'};
+  const cases: [string, boolean, (data: string, id: string) => string][] = [
+    ['duplicate request identity', true, data => `{"requestId":"${randomUUID()}",${data.slice(1)}`],
+    ['duplicate result', true, data => `{"result":null,${data.slice(1)}`],
+    ['duplicate result member', true, data => data.replace('"result":{', '"result":{"bytes":-1,')],
+    ['ordinary terminal status first', true, data => `{"status":"succeeded",${data.slice(1)}`],
+    ['FCP discriminators after other discriminators', true,
+      data => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`],
+    ['done awaiting cleanup', true, data => `{"cleanupPending":true,${data.slice(1)}`],
+    ['failed awaiting cleanup', true, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: true})],
+    ['failed without cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id})],
+    ['cancelled without cleanup', false, (_data, id) => JSON.stringify({...cleanCancelled, id})],
+  ];
+  const insert = f.store.db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  const raw = f.store.db.prepare('SELECT data FROM exports WHERE id=?');
+  for (const [label, pending, rewrite] of cases) {
+    const id = randomUUID(), data = rewrite(JSON.stringify({...finished, id}), id);
+    insert.run(id, f.projectId, data);
+    assert.equal(read().overview, Number(pending), label);
+    assert.equal(raw.get(id)?.data, data, label);
+    remove.run(id);
+  }
+
   remove.run(exportId);
   assert.deepEqual(read(), {pending: true, history: history('unknown'), overview: 0});
 });

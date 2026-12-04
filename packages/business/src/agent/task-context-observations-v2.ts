@@ -1,5 +1,5 @@
 import {canvasActiveCondition} from '../canvas-active.ts';
-import {FCPXML_EXPORT_DONE_SQL, installFcpExportDoneCheck} from '../fcpxml-export-task.ts';
+import {FCPXML_EXPORT_SCAN_STATE_SQL, installFcpExportScanCheck} from '../fcpxml-export-task.ts';
 import {hasStoreTable} from '../store-layout.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from '../project-file/schema/databases.ts';
 import {timelineStorageFormat, timelineStorageSchema} from '../project-file/timeline-storage.ts';
@@ -41,14 +41,14 @@ export interface TaskProjectOverview {
 const ordinaryPending="COALESCE(json_extract(b.data,'$.status'),'unknown') NOT IN ('succeeded','failed','cancelled')";
 const backgroundTables=[
   {table:'jobs',pending:ordinaryPending},
-  {table:'exports',pending:`${ordinaryPending} AND NOT (${FCPXML_EXPORT_DONE_SQL})`},
+  {table:'exports',pending:`COALESCE((${FCPXML_EXPORT_SCAN_STATE_SQL}) <> 'settled', ${ordinaryPending})`},
   {table:'image_tasks',pending:"b.state NOT IN ('succeeded','failed','cancelled_before_dispatch')"},
   {table:'frame_tasks',pending:"b.state NOT IN ('succeeded','failed','cancelled_before_start')"},
   {table:'scene_tasks',pending:"b.state NOT IN ('succeeded','undone','failed','local_result_error','interrupted','cancelled','cancelled_before_start')"},
 ] as const;
 
 /** Aggregate a single SQLite read snapshot; never call lazy timeline.get(),
- * load media or start workers. Only prospective completed FCP rows are
+ * load media or start workers. Only marked FCP rows are
  * decoded, for the same proof used by the dedicated FCP reader. */
 export function collectTaskProjectOverview(store:Pick<Store,'db'>,projectId:string):TaskProjectOverview{
   const schema=timelineStorageSchema(store.db);
@@ -58,7 +58,7 @@ export function collectTaskProjectOverview(store:Pick<Store,'db'>,projectId:stri
   const clips=nativeTimeline?`(SELECT count(*) FROM ${schema}.timeline_clips c WHERE c.projectId=p.id AND c.timelineId=t.id)`:"json_array_length(t.data,'$.clips')";
   const subtitles=nativeTimeline?`(SELECT count(*) FROM ${schema}.timeline_cues c WHERE c.projectId=p.id AND c.timelineId=t.id)`:"json_array_length(t.data,'$.subtitles.cues')";
   const tables=new Set(backgroundTables.filter(item=>hasStoreTable(store.db,item.table)).map(item=>item.table));
-  if(tables.has('exports'))installFcpExportDoneCheck(store.db);
+  if(tables.has('exports'))installFcpExportScanCheck(store.db);
   const background=backgroundTables.filter(item=>tables.has(item.table)).map(item=>`(SELECT count(*) FROM ${item.table} b WHERE b.projectId=p.id AND ${item.pending})`).join('+')||'0';
   const row=store.db.prepare(`WITH asset_counts AS (SELECT count(*) total,
     sum(CASE WHEN lower(json_extract(data,'$.mimeType')) LIKE 'image/%' THEN 1 ELSE 0 END) image,

@@ -13,7 +13,7 @@ import {pendingPrevisPublications} from './previs-publication.ts';
 import {FORMAT5_PROJECT_SCHEMA_VERSION} from './project-file/schema/databases.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
 import {assertProjectStore} from './store-runtime.ts';
-import {FCPXML_EXPORT_DONE_SQL, installFcpExportDoneCheck} from './fcpxml-export-task.ts';
+import {FCPXML_EXPORT_SCAN_STATE_SQL, installFcpExportScanCheck} from './fcpxml-export-task.ts';
 
 export type MioCanvasRequester = {readonly runId: string; readonly stepId: string};
 
@@ -223,14 +223,17 @@ export function inspectCanvasDependencies(store: ProjectStore, targets: readonly
 
   let bytes = 0;
   function activeRows(table: 'jobs' | 'exports'): Array<{id: unknown; data: Record<string, unknown>}> {
-    if (table === 'exports') installFcpExportDoneCheck(db);
+    if (table === 'exports') installFcpExportScanCheck(db);
     // Filter only known terminal states in SQL. Unknown or corrupt data must
     // fail closed rather than making an in-flight write appear absent.
-    const predicate = table === 'jobs' ? ` OR (json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.cancelScope')='local_only'
-      AND (json_extract(data,'$.providerJobId') IS NOT NULL OR coalesce(json_extract(data,'$.submissionCount'),0)>0))` : ` AND NOT (${FCPXML_EXPORT_DONE_SQL})`;
+    const ordinaryPending = "coalesce(json_extract(data,'$.status'),'invalid') NOT IN ('failed','succeeded','cancelled')";
+    const predicate = table === 'jobs' ? `${ordinaryPending} OR (json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.cancelScope')='local_only'
+      AND (json_extract(data,'$.providerJobId') IS NOT NULL OR coalesce(json_extract(data,'$.submissionCount'),0)>0))` : `coalesce(fcpState <> 'settled', ${ordinaryPending})`;
+    const fcpState = table === 'exports' ? FCPXML_EXPORT_SCAN_STATE_SQL : 'NULL';
     const rows = db.prepare(`WITH scoped AS (SELECT id,projectId,${bounded('data', MAX_PROCESS_DATA)} AS data FROM main.${table} WHERE projectId=?),
-      decoded AS (SELECT id,projectId,CASE WHEN json_valid(data) THEN data END AS data FROM scoped)
-      SELECT id,data FROM decoded WHERE coalesce(json_extract(data,'$.status'),'invalid') NOT IN ('failed','succeeded','cancelled')${predicate}
+      decoded AS (SELECT id,projectId,CASE WHEN json_valid(data) THEN data END AS data FROM scoped),
+      task_states AS (SELECT id,data,${fcpState} AS fcpState FROM decoded)
+      SELECT id,data,fcpState FROM task_states WHERE ${predicate}
       ORDER BY id LIMIT ${MAX_PROOFS + 1}`).iterate(projectId);
     const result: Array<{id: unknown; data: Record<string, unknown>}> = [];
     let count = 0;
@@ -239,7 +242,7 @@ export function inspectCanvasDependencies(store: ProjectStore, targets: readonly
         limited(table); break;
       }
       const record = ownedRow(row.data, row.id, projectId);
-      if (!record) unverified(table, row.id);
+      if (!record || row.fcpState === 'unverified') unverified(table, row.id);
       else result.push({id: row.id, data: record});
     }
     return result;

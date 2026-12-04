@@ -14,16 +14,19 @@ const object = (value: unknown): value is Row => value !== null && typeof value 
 export const FCPXML_EXPORT_TASK_SQL = `CASE WHEN json_valid(data) THEN
   json_extract(data,'$.mode') IS '${FCPXML_EXPORT_TASK_KIND}' OR json_extract(data,'$.kind') IS '${FCPXML_EXPORT_TASK_KIND}' ELSE 0 END`;
 
-/** Filter candidates in SQLite, then reuse the dedicated reader's complete
- * validation before excluding them from a pending or dependency scan. */
-export const FCPXML_EXPORT_DONE_SQL = `CASE WHEN length(CAST(data AS BLOB)) <= 4194304 AND json_valid(data) THEN CASE WHEN
-  json_extract(data,'$.status') IS 'done'
-  AND json_extract(data,'$.mode') IS '${FCPXML_EXPORT_TASK_KIND}'
-  AND json_extract(data,'$.kind') IS '${FCPXML_EXPORT_TASK_KIND}'
-  AND NOT EXISTS (
-    SELECT 1 FROM json_each(data) WHERE key IN ('id','projectId','status','mode','kind','revision')
-    GROUP BY key HAVING count(*)>1
-  ) THEN mioon_fcp_export_done(id,projectId,data) ELSE 0 END ELSE 0 END`;
+const FCPXML_SCAN_BYTES = 4 * 1024 * 1024;
+const boundedJson = `length(CAST(data AS BLOB)) <= ${FCPXML_SCAN_BYTES} AND json_valid(data)`;
+const markedForScan = `(${FCPXML_EXPORT_TASK_SQL}) OR CASE WHEN ${boundedJson} THEN EXISTS (
+  SELECT 1 FROM json_each(data) WHERE key IN ('mode','kind') AND value IS '${FCPXML_EXPORT_TASK_KIND}'
+) ELSE 0 END`;
+
+/** Check the original JSON before SQLite's first-key and JS's last-key
+ * lookups can disagree. Pending cleanup or ambiguous evidence may never
+ * make an FCP export disappear from a pending or dependency scan. */
+export const FCPXML_EXPORT_SCAN_STATE_SQL = `CASE WHEN ${markedForScan} THEN CASE WHEN ${boundedJson} THEN CASE WHEN
+  json_type(data,'$.cleanupPending') IS NULL
+  AND NOT EXISTS (SELECT 1 FROM json_tree(data) GROUP BY parent,key HAVING count(*)>1)
+  THEN mioon_fcp_export_scan_state(id,projectId,data) ELSE 'unverified' END ELSE 'unverified' END END`;
 
 /** Recognize either discriminator so a damaged record cannot fall through to
  * generic rendering or disclose its private publication fields. */
@@ -62,17 +65,19 @@ export function isInvalidFcpExportRecord(error: unknown): boolean {
   return error instanceof SyntaxError || error instanceof AppError && error.code === 'EXPORT_FAILED';
 }
 
-const completionChecks = new WeakSet<DatabaseSync>();
-export function installFcpExportDoneCheck(db: DatabaseSync): void {
-  if (completionChecks.has(db)) return;
-  db.function('mioon_fcp_export_done', {deterministic: true, directOnly: true}, (id, projectId, raw) => {
-    if (!isProjectId(id) || !isProjectId(projectId) || typeof raw !== 'string') return 0;
+const scanChecks = new WeakSet<DatabaseSync>();
+export function installFcpExportScanCheck(db: DatabaseSync): void {
+  if (scanChecks.has(db)) return;
+  db.function('mioon_fcp_export_scan_state', {deterministic: true, directOnly: true}, (id, projectId, raw) => {
+    if (!isProjectId(id) || !isProjectId(projectId) || typeof raw !== 'string') return 'unverified';
     try {
-      return readFcpExportTaskRecord(JSON.parse(raw), {id, projectId})?.status === 'done' ? 1 : 0;
+      const task = readFcpExportTaskRecord(JSON.parse(raw), {id, projectId});
+      if (!task || task.cleanupPending) return 'unverified';
+      return task.status === 'running' ? 'running' : 'settled';
     } catch (error) {
       if (!isInvalidFcpExportRecord(error)) throw error;
-      return 0;
+      return 'unverified';
     }
   });
-  completionChecks.add(db);
+  scanChecks.add(db);
 }
