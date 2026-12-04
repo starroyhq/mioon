@@ -54,6 +54,10 @@ export function projectFileError(code: Exclude<StandardProjectFileErrorCode, typ
   const reported = details.differences && details.differences.length > MAX_REPORTED_DIFFERENCES
     ? {...details, differences: details.differences.slice(0, MAX_REPORTED_DIFFERENCES)}
     : details;
+  if (code === 'PROJECT_INVALID' && details.sourceStateChanges) {
+    const source = details.database === 'history' ? '源项目的本机记录' : '源项目文件';
+    return new AppError(code, `复制期间，${source}发生变化，请重试。`, status, reported);
+  }
   return new AppError(code, message, status, reported);
 }
 
