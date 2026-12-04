@@ -26,7 +26,7 @@ const darwinGate = /(?:process\.platform|(?:os\.)?platform\(\))[^\n]*['"]darwin[
 // or a conservative estimate until the next timing refresh includes the file.
 const macOSEstimatedSeconds = new Map([
   ['fcp-export.test.ts', 131],
-  ['project-release-downgrade.test.ts', 113],
+  ['project-release-downgrade.test.ts', 123], // Includes the short reverse proxy and a released-host restart.
   ['project-volume-fixture.test.ts', 10],
   ['format6-sequence-speed.test.ts', 10], // 2.8s for the synthetic SQLite suite on macOS
   ['project-reader-requirements.test.ts', 5],
