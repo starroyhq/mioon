@@ -1,6 +1,7 @@
 import {lstatSync} from 'node:fs';
 import {fileIdentityOfStats} from '../../../../packages/business/src/app-db/identity.ts';
 import path from 'node:path';
+import {PROJECT_RECORDS_DIRECTORY} from '../../../../packages/contracts/src/project-file.ts';
 import {AppError} from '../../../../packages/contracts/src/app-error.ts';
 import {projectDeleteInputSchema, projectDeleteResponseSchema} from '../../../../packages/contracts/src/project-lifecycle.ts';
 import type {ProjectDeleteInput, ProjectDeleteResponse} from '../../../../packages/contracts/src/project-lifecycle.ts';
@@ -9,7 +10,7 @@ import type {ProjectTrashFileGeneration, ProjectTrashPort, ProjectTrashReservati
 import type {ProjectWorkInspection} from './background-coordinator.ts';
 import type {AppLibrary} from '../../../../packages/business/src/app-db/index.ts';
 import {createProjectServiceApplication} from '../../../../packages/business/src/project-service-application.ts';
-import {hasBlockingMioRun, inspectClosedProjectForTrash} from '../../../../packages/business/src/project-file/closed-copy.ts';
+import {hasBlockingMioRun, hasPendingTimelineProcessing, inspectClosedHistoryProcessing, inspectClosedProjectForTrash, processingHistoryUnverified} from '../../../../packages/business/src/project-file/closed-copy.ts';
 import type {ProjectReadFormatOptions} from '../../../../packages/business/src/project-file/index.ts';
 import {canonicalJson} from '../../../../packages/business/src/project-versions/document.ts';
 import {projectLocation} from './directories.ts';
@@ -28,6 +29,8 @@ export interface ProjectTrashActions {
 const failure = (code: string, message: string, status = 409) => new AppError(code, message, status);
 const sourceChanged = () => failure('PROJECT_TRASH_SOURCE_CHANGED', '项目文件或日志状态已变化，未移到废纸篓，请重新确认。');
 const uncertain = () => failure('PROJECT_TRASH_UNCONFIRMED', '无法确认项目文件是否已移到废纸篓，登记已保留，未再次移动文件。');
+const processingPending = (projectId: string) => new AppError('PROJECT_HOST_BUSY', '本机记录里有未查证的变速任务，请先重新打开项目。', 409,
+  {projectId, reason: 'PROCESSING_TASK_PENDING'});
 const generation = (file: string): ProjectTrashFileGeneration => {
   let info;
   try {info = lstatSync(file, {bigint: true});} catch {throw sourceChanged();}
@@ -84,8 +87,22 @@ export function createProjectTrash({manager, library, directories, signal, asser
       throw projectHostError('PROJECT_HOST_BUSY', {projectId});
     }
   };
+  const assertTrashProjectFile = (file: string, projectId: string): void => {
+    try {assertProjectFile(file);}
+    catch (error) {
+      const {code, path: denied} = (error as NodeJS.ErrnoException | null) ?? {};
+      // The identity guard scans all private records before checking this file.
+      if ((code === 'EACCES' || code === 'EPERM' || code === 'EIO') && typeof denied === 'string') {
+        const relative = path.relative(path.join(directories.dataDir, PROJECT_RECORDS_DIRECTORY), denied);
+        if (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
+          throw processingHistoryUnverified(projectId, 'PROJECT_HOST_BUSY');
+        }
+      }
+      throw error;
+    }
+  };
   const checkSource = (intent: ProjectTrashIntent): void => {
-    assertAllowed(); assertProjectFile(intent.input.projectFile);
+    assertAllowed(); assertTrashProjectFile(intent.input.projectFile, intent.input.projectId);
     try {
       if (canonicalJson(generation(intent.input.projectFile)) !== canonicalJson(intent.source.generation)
         || ['-journal', '-wal', '-shm'].some(suffix => lstatSync(intent.input.projectFile + suffix, {throwIfNoEntry: false}))) throw sourceChanged();
@@ -105,7 +122,7 @@ export function createProjectTrash({manager, library, directories, signal, asser
     const registered = library.registry.get(input.projectId);
     if (!registered) throw projectNotFound(input.projectId);
     if (registered.projectFile !== input.projectFile || canonicalJson(registered.fileIdentity) !== canonicalJson(input.fileIdentity)) throw sourceChanged();
-    assertProjectFile(input.projectFile); assertIdle(input.projectId);
+    assertTrashProjectFile(input.projectFile, input.projectId); assertIdle(input.projectId);
     let reservation: ProjectTrashReservation | undefined;
     try {
       reservation = await port.reserve({requestId: input.requestId, projectId: input.projectId});
@@ -116,9 +133,20 @@ export function createProjectTrash({manager, library, directories, signal, asser
         if (cached) return cached;
         assertNoUnconfirmed(input.projectId); assertIdle(input.projectId);
         if (entry.projectFile !== input.projectFile || canonicalJson(entry.fileIdentity) !== canonicalJson(input.fileIdentity)) throw sourceChanged();
-        assertProjectFile(entry.projectFile);
-        const inspected = inspectClosedProjectForTrash({projectFile: entry.projectFile,
-          historyFile: id => path.join(projectLocation(directories, id).localDir, 'history.db'), assertMutationAllowed: assertAllowed, format4});
+        assertTrashProjectFile(entry.projectFile, input.projectId);
+        const historyDirectory = projectLocation(directories, input.projectId).localDir;
+        let inspected: ReturnType<typeof inspectClosedProjectForTrash>;
+        try {
+          inspected = inspectClosedProjectForTrash({projectFile: entry.projectFile,
+            historyFile: id => path.join(projectLocation(directories, id).localDir, 'history.db'), assertMutationAllowed: assertAllowed, format4,
+            assertHistory: (db, id) => {if (hasPendingTimelineProcessing(db, id, 'history')) throw processingPending(id);}});
+        } catch (error) {
+          if (error instanceof AppError && error.code === 'PROJECT_ACCESS_DENIED' &&
+              (error.details as {database?: string})?.database === 'history') {
+            throw processingHistoryUnverified(input.projectId, 'PROJECT_HOST_BUSY');
+          }
+          throw error;
+        }
         if (inspected.identity.projectId !== input.projectId || inspected.generation.dev !== input.fileIdentity.dev
           || inspected.generation.ino !== input.fileIdentity.ino) throw sourceChanged();
         if (inspected.revision !== input.expectedRevision) throw failure('REVISION_CONFLICT', '项目版本已变化，请重新确认。');
@@ -134,6 +162,10 @@ export function createProjectTrash({manager, library, directories, signal, asser
           await boundary('prepared', input); assertIdle(input.projectId); checkSource(intent);
           intent = {...intent, phase: 'dispatched'}; records.write(intent);
           await boundary('dispatched', input); assertIdle(input.projectId); checkSource(intent);
+          let pending: boolean;
+          try {pending = inspectClosedHistoryProcessing(historyDirectory, input.projectId);}
+          catch {throw processingHistoryUnverified(input.projectId, 'PROJECT_HOST_BUSY');}
+          if (pending) throw processingPending(input.projectId);
           nativeStarted = true;
           await reservation!.trash({requestId: input.requestId, projectId: input.projectId, projectFile: input.projectFile, fileIdentity: source.generation});
           nativeCompleted = true;
@@ -163,6 +195,7 @@ export function createProjectTrash({manager, library, directories, signal, asser
         }
       }, {rejectWindowLeases: true, assertCanClose: host => {
         assertIdle(input.projectId, true);
+        if (hasPendingTimelineProcessing(host.store.db, input.projectId)) throw processingPending(input.projectId);
         if (hasBlockingMioRun(host.store.db, input.projectId)) throw projectHostError('PROJECT_HOST_BUSY', {projectId: input.projectId});
       }});
     } finally {reservation?.release();}

@@ -16,9 +16,12 @@ import type {LocalDeliveryEnvelope,LocalDeliveryExecution,LocalDeliveryRenderInp
 import {isTimelineRenderRecordFor} from '../../packages/business/src/timeline-record-format.ts';
 import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../../packages/contracts/src/images.ts';
 import * as currentKernel from '../../packages/business/src/project-file/index.ts';
-import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, createProjectFile} from '../../packages/business/src/project-file/index.ts';
+import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION, createProjectFile} from '../../packages/business/src/project-file/index.ts';
 import {AppError} from '../../packages/contracts/src/app-error.ts';
 import {projectApiPath, projectRpcPath} from '../../packages/contracts/src/project-file.ts';
+import {projectEntryOpenFailure} from '../../packages/contracts/src/project-entry-open-failure.ts';
+import {timelineProcessingResponseSchemas} from '../../packages/contracts/src/timeline-processing.ts';
+import type {SpeedProcessingItem} from '../../packages/contracts/src/timeline-speed.ts';
 import {readMioProjectImportDependencies} from '../../packages/business/src/agent/mio-project-import-dependencies.ts';
 import {createProjectBackgroundState} from '../../packages/business/src/background-task-state.ts';
 import {registeredProjectStoreForDatabase} from '../../packages/business/src/project-media-storage.ts';
@@ -32,7 +35,7 @@ import type {Format5Clip} from '../../packages/contracts/src/project-format5.ts'
 import {projectLocation, serverAppDirectories} from '../../apps/server/src/project-host/directories.ts';
 import {png} from './timeline-image-fixtures.ts';
 import {testEnv} from './test-env.ts';
-import {startServer, type InspectProject, type ServerOptions} from './test-server.ts';
+import {startServer, type InspectApplication, type InspectProject, type ServerOptions} from './test-server.ts';
 import {prepareDowngradeRelease} from './release-downgrade-fixture.ts';
 
 type Start = typeof startServer;
@@ -425,6 +428,102 @@ export async function hostRecordRoundTrip(t: TestContext, release: Release, root
         });
       }
     }, start === startPrior);
+  }
+}
+
+export async function processingRecordDowngrade(release: Release, root: string): Promise<void> {
+  const {startServer: startPrior} = await release.load('apps/server/src/index.ts') as {startServer: Start};
+  const {projectEntryOpenFailure: releasedOpenFailure} = await release.load('packages/contracts/src/project-entry-open-failure.ts') as
+    {projectEntryOpenFailure: typeof projectEntryOpenFailure};
+  let inspectApp: InspectApplication | undefined;
+  const projectsDir = path.join(root, 'projects');
+  const options: ServerOptions = {dataDir: path.join(root, 'app'), projectsDir, port: 0,
+    localDraftChannel: 'development', comfyModule: 'skip', projectFormatForTest: undefined,
+    inspectApplication: inspect => {inspectApp = inspect;}};
+  const format5File = fixtureProjectFile(projectsDir, 'Stable project');
+  const format6File = fixtureProjectFile(projectsDir, 'Processed project');
+  const source = path.join(root, 'Reverse source.mp4');
+  await exec(process.env.MIOON_FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-nostdin', '-f', 'lavfi',
+    '-i', 'testsrc2=s=64x64:r=30:d=1', '-an', '-c:v', 'libx264', '-threads:v', '1', '-pix_fmt', 'yuv420p', source],
+    {timeout: 30_000, env: testEnv()});
+
+  let format5Project: RecordIdentity & {name: string};
+  let format6Id: string;
+  const libraryState = () => {
+    assert.ok(inspectApp);
+    return inspectApp(db => ({
+      version: db.prepare('SELECT version FROM schema_version').get()?.version,
+      schema: db.prepare('SELECT type,name,sql FROM sqlite_schema ORDER BY type,name').all(),
+      processingProjectIndex: db.prepare('SELECT kind,taskId FROM background_task_index WHERE projectId=?').all(format6Id),
+    }));
+  };
+  const originalGate = process.env.MIOON_FORMAT6_DEV;
+  try {
+    delete process.env.MIOON_FORMAT6_DEV;
+    await withHost(startServer, options, async ({server, open, inspect}) => {
+      const name = 'Stable project';
+      const {projectId} = await server.projectEntries.create({projectFile: format5File, name});
+      assert.equal((await open(format5File)).project.projectId, projectId);
+      assert.equal(inspect(projectId, db => db.prepare('PRAGMA project.user_version').get()?.user_version), FORMAT5_PROJECT_SCHEMA_VERSION);
+      format5Project = (await rpc(server, projectId)<{project: typeof format5Project}>('project.get', {projectId})).project;
+      assert.equal(format5Project.id, projectId);
+      assert.equal(format5Project.name, name);
+    });
+
+    process.env.MIOON_FORMAT6_DEV = '1';
+    let beforeDowngrade: ReturnType<typeof libraryState>;
+    await withHost(startServer, options, async ({server, open, inspect}) => {
+      format6Id = (await server.projectEntries.create({projectFile: format6File, name: 'Processed project'})).projectId;
+      assert.equal((await open(format6File)).project.projectId, format6Id);
+      const call = rpc(server, format6Id);
+      const apply = sequenceEdit(call, format6Id);
+      const {id: assetId} = await call<RecordIdentity>('asset.import', {projectId: format6Id, name: 'Reverse source.mp4',
+        mimeType: 'video/mp4', dataBase64: readFileSync(source).toString('base64')});
+      await apply('sequence.board.edit', {kind: 'board-root-create', name: 'Synthetic sequence', position: {x: 0, y: 0}});
+      await apply('sequence.timeline.edit', {kind: 'insert-asset', assetId, trackId: null, startFrame: 0});
+      const {timeline} = await call<{timeline: {clips: {id: string; assetId: string}[]}}>('project.get', {projectId: format6Id});
+      const clip = timeline.clips.find(item => item.assetId === assetId);
+      assert.ok(clip);
+      await apply('sequence.timeline.edit', {kind: 'clip-speed', clipId: clip.id,
+        setting: {speed: {kind: 'constant', rate: {numerator: 1, denominator: 1}}, direction: 'reverse',
+          pitchShift: false, interpolation: 'off'}});
+      const item = async (): Promise<Partial<SpeedProcessingItem>> => {
+        const result = timelineProcessingResponseSchemas['timeline.processing.list'].parse(
+          await call('timeline.processing.list', {projectId: format6Id}));
+        return result.items.find(row => row.clipId === clip.id && row.kind === 'reverse') ?? {};
+      };
+      const ready = await settled(item, row => row.status === 'ready' || row.status === 'failed', 'real reverse proxy');
+      const taskId = ready.taskId;
+      assert.ok(taskId);
+      assert.equal(ready.status, 'ready', ready.reason);
+      inspect(format6Id, db => {
+        assert.equal(db.prepare('PRAGMA project.user_version').get()?.user_version, FORMAT6_PROJECT_SCHEMA_VERSION);
+        assert.equal(db.prepare('SELECT state FROM main.timeline_processing_tasks WHERE id=?').get(taskId)?.state, 'ready');
+      });
+      beforeDowngrade = libraryState();
+      // v0.5.3's app library contract is deliberately frozen at v4.
+      assert.equal(beforeDowngrade.version, 4);
+      assert.deepEqual(beforeDowngrade.processingProjectIndex, []);
+    });
+
+    const format6Bytes = readFileSync(format6File);
+    delete process.env.MIOON_FORMAT6_DEV;
+    await withHost(startPrior, options, async ({server, open}) => {
+      assert.deepEqual(libraryState(), beforeDowngrade);
+      const projectId = format5Project.id;
+      assert.equal((await open(format5File)).project.projectId, projectId);
+      assert.deepEqual((await rpc(server, projectId)<{project: typeof format5Project}>('project.get', {projectId})).project,
+        format5Project);
+      await assert.rejects(open(format6File), (error: unknown) => {
+        assert.deepEqual(releasedOpenFailure(error), {code: 'PROJECT_FORMAT_NEWER', database: 'project',
+          formatVersion: FORMAT6_PROJECT_SCHEMA_VERSION, supportedFormatVersion: FORMAT5_PROJECT_SCHEMA_VERSION});
+        return true;
+      });
+      assert.deepEqual(readFileSync(format6File), format6Bytes);
+    }, true);
+  } finally {
+    if (originalGate === undefined) delete process.env.MIOON_FORMAT6_DEV;
+    else process.env.MIOON_FORMAT6_DEV = originalGate;
   }
 }
 

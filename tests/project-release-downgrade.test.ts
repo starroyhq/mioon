@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
-import {format5RenderLimitRoundTrip, hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
+import {format5RenderLimitRoundTrip, hostRecordRoundTrip, processingRecordDowngrade, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
 import {prepareDowngradeRelease, previousStableReleaseTag} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
@@ -905,6 +905,16 @@ test('the last stable release reads current hosted task records', {
   const release = prepareDowngradeRelease(root);
   t.diagnostic('Previous stable release ' + release.tag + ' ' + release.revision);
   await hostRecordRoundTrip(t, release, root);
+});
+
+test('the last stable release opens the v4 app library after format-6 timeline processing', {
+  timeout: 90_000, skip: process.platform !== 'darwin' ? 'Runs in the macOS publication gate' : false,
+}, async t => {
+  const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-release-processing-downgrade-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const release = prepareDowngradeRelease(root);
+  t.diagnostic('Previous stable release ' + release.tag + ' ' + release.revision);
+  await processingRecordDowngrade(release, root);
 });
 
 test('a ranged export with a black tail survives a round trip through the last stable release', {

@@ -1,3 +1,4 @@
+import {isIndexedBackgroundTask} from '../../../../packages/business/src/background-task-events.ts';
 import {handleMioRulesHttp} from '../mio-rules-http.ts';
 import {AppError} from '@mioon/contracts';
 import {isTimelineRenderRecordFor} from '@mioon/business/timeline-record-format';
@@ -75,6 +76,7 @@ export async function composeHostedProject(context: ProjectHostContext, library:
   try {
     project = await composeProjectRuntime({...options, store, shutdown, deletionGate, port: options.port ?? 4318, serverPort: selfPort, listeningPort, editingWindows,
       application: library, serviceApplication: createProjectServiceApplication(library, shutdown.signal),
+      processingCacheDirectory: context.directories.cacheDir,
       privateMediaDirectories: [context.directories.dataDir, context.directories.cacheDir, context.directories.tempDir],
       agentSettings: app.agentSettings, settings: app.settings, deferBackgroundRecovery: true});
   } catch (error) {
@@ -148,7 +150,7 @@ export async function composeHostedProject(context: ProjectHostContext, library:
   releaseCoverForCleanup = removeCoverObserver;
   cover.refresh();
   const unfinishedTasks = (): readonly UnfinishedTask[] => {
-    return project.backgroundTasks.snapshot().filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind,
+    return project.backgroundTasks.snapshot().filter(isIndexedBackgroundTask).filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind,
       taskId: task.taskId, phase: task.keepAlive ? 'active' : 'blocked', reason: task.reason, sourceHistory, taskRevision: task.taskRevision}));
   };
   async function handle({req, res, url, route, signal, rpcBody}: ProjectRequest): Promise<boolean> {

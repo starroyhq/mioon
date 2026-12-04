@@ -12,6 +12,7 @@ import {serverAppDirectories} from '../apps/server/src/project-host/directories.
 import type {ProjectHostRuntime, ProjectHostContext} from '../apps/server/src/project-host/host.ts';
 import {createBackgroundCoordinator} from '../apps/server/src/project-host/background-coordinator.ts';
 import {backgroundHistorySource} from '../apps/server/src/project-host/background-history.ts';
+import {isIndexedBackgroundTask, validateBackgroundTaskAdmission} from '../packages/business/src/background-task-events.ts';
 import type {TaskProjection} from '../packages/business/src/background-task-state.ts';
 
 function clock() {
@@ -21,12 +22,12 @@ function clock() {
     clearTimeout(key) {timers.delete(key as number);}};
   return {port, advance(ms: number) {now += ms; for (const [key, value] of [...timers]) if (value.at <= now && timers.delete(key)) value.callback();}};
 }
-const task = (classification: TaskProjection['classification'] = 'running', keepAlive = true): TaskProjection => ({kind: 'job', taskId: randomUUID(),
+const task = (classification: TaskProjection['classification'] = 'running', keepAlive = true): TaskProjection & {kind: 'job'} => ({kind: 'job', taskId: randomUUID(),
   classification, keepAlive, reason: keepAlive ? null : 'WAITING_USER', taskRevision: 1});
 function projection(initial: readonly TaskProjection[] = []) {
   let snapshot = initial, busy = false, refreshes = 0;
   const listeners = new Set<(snapshot: readonly TaskProjection[]) => void>();
-  return {state: {snapshot: () => snapshot, refresh() {refreshes++;}, subscribe(listener: (snapshot: readonly TaskProjection[]) => void) {listeners.add(listener); return () => {listeners.delete(listener);};}},
+  return {state: {snapshot: () => snapshot, refresh() {refreshes++;}, preview: (refs: readonly {taskId: string}[]) => snapshot.filter(task => refs.some(ref => ref.taskId === task.taskId)), subscribe(listener: (snapshot: readonly TaskProjection[]) => void) {listeners.add(listener); return () => {listeners.delete(listener);};}},
     set(next: readonly TaskProjection[]) {snapshot = next; for (const listener of listeners) listener(snapshot);},
     get busy() {return busy;}, set busy(value: boolean) {busy = value;}, get refreshes() {return refreshes;}};
 }
@@ -35,7 +36,12 @@ async function fixture(t: TestContext) {
   const root = mkdtempSync(path.join(tmpdir(), 's3-coordinator-')), directories = serverAppDirectories(root), time = clock();
   const library = openAppLibrary({dataDir: root});
   let failIndex = false, appOwner = true;
+  const admissions: string[][] = [];
   const taskIndex = {...library.taskIndex,
+    assertCanUpsert(entries: Parameters<typeof library.taskIndex.assertCanUpsert>[0]) {
+      admissions.push(entries.map(row => row.kind));
+      library.taskIndex.assertCanUpsert(entries);
+    },
     upsert: (entry: Parameters<typeof library.taskIndex.upsert>[0]) => {if (failIndex) throw new Error('Synthetic application index failure'); library.taskIndex.upsert(entry);},
     replace: (id: string, entries: Parameters<typeof library.taskIndex.replace>[1]) => {if (failIndex) throw new Error('Synthetic application index failure'); library.taskIndex.replace(id, entries);}};
   const states = new Map<string, ReturnType<typeof projection>>(), contexts = new Map<string, ProjectHostContext>(), log: string[] = [];
@@ -56,26 +62,33 @@ async function fixture(t: TestContext) {
       return {handle: async () => false, isBusy: () => current.busy, interrupt() {log.push('interrupt');}, drain: async () => {log.push('drain');},
         dispose() {log.push('dispose');}, backgroundTasks: current.state,
         activateBackground() {if (!activated) {activated = true; log.push('activate');}},
-        unfinishedTasks: () => current.state.snapshot().filter(item => item.classification !== 'terminal').map(item => ({kind: item.kind, taskId: item.taskId,
+        unfinishedTasks: () => current.state.snapshot().filter(isIndexedBackgroundTask).filter(item => item.classification !== 'terminal').map(item => ({kind: item.kind, taskId: item.taskId,
           sourceHistory, taskRevision: item.taskRevision, phase: item.keepAlive ? 'active' : 'blocked', reason: item.reason}))};
     }});
   coordinator.bindManager(manager);
   t.after(async () => {coordinator.stop(); await manager.closeAll(); library.close(); rmSync(root, {recursive: true, force: true});});
   const create = async (tasks: readonly TaskProjection[]) => {const entry = await manager.create({name: 'S3'}); states.set(entry.projectId, projection(tasks)); return entry;};
-  return {root, directories, time, library, coordinator, manager, states, contexts, log, create, readyCallbacks,
+  return {root, directories, time, library, coordinator, manager, states, contexts, log, create, readyCallbacks, admissions,
     failIndexWrites(value: boolean) {failIndex = value;}, setAppOwner(value: boolean) {appOwner = value;}};
 }
 
-test('ready retains the opening task before activation; closing a window keeps work and its terminal finally alive', async t => {
-  const f = await fixture(t), original = task(), project = await f.create([original]);
+for (const kind of ['job', 'timeline-processing'] as const)
+test(`ready retains ${kind} before activation; closing a window keeps work and its terminal finally alive`, async t => {
+  const f = await fixture(t), original = {...task(), kind}, project = await f.create([original]);
   const window = await f.manager.acquire(project.projectId, 'window'), state = f.states.get(project.projectId)!;
   assert.deepEqual(f.log.slice(0, 3), ['backup', 'activate', 'daily']);
   assert.throws(() => f.readyCallbacks.get(project.projectId)!(), {code: 'PROJECT_HOST_TRANSITION'}, 'opening retention cannot become an escaped general lease API');
   assert.equal(f.manager.status(project.projectId)!.leases.task, 1);
   window.release(); assert.equal(f.manager.status(project.projectId)!.leases.window, 0);
-  assert.equal(f.library.taskIndex.listProject(project.projectId)[0]!.phase, 'active');
-  state.busy = true;
+  const inspection = f.coordinator.inspectProjectWork(project.projectId);
+  assert.equal(inspection.mayWriteBack, true);
+  assert.equal(inspection.certainty, 'known');
+  const indexed = f.library.taskIndex.listProject(project.projectId);
+  assert.deepEqual(indexed.map(row => [row.kind, row.phase]), kind === 'job' ? [['job', 'active']] : []);
   const context = f.contexts.get(project.projectId)!;
+  validateBackgroundTaskAdmission(context.store.db, [original]);
+  assert.deepEqual(f.admissions, kind === 'job' ? [['job']] : []);
+  state.busy = true;
   context.store.put('projects', {...context.store.get('projects', project.projectId) as object, notes: 'background completed'});
   state.set([{...original, classification: 'terminal', keepAlive: false, taskRevision: 2}]);
   assert.equal(f.manager.status(project.projectId)!.leases.task, 1, 'the task owns its complete finally tail');

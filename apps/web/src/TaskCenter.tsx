@@ -14,6 +14,7 @@ import './TaskWorkspace.css';
 import { Button } from '@mioon/ui/components/button';
 import { Input } from '@mioon/ui/components/input';
 import { Label } from '@mioon/ui/components/label';
+import { WorkbenchProgress } from '@mioon/ui/components/workbench-controls';
 import { WorkbenchTooltip } from './WorkspaceControls.tsx';
 import Icon from './icons.tsx';
 import SubjectVideoSummary from './SubjectVideoSummary.tsx';
@@ -24,6 +25,7 @@ import { isMutationOperation } from './mutation-submissions.ts';
 import { isDurableEditOperation } from './edit-task-client.ts';
 import { activeJob, outputReviewRequired } from './api.ts';
 import type { DisplayMessage, MessageArguments, MessageKey } from '../../../packages/i18n/src/index.ts';
+import type { SpeedProcessingTaskView } from './timeline-processing-tasks.ts';
 
 type Translator = <K extends MessageKey>(key: K, ...args: MessageArguments<K>) => string;
 const pass = <T,>(value: unknown): T => value as T;
@@ -60,6 +62,7 @@ export interface TaskCenterProps {
   dispositions?: TaskDispositionView;
   /** Shot detection tasks, prepared by App with their detail cards. */
   scenes?: readonly { key: string; label: string; status: string; active: boolean; warning: boolean; detail: React.ReactNode }[];
+  processing?: readonly SpeedProcessingTaskView[];
   /** Final Cut Pro (.fcpxmld) export tasks, prepared by App with their detail cards. */
   fcpExports?: readonly { key: string; label: string; status: string; active: boolean; warning: boolean; group: string; detail: React.ReactNode }[];
 }
@@ -99,7 +102,7 @@ function renderTaskRow(value: unknown, projectId: string): value is RenderTaskRo
     (clipAudio || row.mode === 'timeline' && ['preview', 'export'].includes(row.purpose ?? ''));
 }
 
-export default function TaskCenter({ activeCount, pending, busy, jobs, data, reconcileIds, setReconcileIds, run, retryGeneration, mockGenerationAvailable = false, onInspectJob, context, confirm, isCurrent, captureView, taskViewScope, tasks, onRecover, onReload, onAdopt, onOpenExportHistory, selectedTaskId, dispositions, scenes = [], fcpExports = [] }: TaskCenterProps): React.ReactElement {
+export default function TaskCenter({ activeCount, pending, busy, jobs, data, reconcileIds, setReconcileIds, run, retryGeneration, mockGenerationAvailable = false, onInspectJob, context, confirm, isCurrent, captureView, taskViewScope, tasks, onRecover, onReload, onAdopt, onOpenExportHistory, selectedTaskId, dispositions, scenes = [], processing = [], fcpExports = [] }: TaskCenterProps): React.ReactElement {
   const { t, renderMessage, formatDate, formatNumber } = useI18n();
   const visible = Boolean(useWorkspaceVisibility());
   const interaction = useTaskWorkspaceInteraction(pass(captureView), taskViewScope, visible);
@@ -117,6 +120,8 @@ export default function TaskCenter({ activeCount, pending, busy, jobs, data, rec
     ...tasks.items.map<TaskListEntry>(task => ({ key: `local:${task.id}`, label: subtitleLabels(t)[task.operation] || (task.operation === 'timeline.format.set' ? t('tasks.center.timelineFormatOperation') : task.operation), status: localStatus(task), warning: ['unknown', 'dispatching'].includes(task.status) || tasks.uncertain.includes(task.id), group: t('tasks.center.localEditRequests'), phase: ['applied', 'not_applied'].includes(task.status) ? 'finished' : 'uncertain', search: task.requestId })),
     ...pending.map<TaskListEntry>(entry => ({ key: `pending:legacy:${entry.key}`, label: entry.operation, status: t('tasks.pending.outcomeUnconfirmed'), warning: true, group: t('tasks.center.sessionPending'), phase: 'uncertain', search: entry.input.requestId })),
     ...scenes.map<TaskListEntry>(item => ({ key: item.key, label: item.label, status: item.status, warning: item.warning, group: t('scene.task.group'), phase: item.active ? 'active' : 'finished' })),
+    ...processing.map<TaskListEntry>(item => ({key: item.key, label: item.label, status: item.status, warning: item.warning,
+      group: t('tasks.processing.group'), phase: item.active ? 'active' : 'finished'})),
     ...fcpExports.map<TaskListEntry>(item => ({ key: item.key, label: item.label, status: item.status, warning: item.warning, group: item.group, phase: item.active ? 'active' : 'finished' })),
     ...jobs.map<TaskListEntry>(job => {
       const connection = videoJobConnection(job);
@@ -160,7 +165,7 @@ export default function TaskCenter({ activeCount, pending, busy, jobs, data, rec
   const selectedEntry=matchingEntries.find(item=>item.key===selectedKey);
   const selectedDisposition=dispositionFor(selectedKey);
   const pendingSelection=selectedKey.startsWith('pending:');
-  const selectedId=selectedDisposition?.taskId??(pendingSelection?selectedEntry?.search:selectedKey.replace(/^(render|local|fcpxml-export):/,''));
+  const selectedId=selectedDisposition?.taskId??(pendingSelection?selectedEntry?.search:selectedKey.replace(/^(render|local|processing|fcpxml-export):/,''));
   const completed=dispositions?.items.filter(item=>item.canArchive&&!item.archived).slice(0,100)??[];
   const detail = (key: string, content: React.ReactNode) => <div key={key} className="task-center-detail-pane" data-task-detail-key={key} hidden={key !== selectedKey} inert={key !== selectedKey} aria-hidden={key !== selectedKey}>{content}</div>;
   const dispositionAction = (key: string) => {
@@ -210,6 +215,10 @@ export default function TaskCenter({ activeCount, pending, busy, jobs, data, rec
         {selectedDisposition?.markedFailed&&selectedDisposition.canMarkFailed&&<p className="notice warning" data-text-selectable data-testid="task-local-failed-marker">{t('redesign.tasks.markedFailedExplanation')}</p>}
       </section>}
       {scenes.map(item => detail(item.key, item.detail))}
+      {processing.map(item => (item.progress !== undefined || item.reason) && detail(item.key, <>
+        {item.progress !== undefined && <WorkbenchProgress value={item.progress} label={item.label} />}
+        {item.reason && <p className="job-error" data-text-selectable>{item.reason}</p>}
+      </>))}
       {fcpExports.map(item => detail(item.key, item.detail))}
       {renderTasks.map(item => detail(`render:${item.id}`, <TaskRenderList items={[item]} projectId={data.project?.id || ''}  onHistory={onOpenExportHistory ? () => { if (captureTask(`render:${item.id}`)) onOpenExportHistory(); } : undefined} />))}
       {tasks.items.map(task => detail(`local:${task.id}`, <DurableTask key={task.id} task={task} dispositionAction={dispositionAction(`local:${task.id}`)} uncertain={tasks.uncertain.includes(task.id)} busy={busy[`task:${task.id}`] || tasks.busy.includes(task.id) || typeof task.lane === 'string' && tasks.busy.includes(task.lane)} onRecover={() => { const stillCurrent = captureTask(`local:${task.id}`); if (stillCurrent) onRecover(task, false, stillCurrent); }} onAcknowledge={() => { const stillCurrent = captureTask(`local:${task.id}`); if (stillCurrent) onRecover(task, true, stillCurrent); }} />))}

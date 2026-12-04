@@ -1,3 +1,4 @@
+import {isIndexedBackgroundTask} from '../packages/business/src/background-task-events.ts';
 import {createTestSecretCodec, testSecretStorage} from './helpers/secret-codec.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -58,7 +59,7 @@ for (const status of ['queued', 'running', 'submission_unknown'] as const) test(
         activateBackground() {services.activateBackground(); if (recovery) worker ??= startWorker(store, services, providers, {signal: context.signal});},
         isBusy: () => Boolean(worker?.isBusy()) || services.isBusy(), interrupt() {},
         drain: async () => {await worker?.stop(); await services.drain();}, dispose() {state.dispose();},
-        unfinishedTasks: () => state.snapshot().filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind, taskId: task.taskId,
+        unfinishedTasks: () => state.snapshot().filter(isIndexedBackgroundTask).filter(task => task.classification !== 'terminal').map(task => ({kind: task.kind, taskId: task.taskId,
           phase: task.keepAlive ? 'active' : 'blocked', reason: task.reason, taskRevision: task.taskRevision, sourceHistory})),
       };
     }});

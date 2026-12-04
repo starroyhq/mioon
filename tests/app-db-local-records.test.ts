@@ -1,7 +1,7 @@
 // The local records list of the app library (task card B1): records folders
 // whose project file can no longer be found, their size, and whether a
-// super-journal still needed for a rollback keeps them. history.db is never
-// opened; the super-journals and journals below are written by hand in
+// super-journal still needed for a rollback keeps them. Listing uses metadata.
+// The super-journals and journals below are written by hand in
 // SQLite's format (pager.c), as in project-file-journals.test.ts.
 import test from 'node:test';
 import type {TestContext} from 'node:test';
@@ -16,7 +16,8 @@ import path from 'node:path';
 import {AppError} from '../packages/contracts/src/app-error.ts';
 import {projectCacheDirSegments, projectLocalDirSegments, PROJECT_RECORDS_DIRECTORY} from '../packages/contracts/src/project-file.ts';
 import type {RecentProject} from '../packages/contracts/src/project-registry.ts';
-import {createProjectFile, openProjectConnection} from '../packages/business/src/project-file/index.ts';
+import {createProjectFile, createProjectStore, openProjectConnection} from '../packages/business/src/project-file/index.ts';
+import {FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {FORMAT4_RESTORE_ACTIVE} from '../packages/business/src/project-file/format4-backup.ts';
 import {hasSuperJournalInUse, openAppLibrary} from '../packages/business/src/app-db/index.ts';
 import type {AppLibrary, LocalRecordsItem} from '../packages/business/src/app-db/index.ts';
@@ -123,7 +124,7 @@ test('unreadable automatic backup metadata refuses a list instead of reporting a
 });
 
 test('confirmed records are renamed before asynchronous removal, and concurrent listing never synchronously sweeps an active delete',async t=>{
-  const f=setup(t),id=randomUUID(),folder=f.records(id,{'history.db':19,'imports/keep':23});
+  const f=setup(t),id=randomUUID(),folder=f.records(id,{'keep':19,'imports/keep':23});
   const entered=Promise.withResolvers<'sync'|'async'>(),gate=Promise.withResolvers<void>();
   const originalSync=fs.rmSync,originalAsync=fsPromises.rm;let syncCalls=0,done=false,tombstone='';
   const owned=(file:fs.PathLike)=>String(file).startsWith(path.join(f.dataDir,PROJECT_RECORDS_DIRECTORY,`.deleting-${id}-`));
@@ -222,7 +223,7 @@ for (const phase of ['prepared', 'active', 'blocked'] as const) test(`unfinished
 });
 
 test('a false injected work callback cannot bypass the durable index; archived and done work no longer blocks', async t => {
-  const f = setup(t, new Set(), () => false), projectId = randomUUID(), folder = f.records(projectId, {'history.db': 100});
+  const f = setup(t, new Set(), () => false), projectId = randomUUID(), folder = f.records(projectId, {'imports/fixture': 100});
   const legacy = {projectId, projectFile: path.join(f.root, 'Absent.mioon'), kind: 'export' as const, taskId: randomUUID(), indexedAt: '2026-11-04T00:00:00.000Z'};
   f.library.taskIndex.upsert(legacy);
   assert.equal((await appError(() => f.library.localRecords.delete(projectId))).code, 'LOCAL_RECORDS_IN_USE');
@@ -231,7 +232,7 @@ test('a false injected work callback cannot bypass the durable index; archived a
   await f.library.localRecords.delete(projectId);
   assert.equal(existsSync(folder), false);
   assert.deepEqual(f.library.taskIndex.listProject(projectId), archived);
-  const doneProject = randomUUID(), doneFolder = f.records(doneProject, {'history.db': 10});
+  const doneProject = randomUUID(), doneFolder = f.records(doneProject, {'imports/fixture': 10});
   const done = {...legacy, projectId: doneProject, taskId: randomUUID(), phase: 'done' as const};
   f.library.taskIndex.upsert(done);
   await f.library.localRecords.delete(doneProject);
@@ -241,7 +242,7 @@ test('a false injected work callback cannot bypass the durable index; archived a
 
 test('live in-flight work refuses deletion even before it has a durable task entry', async t => {
   const busy = new Set<string>(), f = setup(t, new Set(), id => busy.has(id)), projectId = randomUUID();
-  const folder = f.records(projectId, {'history.db': 10}); busy.add(projectId);
+  const folder = f.records(projectId, {'imports/fixture': 10}); busy.add(projectId);
   assert.equal((await appError(() => f.library.localRecords.delete(projectId))).code, 'LOCAL_RECORDS_IN_USE');
   assert.equal(existsSync(folder), true); assert.deepEqual(f.library.taskIndex.listProject(projectId), []);
   busy.delete(projectId); await f.library.localRecords.delete(projectId); assert.equal(existsSync(folder), false);
@@ -260,7 +261,7 @@ test('the final synchronous deletion check sees a task introduced by the live-wo
   assert.equal(f.library.taskIndex.listProject(projectId).length, 1);
 });
 
-test('a super-journal still needed keeps its folder; one no journal refers to does not', async t => {
+test('super-journals retain their own protection and unverifiable history is still kept', async t => {
   const {root, library, records} = setup(t);
   // In use: history.db's journal is hot and names the super-journal.
   const inUse = randomUUID(), folderInUse = records(inUse, {'history.db': 100});
@@ -285,11 +286,12 @@ test('a super-journal still needed keeps its folder; one no journal refers to do
   const refused = await appError(() => library.localRecords.delete(inUse));
   assert.deepEqual([refused.code, refused.status, refused.details], ['LOCAL_RECORDS_SUPER_JOURNAL', 409, {projectId: inUse}]);
   assert.ok(existsSync(path.join(folderInUse, SUPER_JOURNAL)));
-  await library.localRecords.delete(unused);
-  await library.localRecords.delete(other);
-  assert.equal(existsSync(folderUnused), false);
-  assert.equal(existsSync(folderOther), false);
-  assert.deepEqual(readdirSync(path.dirname(folderInUse)), [inUse]);
+  for (const id of [unused, other]) {
+    const error = await appError(() => library.localRecords.delete(id));
+    assert.deepEqual(error.details, {projectId: id, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'});
+  }
+  assert.equal(existsSync(folderUnused), true);
+  assert.equal(existsSync(folderOther), true);
 
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
     // A super-journal that cannot be read is kept.
@@ -323,7 +325,7 @@ test('delete checks everything again and removes only an orphaned folder', async
   assert.deepEqual([inUse.code, inUse.status], ['LOCAL_RECORDS_IN_USE', 409]);
   // The project is open here.
   const openId = randomUUID();
-  records(openId, {'history.db': 10});
+  records(openId, {'imports/fixture': 10});
   open.add(openId);
   assert.equal((await appError(() => library.localRecords.delete(openId))).code, 'LOCAL_RECORDS_IN_USE');
   open.delete(openId);
@@ -337,6 +339,37 @@ test('delete checks everything again and removes only an orphaned folder', async
   writeFileSync(path.join(tombstone, 'backups', 'old.mioon'), 'x');
   await library.localRecords.list();
   assert.equal(existsSync(tombstone), false);
+});
+
+test('orphaned format 6 history blocks removal until its original task is resolved, with no app index', async t => {
+  const {root, dataDir, library} = setup(t);
+  const projectId = randomUUID(), taskId = randomUUID(), projectFile = path.join(root, 'Processing.mioon');
+  const localDir = path.join(dataDir, ...projectLocalDirSegments(projectId));
+  const locate = () => ({localDir, cacheDir: path.join(dataDir, 'cache', ...projectCacheDirSegments(projectId)), tempDir: path.join(dataDir, 'tmp', projectId)});
+  const store = createProjectStore({projectFile, projectId, locate, allowFormat6: true, targetFormat: FORMAT6_PROJECT_SCHEMA_VERSION});
+  store.tx(() => {
+    store.put('projects', {id: projectId, name: 'Cold processing', revision: 1,
+      createdAt: '2026-12-03T00:00:00.000Z', updatedAt: '2026-12-03T00:00:00.000Z'});
+    store.db.prepare(`INSERT INTO timeline_processing_tasks
+      (id,projectId,demandKey,kind,state,revision,requestId,input,updatedAt) VALUES (?,?,?,'reverse','running',1,?,'{}',?)`)
+      .run(taskId, projectId, 'a'.repeat(64), randomUUID(), new Date().toISOString());
+  });
+  store.close();
+  assert.equal(library.taskIndex.list().length, 0);
+  const unavailable = path.join(root, 'unavailable.mioon');
+  renameSync(projectFile, unavailable);
+  const failure = await appError(() => library.localRecords.delete(projectId));
+  assert.deepEqual(failure.details, {projectId, reason: 'PROCESSING_TASK_PENDING'});
+  assert.equal(lstatSync(path.join(localDir, 'history.db')).isFile(), true);
+  renameSync(unavailable, projectFile);
+  const reopened = openProjectConnection({projectFile, locate, allowFormat6: true});
+  try {
+    assert.equal(reopened.db.prepare('SELECT id FROM timeline_processing_tasks').get()?.id, taskId);
+    reopened.db.prepare("UPDATE timeline_processing_tasks SET state='failed',revision=2 WHERE id=?").run(taskId);
+  } finally {reopened.close();}
+  renameSync(projectFile, unavailable);
+  await library.localRecords.delete(projectId);
+  assert.equal(existsSync(localDir), false);
 });
 
 test('a records folder the kernel made is listed once its project file is gone, then deleted', async t => {
@@ -401,7 +434,7 @@ test('backend retirement before a sweep and after the async check prevents recor
   const controller = new AbortController(), retired = Error('synthetic backend retired');
   let abortAtWork = false;
   const f = setup(t, new Set(), () => {if (abortAtWork) controller.abort(retired); return false;}, controller.signal);
-  const id = randomUUID(), folder = f.records(id, {'history.db': 13});
+  const id = randomUUID(), folder = f.records(id, {'keep': 13});
   abortAtWork = true;
   await assert.rejects(f.library.localRecords.delete(id), error => error === retired);
   assert.equal(existsSync(folder), true); assert.deepEqual(readdirSync(path.dirname(folder)), [id]);
@@ -410,7 +443,7 @@ test('backend retirement before a sweep and after the async check prevents recor
   await assert.rejects(f.library.localRecords.list(), error => error === retired);
   await assert.rejects(f.library.localRecords.delete(id), error => error === retired);
   assert.equal(readFileSync(path.join(tombstone, 'keep'), 'utf8'), 'not swept');
-  assert.equal(readFileSync(path.join(folder, 'history.db')).length, 13);
+  assert.equal(readFileSync(path.join(folder, 'keep')).length, 13);
 });
 
 test('the last synchronous open observer rejects an opening host without taking an exclusive project lease', async t => {

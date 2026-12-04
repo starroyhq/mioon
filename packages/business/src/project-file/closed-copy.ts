@@ -2,7 +2,7 @@ import {closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readFileSync,
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {backup,DatabaseSync} from 'node:sqlite';
-import {ensurePrivateDirectory,validateManagedFile} from '../../../contracts/src/private-storage.ts';
+import {ensurePrivateDirectory,PrivateStorageError,validateManagedFile,validatePrivateDirectory} from '../../../contracts/src/private-storage.ts';
 import {AppError} from '../../../contracts/src/app-error.ts';
 import {isProjectId} from '../../../contracts/src/project-file.ts';
 import {AGENT_TASK_STATUSES} from '../../../contracts/src/agent-tasks-v2.ts';
@@ -14,7 +14,7 @@ import {assertNoFormat4Restore,inspectProjectFileReadOnly,openClosedProjectSnaps
 import type {ProjectReadFormatOptions} from './connection.ts';
 import {isHotJournal,isSuperJournalInUse,superJournalsIn} from './journals.ts';
 import {projectFileError,isSqliteBusy,isSqliteCorrupt,PROJECT_COPY_SOURCE_STATE_FIELDS} from './errors.ts';
-import {FORMAT4_HISTORY_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_HISTORY_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION,HISTORY_APPLICATION_ID,HISTORY_SCHEMA_VERSION,PROJECT_FILE_APPLICATION_ID,PROJECT_FILE_SCHEMA_VERSION} from './schema/databases.ts';
+import {FORMAT4_HISTORY_SCHEMA_VERSION,FORMAT4_PROJECT_SCHEMA_VERSION,FORMAT5_HISTORY_SCHEMA_VERSION,FORMAT5_PROJECT_SCHEMA_VERSION,FORMAT6_HISTORY_SCHEMA_VERSION,FORMAT6_PROJECT_SCHEMA_VERSION,HISTORY_APPLICATION_ID,HISTORY_SCHEMA_VERSION,PROJECT_FILE_APPLICATION_ID,PROJECT_FILE_SCHEMA_VERSION} from './schema/databases.ts';
 import {HISTORY_UPGRADES} from './schema/history-upgrades.ts';
 import {compareManifest,readSchemaManifest} from './schema/manifest-check.ts';
 import {historyManifestForVersion} from './schema/format-manifests.ts';
@@ -68,6 +68,8 @@ export interface InspectClosedProjectForTrashOptions {
  readonly historyFile:(projectId:string)=>string;
  readonly format4?:ProjectReadFormatOptions;
  readonly assertMutationAllowed?:()=>void;
+ /** A trusted caller can check ownership inside the validated read-only pair. */
+ readonly assertHistory?:(db:DatabaseSync,projectId:string)=>void;
 }
 const pragma=(db:DatabaseSync,name:string):unknown=>Object.values(db.prepare(`PRAGMA ${name}`).get()??{})[0];
 const invalid=(database:'project'|'history',reason:'schema'|'metadata'|'hot-journal'|'not-a-regular-file'|'unusable'|'foreign-key'|'project-mismatch'|'application-id'='schema'):AppError=>
@@ -148,19 +150,20 @@ function captureProjectMetadata(file: string, before: BigIntStats): BigIntStats 
  }finally{closeSync(fd);}
 }
 
-function validateHistory(db:DatabaseSync,schema:string,projectId:string,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
+function validateHistory(db:DatabaseSync,schema:string,identity:Pick<ProjectBackupIdentity,'projectId'|'formatVersion'>,format4?:ProjectReadFormatOptions):Omit<ClosedProjectTrashHistory,'hasBlockingMio'> {
  if(pragma(db,`${schema}.application_id`)!==HISTORY_APPLICATION_ID||pragma(db,`${schema}.journal_mode`)!=='delete'||pragma(db,`${schema}.encoding`)!=='UTF-8')throw invalid('history');
  const versions=db.prepare(`SELECT version FROM ${schema}.schema_version`).all();
  if(versions.length!==1||typeof versions[0].version!=='number')throw invalid('history');
  const version=versions[0].version;
- const maximum=format4&&!format4.allowFormat6?FORMAT4_HISTORY_SCHEMA_VERSION:FORMAT5_HISTORY_SCHEMA_VERSION;
+ const maximum=format4?.allowFormat6&&identity.formatVersion===FORMAT6_PROJECT_SCHEMA_VERSION?FORMAT6_HISTORY_SCHEMA_VERSION
+  :format4&&!format4.allowFormat6?FORMAT4_HISTORY_SCHEMA_VERSION:FORMAT5_HISTORY_SCHEMA_VERSION;
  if(version>maximum)throw projectFileError('PROJECT_FORMAT_NEWER',{database:'history',reason:'format-newer',formatVersion:version,supportedFormatVersion:maximum});
  const expected=historyManifestForVersion(version)??HISTORY_UPGRADES.find(item=>item.from.version===version)?.from;
  if(!expected)throw invalid('history');
  const diff=compareManifest(readSchemaManifest(db,schema),expected.entries);
  if(diff.changed.length||diff.missing.length||diff.unexpected.length)throw invalid('history');
  const states=db.prepare(`SELECT * FROM ${schema}.history_state`).all(),row=states[0];
- if(states.length!==1||row.singleton!==1||row.projectId!==projectId||!isProjectId(row.projectId))throw invalid('history','project-mismatch');
+ if(states.length!==1||row.singleton!==1||row.projectId!==identity.projectId||!isProjectId(row.projectId))throw invalid('history','project-mismatch');
  if(typeof row.seenContentSequence!=='number'||!Number.isSafeInteger(row.seenContentSequence)||row.seenContentSequence<0
   ||Object.hasOwn(row,'seenContentToken')&&row.seenContentToken!==null&&(typeof row.seenContentToken!=='string'||!/^[a-f0-9]{32}$/u.test(row.seenContentToken)))throw invalid('history','metadata');
  if(pragma(db,`${schema}.quick_check`)!=='ok')throw invalid('history');
@@ -178,6 +181,14 @@ export function hasBlockingMioRun(db:DatabaseSync,projectId:string,schema:'main'
  // The frozen v2 table had no enum CHECK; an unknown state is not idle.
  if(table==='agent_task_runs_v2'&&db.prepare(`SELECT 1 FROM ${schema}.${table} WHERE projectId=? AND status NOT IN (${AGENT_TASK_STATUSES.map(()=>'?').join(',')}) LIMIT 1`).get(projectId,...AGENT_TASK_STATUSES)!==undefined)throw invalid('history','metadata');
  return db.prepare(`SELECT 1 FROM ${schema}.${table} WHERE projectId=? AND status IN ('accepted','running','paused','awaiting_approval','awaiting_answer','interrupted') LIMIT 1`).get(projectId)!==undefined;
+}
+
+/** Closed callers have already checked the exact history manifest. Live callers
+ * have a validated store, but may be on a format without a processing table. */
+export function hasPendingTimelineProcessing(db:DatabaseSync,projectId:string,schema:'main'|'history'='main'):boolean {
+ if(!db.prepare(`SELECT 1 FROM ${schema}.sqlite_schema WHERE type='table' AND name='timeline_processing_tasks'`).get())return false;
+ return db.prepare(`SELECT 1 FROM ${schema}.timeline_processing_tasks
+  WHERE projectId IS NOT ? OR state IS NULL OR state NOT IN ('ready','failed','cancelled') LIMIT 1`).get(projectId)!==undefined;
 }
 
 const trashGeneration=(info:BigIntStats):ProjectTrashFileGeneration=>{
@@ -203,6 +214,42 @@ function trashSuperJournals(directory:string,database:'project'|'history'):void 
  }
 }
 
+/** Only for checks that finish before dispatching a move or rename. */
+export function processingHistoryUnverified(projectId:string,code:'PROJECT_HOST_BUSY'|'LOCAL_RECORDS_IN_USE'):AppError {
+ return new AppError(code,'无法查证本机记录。请检查本机记录的访问权限后重试。',409,
+  {projectId,reason:'PROCESSING_HISTORY_UNVERIFIED',mutationOutcome:'not_applied'});
+}
+
+/** Orphan records have no portable project to pair with. Prove their history
+ * stands alone, without recovering journals or opening a writer. */
+export function inspectClosedHistoryProcessing(directory:string,projectId:string):boolean {
+ const file=path.join(directory,'history.db');
+ if(!validatePrivateDirectory(directory,{allowMissing:true}))return false;
+ assertNoFormat4Restore(directory,projectId);
+ if(lstatSync(path.join(directory,'history-switch-active.json'),{throwIfNoEntry:false}))throw invalid('history','unusable');
+ trashSuperJournals(directory,'history');
+ if(!lstatSync(file,{throwIfNoEntry:false})){
+  for(const suffix of ['-journal','-wal','-shm'])if(lstatSync(file+suffix,{throwIfNoEntry:false}))throw invalid('history','hot-journal');
+  return false;
+ }
+ validateManagedFile(file,{root:directory});
+ const before=metadata(file,'history');
+ journals(file,'history');
+ historyHeader(file,before);
+ const connection=openClosedProjectSnapshotConnection({projectFile:file});
+ let pending:boolean;
+ try{
+  const db=connection.db;
+  db.exec('BEGIN');
+  validateHistory(db,'main',{projectId,formatVersion:FORMAT6_PROJECT_SCHEMA_VERSION},{allowFormat6:true});
+  pending=hasPendingTimelineProcessing(db,projectId);
+  db.exec('COMMIT');
+ }finally{connection.close();}
+ checkTrashGeneration(file,before,'history');
+ journals(file,'history');
+ return pending;
+}
+
 /** Closed-source inspection only: no writable opener, upgrades, snapshots or
  * records creation. Every descriptor is released before the OS trash call. */
 export function inspectClosedProjectForTrash(options:InspectClosedProjectForTrashOptions):ClosedProjectTrashInspection {
@@ -215,13 +262,15 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
   trashSuperJournals(path.dirname(projectFile),'project');
   const inspected=inspectProjectFileReadOnly(projectFile,options.format4),historyFile=options.historyFile(inspected.projectId);
   if(typeof historyFile!=='string'||!path.isAbsolute(historyFile))throw new TypeError('Closed project inspection requires an absolute history path');
-  const history=path.resolve(historyFile),historyInfo=lstatSync(history,{bigint:true,throwIfNoEntry:false});
+  const history=path.resolve(historyFile);
+  active='history';
+  const historyInfo=lstatSync(history,{bigint:true,throwIfNoEntry:false});
   assertNoFormat4Restore(path.dirname(history),inspected.projectId);
   if(lstatSync(path.join(path.dirname(history),'history-switch-active.json'),{throwIfNoEntry:false}))
    throw new AppError('PROJECT_HISTORY_SWITCH_PENDING','本机记录切换尚未完成，未更改项目。',409,{projectId:inspected.projectId});
   let historyBefore:BigIntStats|undefined;
   if(historyInfo){
-   active='history';historyBefore=metadata(history,'history');validateManagedFile(history,{root:path.dirname(history)});journals(history,'history');
+   historyBefore=metadata(history,'history');validateManagedFile(history,{root:path.dirname(history)});journals(history,'history');
    historyHeader(history,historyBefore);
   }else{
    // Orphan sidecars are uncertainty, not evidence of an empty local history.
@@ -239,19 +288,29 @@ export function inspectClosedProjectForTrash(options:InspectClosedProjectForTras
   if(project===null||typeof project!=='object'||Array.isArray(project)||!('id' in project)||project.id!==identity.projectId
    ||!('revision' in project)||typeof project.revision!=='number'||!Number.isSafeInteger(project.revision)||project.revision<1)throw invalid('project','metadata');
   let historyResult:ClosedProjectTrashHistory|null=null;
-  if(historyBefore){active='history';historyResult={...validateHistory(db,'history',identity.projectId,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history')};}
+  if(historyBefore){
+   active='history';
+   historyResult={...validateHistory(db,'history',identity,options.format4),hasBlockingMio:hasBlockingMioRun(db,identity.projectId,'history')};
+   options.assertHistory?.(db,identity.projectId);
+  }
+  active='history';
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
-  checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
+  active='project';checkTrashGeneration(projectFile,before,'project');
+  if(historyBefore){active='history';checkTrashGeneration(history,historyBefore,'history');}
   db.exec('COMMIT');connection.close();connection=undefined;
   // Recheck after releasing our own held identities; no handle escapes.
-  checkTrashGeneration(projectFile,before,'project');if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
+  active='project';checkTrashGeneration(projectFile,before,'project');
+  active='history';if(historyBefore)checkTrashGeneration(history,historyBefore,'history');
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   assertAllowed();
   return {projectFile,identity,revision:project.revision,generation:trashGeneration(before),history:historyResult};
  }catch(error){
   if(connection?.db.isOpen&&connection.db.isTransaction)connection.db.exec('ROLLBACK');
   if(error instanceof AppError)throw error;
+  const code=(error as {code?:unknown}|null)?.code;
+  if(active==='history'&&(code==='EACCES'||code==='EPERM'||code==='EIO'||error instanceof PrivateStorageError&&error.reason==='IO_ERROR'))
+   throw projectFileError('PROJECT_ACCESS_DENIED',{database:'history',reason:'access-denied'});
   if(isSqliteBusy(error))throw projectFileError('PROJECT_LOCKED',{database:active,reason:'locked'});
   if(isSqliteCorrupt(error))throw invalid(active);
   if((error as {code?:unknown})?.code==='ENOENT')throw projectFileError(active==='project'?'PROJECT_MISSING':'PROJECT_INVALID',{database:active,reason:active==='project'?'missing':'unusable'});
@@ -276,7 +335,7 @@ export function previewClosedProjectFormatUpgrade(file: string, projectId: strin
   const db=connection.db;db.exec('BEGIN');
   const identity=readCopiedProjectIdentity(db,PROJECT_FILE_APPLICATION_ID,Number(before.size));
   if(identity.projectId!==projectId||!sameContentStamp(source,identity))throw invalid('project','metadata');
-  active='history';const historyVersion=history?validateHistory(db,'history',projectId).formatVersion:null;
+  active='history';const historyVersion=history?validateHistory(db,'history',identity).formatVersion:null;
   if(history&&stamp(lstatSync(historyFile,{bigint:true}))!==stamp(history))throw invalid('history','unusable');
   active='project';if(stamp(lstatSync(projectFile,{bigint:true}))!==stamp(before))throw invalid('project','unusable');
   db.exec('COMMIT');
@@ -381,7 +440,7 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
   const identity=readCopiedProjectIdentity(source,PROJECT_FILE_APPLICATION_ID,Number(before.size));
   if(identity.projectId!==inspected.projectId||identity.contentSequence!==inspected.contentSequence||identity.contentToken!==inspected.contentToken)throw invalid('project','metadata');
   if(historyBefore)active='history';
-  const historyIdentity=historyBefore?validateHistory(source,'history',identity.projectId,options.format4):null;
+  const historyIdentity=historyBefore?validateHistory(source,'history',identity,options.format4):null;
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
   if(options.onBoundary)await options.onBoundary('locked');
   assertAllowed();
@@ -407,7 +466,7 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
   if(historyFile&&historyIdentity){
    const copiedHistory=new DatabaseSync(historyFile,{readOnly:true,timeout:0,defensive:true});
    try{
-    const actualHistory=validateHistory(copiedHistory,'main',identity.projectId,options.format4);
+    const actualHistory=validateHistory(copiedHistory,'main',actual,options.format4);
     if(actualHistory.formatVersion!==historyIdentity.formatVersion||actualHistory.seenContentSequence!==historyIdentity.seenContentSequence
      ||actualHistory.seenContentToken!==historyIdentity.seenContentToken)throw invalid('history','metadata');
    }finally{copiedHistory.close();}

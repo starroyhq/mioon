@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {lstatSync, realpathSync} from 'node:fs';
 import {AppError} from '../../contracts/src/app-error.ts';
+import {BACKGROUND_TASK_INDEX_LIMITS} from '../../contracts/src/project-registry.ts';
 import {parseVideoBinding} from '../../contracts/src/video-providers.ts';
 import {FCPXML_EXPORT_TASK_KIND} from '../../contracts/src/project-registry.ts';
 import type {ProjectStore} from './project-file/store.ts';
@@ -8,7 +9,7 @@ import {assertProjectStore} from './store-runtime.ts';
 import {agentTaskJobBinding} from './agent/task-effects-v2.ts';
 import {mioTable} from './agent/mio-table-layout.ts';
 import {isSqliteReadOnly, SQLITE_READONLY_DBMOVED} from './project-file/errors.ts';
-import {subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
+import {isIndexedBackgroundTask, MAX_ACTIVE_TIMELINE_PROCESSING_TASKS, subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
 import type {BackgroundTaskKind, BackgroundTaskRef} from './background-task-events.ts';
 import {TIMELINE_RENDER_RESPONSE_BYTES} from '../../contracts/src/timeline-acknowledgement.ts';
 import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
@@ -31,9 +32,12 @@ export interface ProjectBackgroundState {
   dispose(): void;
 }
 type Row = Record<string, unknown>;
-const PROJECT_LIMIT = 512;
+const PROJECT_LIMIT = BACKGROUND_TASK_INDEX_LIMITS.project;
+const indexCapacity = () => new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
+const processingCapacity = () => new AppError('SPEED_PROCESSING_UNAVAILABLE', '待查证的变速任务过多。', 409);
 const tables = {job: 'jobs', export: 'exports', edit_task: 'edit_tasks', image_task: 'image_tasks',
-  frame_task: 'frame_tasks', scene_task: 'scene_tasks', subject_variant_batch: 'subject_variant_batches'} as const;
+  frame_task: 'frame_tasks', scene_task: 'scene_tasks', subject_variant_batch: 'subject_variant_batches',
+  'timeline-processing': 'timeline_processing_tasks'} as const;
 interface FileIdentity {readonly dev: bigint; readonly ino: bigint; readonly birthtimeNs: bigint}
 const instances = new WeakMap<DatabaseSync, {store: ProjectStore; project: FileIdentity; directory: FileIdentity; state: ProjectBackgroundState; pause(ref: BackgroundTaskRef, reason: string): void}>();
 const key = (ref: BackgroundTaskRef): string => `${ref.kind}:${ref.taskId}`;
@@ -96,6 +100,9 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
   }
   const cache = new Map<string, TaskProjection>(), paused = new Map<string, string>();
   const listeners = new Set<(tasks: readonly TaskProjection[]) => void>();
+  // The optional projection reads derived records only after the exact
+  // format-6 history has been opened by the project owner.
+  const hasTimelineProcessing = Boolean(db.prepare("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='timeline_processing_tasks'").get());
   let disposed = false;
   const projection = (ref: BackgroundTaskRef, classification: TaskProjection['classification'], keepAlive: boolean,
     reason: string | null, taskRevision: unknown): TaskProjection => Object.freeze({...ref, classification, keepAlive, reason, taskRevision: revision(taskRevision)});
@@ -121,7 +128,10 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     : kind === 'subject_variant_batch' ? 'id,projectId,state,revision'
       : kind === 'edit_task' ? 'id,projectId,status,revision,errorCode'
         : kind === 'image_task' ? 'id,projectId,state,revision,errorCode,requestId,stagedReceipt IS NOT NULL AS receipt'
-          : kind === 'frame_task' || kind === 'scene_task' ? 'id,projectId,state,revision,errorCode,stagedReceipt IS NOT NULL AS receipt' : '';
+          : kind === 'timeline-processing' ? 'id,projectId,state,revision,errorCode'
+            : 'id,projectId,state,revision,errorCode,stagedReceipt IS NOT NULL AS receipt';
+  const rowFor = (ref: BackgroundTaskRef): Row | undefined => ref.kind === 'timeline-processing' && !hasTimelineProcessing
+    ? undefined : db.prepare(`SELECT ${columns(ref.kind)} FROM ${tables[ref.kind]} WHERE id=? LIMIT 1`).get(ref.taskId);
   function effectReason(ref: BackgroundTaskRef): string | null {
     const kind = ref.kind === 'job' ? 'job' : ref.kind === 'export' ? 'export' : ref.kind === 'image_task' ? 'image'
       : ref.kind === 'frame_task' ? 'frame' : ref.kind === 'scene_task' ? 'scene' : null;
@@ -190,6 +200,9 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
       if (state === 'applied' || state === 'not_applied') return result('terminal', false);
       return state === 'dispatching' ? result('running', true) : state === 'unknown' ? result('remote_unknown', false, 'EDIT_TASK_OUTCOME_UNKNOWN')
         : result('waiting_user', false, state === 'prepared' ? 'EDIT_TASK_PREPARED' : 'BACKGROUND_TASK_INVALID');
+    } else if (ref.kind === 'timeline-processing') {
+      if (['ready', 'failed', 'cancelled'].includes(state)) return result('terminal', false);
+      return ['queued', 'running'].includes(state) ? result('running', true) : result('waiting_user', false, 'BACKGROUND_TASK_INVALID');
     } else if (ref.kind === 'subject_variant_batch') {
       if (state === 'undone') return result('terminal', false);
       if (state !== 'active') return result('waiting_user', false, 'BACKGROUND_TASK_INVALID');
@@ -232,13 +245,13 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
   function read(ref: BackgroundTaskRef): TaskProjection {
     const blocked = paused.get(key(ref));
     if (blocked) return projection(ref, 'waiting_user', false, blocked, cache.get(key(ref))?.taskRevision);
-    return classify(ref, db.prepare(`SELECT ${columns(ref.kind)} FROM ${tables[ref.kind]} WHERE id=? LIMIT 1`).get(ref.taskId));
+    return classify(ref, rowFor(ref));
   }
   const snapshot = (): readonly TaskProjection[] => Object.freeze([...cache.values()]);
   const preview = (refs: readonly BackgroundTaskRef[]): readonly TaskProjection[] => {
     const candidates = new Map(cache);
     for (const ref of refs) {
-      const row = db.prepare(`SELECT ${columns(ref.kind)} FROM ${tables[ref.kind]} WHERE id=? LIMIT 1`).get(ref.taskId);
+      const row = rowFor(ref);
       // The raw autocommit put has not inserted a new identity yet. Reserve a
       // possible pending identity, without pretending it was already accepted.
       const value = !row && !db.isTransaction ? projection(ref, 'waiting_user', false, 'BACKGROUND_TASK_ADMISSION_PENDING', 0) : classify(ref, row);
@@ -272,7 +285,14 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     trim();
     if (changed) notify();
   };
+  const assertCapacity = (tasks: readonly TaskProjection[]) => {
+    const pending = tasks.filter(task => task.classification !== 'terminal');
+    const indexed = pending.filter(isIndexedBackgroundTask).length;
+    if (indexed > PROJECT_LIMIT) throw indexCapacity();
+    if (pending.length - indexed > MAX_ACTIVE_TIMELINE_PROCESSING_TASKS) throw processingCapacity();
+  };
   for (const [kind, table] of Object.entries(tables) as [BackgroundTaskKind, string][]) {
+    if (kind === 'timeline-processing' && !hasTimelineProcessing) continue;
     const unfinished = kind === 'job' ? `CASE WHEN json_valid(data) THEN
       COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('succeeded','failed','cancelled') OR
       (json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.cancelScope')='local_only' AND
@@ -282,30 +302,29 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
         THEN COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('done','failed','cancelled')
         ELSE COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('succeeded','failed','cancelled') END ELSE 1 END`
         : kind === 'edit_task' ? "status NOT IN ('applied','not_applied')"
+          : kind === 'timeline-processing' ? "state NOT IN ('ready','failed','cancelled')"
           : kind === 'subject_variant_batch' ? `state='active' AND EXISTS(SELECT 1 FROM subject_variant_items i LEFT JOIN image_tasks t
             ON t.requestId=i.imageRequestId AND t.projectId=i.projectId WHERE i.batchId=subject_variant_batches.id AND i.projectId=subject_variant_batches.projectId
             AND i.versionId IS NULL AND (t.id IS NULL OR t.state NOT IN ('failed','cancelled_before_dispatch')))`
             : "state NOT IN ('succeeded','failed','cancelled','cancelled_before_start','cancelled_before_dispatch','undone')";
-    const rows = db.prepare(`SELECT ${columns(kind)} FROM ${table} WHERE ${unfinished} ORDER BY id LIMIT ${PROJECT_LIMIT + 1}`).all();
+    const limit = kind === 'timeline-processing' ? MAX_ACTIVE_TIMELINE_PROCESSING_TASKS : PROJECT_LIMIT;
+    const rows = db.prepare(`SELECT ${columns(kind)} FROM ${table} WHERE ${unfinished} ORDER BY id LIMIT ?`).all(limit + 1);
     // Do not let malformed candidates that classify as terminal consume this
     // bounded page and silently hide later genuine unfinished identities.
-    if (rows.length > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
+    if (rows.length > limit) throw kind === 'timeline-processing' ? processingCapacity() : indexCapacity();
     for (const row of rows) {
       const ref = {kind, taskId: String(row.id)}, value = classify(ref, row);
       if (value.classification !== 'terminal') cache.set(key(ref), value);
     }
-    if (cache.size > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
   }
+  assertCapacity(snapshot());
   const unsubscribe = subscribeBackgroundTaskChanges(db, refs => {
     // A successful explicit recovery/terminal write can retire a pause. A due
     // metadata refresh alone cannot prove the unavailable owner recovered.
     for (const ref of refs) paused.delete(key(ref));
     refresh(refs);
   });
-  const unbindAdmission = subscribeBackgroundTaskAdmission(db, refs => {
-    const count = preview(refs).filter(task => task.classification !== 'terminal').length;
-    if (count > PROJECT_LIMIT) throw new AppError('BACKGROUND_TASK_INDEX_LIMIT', '项目未结束的后台任务超过索引容量，记录保持不变。', 507);
-  });
+  const unbindAdmission = subscribeBackgroundTaskAdmission(db, refs => assertCapacity(preview(refs)));
   const unbindUncertainty = subscribeBackgroundTaskUncertainty(db, refs => {
     const errors: unknown[] = [];
     for (const ref of refs) if (cache.get(key(ref))?.classification !== 'terminal') try {instances.get(db)?.pause(ref, 'BACKGROUND_TASK_INDEX_UNCERTAIN');} catch (error) {errors.push(error);}

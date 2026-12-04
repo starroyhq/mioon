@@ -4,7 +4,7 @@ import {AppError} from '../../../../packages/contracts/src/app-error.ts';
 import {isProjectId} from '../../../../packages/contracts/src/project-file.ts';
 import type {BackgroundTaskIndexEntry} from '../../../../packages/contracts/src/project-registry.ts';
 import type {TaskProjection} from '../../../../packages/business/src/background-task-state.ts';
-import {subscribeBackgroundTaskAdmission} from '../../../../packages/business/src/background-task-events.ts';
+import {isIndexedBackgroundTask, subscribeBackgroundTaskAdmission} from '../../../../packages/business/src/background-task-events.ts';
 import type {ProjectHost, ProjectHostReadiness, ProjectHostRuntime, ProjectLease} from './host.ts';
 import type {BackgroundTaskIndexPort, ProjectFileIdentityPort, ProjectInboxPort, ProjectLifecycleHooks} from './ports.ts';
 import type {ProjectHostManager, RestoreResult, ManagerClock} from './manager.ts';
@@ -100,10 +100,11 @@ export function createBackgroundCoordinator({index, inbox, identity = statProjec
   }
   function persist(item: LiveProject, snapshot: readonly TaskProjection[]): void {
     const previous = entries(item.host.projectId);
+    const indexed = snapshot.filter(isIndexedBackgroundTask);
     // Reconcile stale hints before admitting newly discovered identities. A
     // full old index must not prevent initial admission of its actual history.
     for (const old of previous) if (currentEntry(old) && (!old.sourceHistory || old.sourceHistory === item.source)
-      && !snapshot.some(task => task.kind === old.kind && task.taskId === old.taskId)) {
+      && !indexed.some(task => task.kind === old.kind && task.taskId === old.taskId)) {
       const done = {...old, phase: 'done' as const, reason: null, revision: (old.revision ?? 0) + 1};
       assertMutationAllowed();
       if (index.upsert) index.upsert(done);
@@ -111,7 +112,7 @@ export function createBackgroundCoordinator({index, inbox, identity = statProjec
         && entry.taskId === old.taskId && entry.sourceHistory === old.sourceHistory ? done : entry));
       queryRevision++;
     }
-    for (const task of [...snapshot.filter(task => task.classification === 'terminal'), ...snapshot.filter(task => task.classification !== 'terminal')]) {
+    for (const task of [...indexed.filter(task => task.classification === 'terminal'), ...indexed.filter(task => task.classification !== 'terminal')]) {
       const matching = previous.filter(entry => entry.kind === task.kind && entry.taskId === task.taskId);
       const old = matching.find(entry => entry.sourceHistory === item.source)
         ?? matching.find(entry => entry.sourceHistory == null && entry.phase !== 'archived');
@@ -234,7 +235,9 @@ export function createBackgroundCoordinator({index, inbox, identity = statProjec
       const state = host.runtime.backgroundTasks;
       if (index.assertCanUpsert && state.preview) item.unsubscribeAdmission = subscribeBackgroundTaskAdmission(host.store.db, refs => {
         if (stopped || live.get(host.projectId) !== item) return;
-        const admitted = state.preview!(refs).map(task => ({
+        const indexed = refs.filter(isIndexedBackgroundTask);
+        if (!indexed.length) return;
+        const admitted = state.preview!(indexed).filter(isIndexedBackgroundTask).map(task => ({
           projectId: host.projectId, projectFile: host.projectFile, kind: task.kind, taskId: task.taskId,
           indexedAt: new Date(clock.now()).toISOString(), sourceHistory: item.source, phase: phaseOf(task),
           reason: task.reason, taskRevision: task.taskRevision, revision: 1,
@@ -254,7 +257,7 @@ export function createBackgroundCoordinator({index, inbox, identity = statProjec
     const allIndexed = entries(projectId), indexed = allIndexed.filter(currentEntry), item = live.get(projectId), status = manager?.status(projectId);
     const snapshot = item?.host.runtime.backgroundTasks?.snapshot() ?? [];
     const pendingInbox = inbox?.list(projectId).length ?? 0;
-    const unindexed = snapshot.some(task => task.classification !== 'terminal'
+    const unindexed = snapshot.some(task => isIndexedBackgroundTask(task) && task.classification !== 'terminal'
       && !indexed.some(entry => entry.kind === task.kind && entry.taskId === task.taskId));
     const failedCurrent = failures.has(projectId) && (indexed.length > 0 || item !== undefined);
     const uncertain = uncertainSources.get(projectId);

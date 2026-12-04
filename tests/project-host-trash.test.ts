@@ -1,3 +1,4 @@
+import {FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {testEnv} from './helpers/test-env.ts';
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,22 +41,27 @@ const gate = () => {
   const promise = new Promise<void>(done => {resolve = done;});
   return {promise, resolve};
 };
-function fixture(t: TestContext) {
+function fixture(t: TestContext, processing = false) {
+  const format4 = processing ? {allowFormat6: true as const, deferLegacyRecovery: true as const} : undefined;
+  const targetFormat = processing ? FORMAT6_PROJECT_SCHEMA_VERSION : undefined;
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-trash-host-'));
   const directories = serverAppDirectories(path.join(root, 'app'), {projectsDir: path.join(root, 'projects'), cacheDir: path.join(root, 'cache')});
   const library = openAppLibrary({dataDir: directories.dataDir}), libraries = new Set([library]), owner = new AbortController();
   const assertAllowed = createProjectServiceApplication(library, owner.signal).assertMutationAllowed!;
-  const entry = createProjectFiles({name: 'Trash source'}, {directories, registry: library.registry, identity: library.projectFileIdentity});
-  const store = openProjectStore({projectFile: entry.projectFile, locate: id => projectLocation(directories, id)});
+  const entry = createProjectFiles({name: 'Trash source'}, {directories, registry: library.registry, identity: library.projectFileIdentity, format4, targetFormat});
+  const store = openProjectStore({projectFile: entry.projectFile, locate: id => projectLocation(directories, id), allowFormat6: format4?.allowFormat6});
   store.tx(() => store.put('projects', {id: entry.projectId, name: entry.name, description: '', revision: 1,
     createdAt: '2026-11-05T00:00:00.000Z', updatedAt: '2026-11-05T00:00:00.000Z'}));
+  if (processing) store.tx(() => store.db.prepare(`INSERT INTO timeline_processing_tasks
+    (id,projectId,demandKey,kind,state,revision,requestId,input,updatedAt) VALUES (?,?,?,'reverse','running',1,?,'{}',?)`)
+    .run(randomUUID(), entry.projectId, 'a'.repeat(64), randomUUID(), new Date().toISOString()));
   store.close();
   let interruptions = 0, reservations = 0, releases = 0, dispatches = 0;
   const osCalls: ProjectTrashRequest[] = [], unblock: Array<() => void> = [];
   const background = createBackgroundCoordinator({index: library.taskIndex, inbox: library.inbox,
     identity: library.projectFileIdentity, assertMutationAllowed: assertAllowed});
   const manager = createProjectHostManager({directories, registry: library.registry, identity: library.projectFileIdentity,
-    taskIndex: library.taskIndex, assertMutationAllowed: assertAllowed,
+    taskIndex: library.taskIndex, assertMutationAllowed: assertAllowed, format4, targetFormat,
     factory: async () => ({handle: async () => false, isBusy: () => false, interrupt() {interruptions++;},
       drain: async () => {}, dispose() {}})});
   background.bindManager(manager);
@@ -72,7 +78,7 @@ function fixture(t: TestContext) {
     return {async trash(request: ProjectTrashRequest) {dispatches++; await native(request);}, release() {releases++;}};
   }};
   const options = {manager, library, directories, signal: owner.signal, assertProjectFile: createApplicationFileGuard(directories),
-    inspectProjectWork: background.inspectProjectWork, port,
+    inspectProjectWork: background.inspectProjectWork, port, format4,
     onBoundary: (phase: ProjectTrashBoundary, input: ProjectDeleteInput) => boundary?.(phase, input)};
   const trash = createProjectTrash(options), records = createProjectTrashRecords(directories.dataDir, assertAllowed);
   const input = (): ProjectDeleteInput => ({requestId: randomUUID(), projectId: entry.projectId,
@@ -95,6 +101,15 @@ function fixture(t: TestContext) {
     setNative(fn: typeof native) {native = fn;}, setBoundary(fn: typeof boundary) {boundary = fn;}, setReserve(fn: typeof reserve) {reserve = fn;}};
 }
 
+test('cold processing ownership blocks trash even when no app task was indexed', async t => {
+  const f = fixture(t, true), input = f.input(), before = f.snapshot();
+  assert.deepEqual(f.library.taskIndex.list(), []);
+  await assert.rejects(f.trash.trash(input), {code: 'PROJECT_HOST_BUSY',
+    details: {projectId: input.projectId, reason: 'PROCESSING_TASK_PENDING'}});
+  assert.equal(f.dispatches, 0);
+  assert.deepEqual(f.snapshot(), before);
+});
+
 test('closed-project trash commits one B1 receipt; identical concurrent calls and later path reuse never repeat the effect', async t => {
   const f = fixture(t), input = f.input(), entered = gate(), release = gate(); f.unblock.push(release.resolve);
   f.setNative(async request => {entered.resolve(); await release.promise; await f.move(request);});
@@ -114,7 +129,7 @@ test('closed-project trash commits one B1 receipt; identical concurrent calls an
 
 for (const mode of ['before-effect', 'after-effect'] as const) test(`unconfirmed native ${mode} blocks the original key, new keys and a new service without unregistering`, async t => {
   const f = fixture(t), input = f.input(), before = f.snapshot();
-  f.setNative(async request => {if (mode === 'after-effect') await f.move(request); throw Error('synthetic lost OS acknowledgement');});
+  f.setNative(async request => {if (mode === 'after-effect') await f.move(request); throw Object.assign(Error('synthetic permission failure without OS acknowledgement'), {code: 'EACCES'});});
   await assert.rejects(f.trash.trash(input), {code: 'PROJECT_TRASH_UNCONFIRMED'});
   assert.deepEqual(f.appRows(), before.rows); assert.equal(f.records.read(input.requestId)?.phase, 'dispatched');
   assert.equal(f.osCalls.length, mode === 'after-effect' ? 1 : 0);
@@ -128,6 +143,24 @@ for (const mode of ['before-effect', 'after-effect'] as const) test(`unconfirmed
   else assert.equal(readFileSync(input.projectFile).toString('base64'), before.source);
   assert.deepEqual(tree(projectLocation(f.directories, input.projectId).localDir), before.records);
 });
+
+test('history access lost after recording dispatch is still a definite refusal before the native move',
+  {skip: process.platform === 'win32' || process.getuid?.() === 0}, async t => {
+    const f = fixture(t), input = f.input(), before = f.snapshot();
+    const history = path.join(projectLocation(f.directories, input.projectId).localDir, 'history.db');
+    const mode = lstatSync(history).mode & 0o777;
+    f.setBoundary(phase => {if (phase === 'dispatched') fs.chmodSync(history, 0);});
+    try {
+      await assert.rejects(f.trash.trash(input), {code: 'PROJECT_HOST_BUSY', status: 409,
+        details: {projectId: input.projectId, reason: 'PROCESSING_HISTORY_UNVERIFIED', mutationOutcome: 'not_applied'}});
+    } finally {fs.chmodSync(history, mode);}
+    assert.equal(f.records.read(input.requestId)?.phase, 'not-started');
+    assert.equal(f.dispatches, 0);
+    assert.deepEqual(f.snapshot(), before);
+    f.setBoundary(() => {});
+    assert.equal((await f.trash.trash(input)).trashed, true);
+    assert.equal(f.dispatches, 1);
+  });
 
 test('only a trusted pre-OS refusal is retryable under the original key', async t => {
   const f = fixture(t), input = f.input(), before = f.snapshot();
