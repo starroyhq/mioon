@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { transformSync } from 'esbuild';
 import { createExportPreflightController, preflightErrorMessage, preflightIssueMessage } from '../apps/web/src/export-preflight-state.ts';
+import { LocalDeliveryRequestError } from '../apps/web/src/local-delivery-client.ts';
 import { rpc } from '../apps/web/src/api.ts';
 import * as rangeState from '../apps/web/src/export-range-state.ts';
 import * as rangeContracts from '@mioon/contracts/timeline-export-range';
@@ -69,6 +70,23 @@ test('explicit check reads only saved project/revision; report is not an export 
   assert.equal(state.phase, 'ready'); assert.equal(state.attempted, false); assert.deepEqual(draft, before);
   assert.deepEqual(state.binding, { projectId, expectedRevision: 4, preflightSnapshotHash: hash });
   assert.equal('applied' in state, false); assert.equal('requestId' in f.calls[0].input, false);
+});
+
+test('the render limit blocks confirmation and shows the checked dimension and both numbers', async () => {
+  const f = fixture(), old = (await f.ready()).binding;
+  const waiting = f.controller.check();
+  const details = {limit: 'durationFrames', actual: 18_001, maximum: 18_000};
+  const failure = Object.assign(new Error('Untrusted raw server output'), {code: 'TIMELINE_LIMIT', details});
+  f.reads.at(-1)!.reject(failure);
+  await waiting;
+  assert.equal(f.state().phase, 'blocked');
+  assert.equal(f.state().binding, null);
+  assert.equal(f.state().uncheckedIntent, null);
+  assert.equal(f.controller.takeExportBinding(old), null);
+  assert.deepEqual(f.state().limitIssue, details);
+  assert.match(preflightErrorMessage(failure), /时间线长 10:01，超过 10 分钟的上限/u);
+  assert.match(preflightErrorMessage(failure, 'en'), /10:01 long.*10-minute limit/u);
+  assert.doesNotMatch(preflightErrorMessage({...failure, details: {...details, maximum: 100}}), /18001/u);
 });
 
 test('newer check invalidates old report immediately and fences late success, error and old confirmation', async () => {
@@ -271,9 +289,114 @@ const textOf = (tree: unknown): string => Array.isArray(tree) ? (tree as unknown
 const panelSource = readFileSync(new URL('../apps/web/src/TimelineExportPreflight.tsx', import.meta.url), 'utf8');
 function renderPanel(props: Record<string, unknown>): RenderNode {
   const module: {exports: {default?: unknown}} = { exports: {} }; const react: Record<string, unknown> = { createElement: element }; react.default = react;
-  Function('module', 'exports', 'require', transformSync(panelSource, { loader: 'tsx', format: 'cjs' }).code)(module, module.exports, (name: string) => name === './i18n/I18nProvider.tsx' ? i18nTestModule() : name === 'react' ? react : name.endsWith('export-preflight-state.ts') ? preflightState : name.endsWith('export-delivery-state.ts') ? deliveryHistory : name.endsWith('export-settings-state.ts') ? exportSettings : name.endsWith('export-range-state.ts') ? rangeState : name.endsWith('icons.tsx') ? { __esModule: true, default: 'Icon' } : { Button: 'Button' });
+  Function('module', 'exports', 'require', transformSync(panelSource, { loader: 'tsx', format: 'cjs' }).code)(module, module.exports, (name: string) => name === './i18n/I18nProvider.tsx' ? i18nTestModule() : name === 'react' ? react : name.endsWith('export-preflight-state.ts') ? preflightState : name.endsWith('export-delivery-state.ts') ? deliveryHistory : name.endsWith('export-settings-state.ts') ? exportSettings : name.endsWith('export-range-state.ts') ? rangeState : name.endsWith('icons.tsx') ? { __esModule: true, default: 'Icon' } : { Button: 'Button', WorkbenchButton: 'WorkbenchButton' });
   return ((module.exports as {default: (props: Record<string, unknown>) => RenderNode}).default)({ canCheck: true, onCheck() {}, onExport() {}, ...props });
 }
+
+test('definite prepare refusals consume only the old confirmation and show their reason in the check panel', async () => {
+  for (const [error, reason] of [
+    [new LocalDeliveryRequestError('Synthetic limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),
+      /时间线有 101 个片段，超过 100 个的上限/u],
+    [new LocalDeliveryRequestError('Synthetic conflict', 'LOCAL_DELIVERY_CONFLICT', 409),
+      /本地记录或工作区身份发生冲突/u],
+  ] as const) {
+    const controller = createExportPreflightController({read: async () => report()});
+    controller.setContext(context());
+    controller.setVisible(true);
+    await controller.check();
+    const binding = controller.getState().binding;
+    assert.ok(binding);
+    assert.equal(controller.takeExportBinding(binding), binding);
+    assert.equal(controller.rejectSubmission(binding, error), true);
+    const state = controller.getState(), panel = renderPanel({state});
+    assert.equal(state.attempted, false);
+    assert.equal(panel.props.submissionRejected, true);
+    assert.ok(nodes(panel).some(node => node.props.role === 'alert' && reason.test(textOf(node))));
+    assert.equal(Boolean(findNode(panel, 'preflight-check').props.disabled), false);
+    assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+    await controller.check();
+    assert.ok(controller.getState().binding);
+    assert.equal(controller.rejectSubmission(binding, error), false);
+    assert.equal(controller.getState().submissionRejected, false);
+  }
+});
+
+test('retained confirmation shows late 409, 400 and limit refusals after dialog close and reopen', async () => {
+  for (const error of [
+    new LocalDeliveryRequestError('Conflict', 'LOCAL_DELIVERY_CONFLICT', 409),
+    new LocalDeliveryRequestError('Validation', 'LOCAL_DELIVERY_VALIDATION', 400),
+    new LocalDeliveryRequestError('Limit', 'TIMELINE_LIMIT', 409, {limit:'clips',actual:101,maximum:100}),
+  ]) {
+    const ctrl = createExportPreflightController({read: async () => report()});
+    ctrl.setContext(context());
+    ctrl.setVisible(true);
+    await ctrl.check();
+    const binding = ctrl.getState().binding;
+    assert.ok(binding);
+    assert.equal(ctrl.takeExportBinding(binding), binding);
+    ctrl.setVisible(false);
+    assert.equal(ctrl.rejectSubmission(binding, error), true);
+    ctrl.setVisible(true);
+    const state = ctrl.getState();
+    const panel = renderPanel({state});
+    assert.equal(panel.props.submissionRejected, true);
+    assert.ok(nodes(panel).some(node => node.props.role === 'alert' && textOf(node).includes(state.error)));
+    assert.equal(Boolean(findNode(panel, 'preflight-check').props.disabled), false);
+    assert.equal(ctrl.takeExportBinding(binding), null);
+    await ctrl.check();
+    assert.ok(ctrl.getState().binding);
+  }
+});
+
+test('confirmation consumes its binding before prepare settles and shows the disabled submitting control', async () => {
+  const f = fixture(), binding = (await f.ready()).binding;
+  assert.equal(f.controller.takeExportBinding(binding), binding);
+  const panel = renderPanel({state:f.state(), pendingRecovery:'retained original'});
+  assert.equal(panel.props.submitting, true);
+  const button = findNode(panel, 'preflight-export');
+  assert.equal(button.props.disabled, true);
+  assert.match(textOf(button), /正在提交/u);
+  assert.equal(f.controller.takeExportBinding(binding), null);
+});
+
+test('unconfirmed preparation exposes read-only check and explicit recovery in the result panel', () => {
+  const actions: string[] = [];
+  const props = {pendingExport:true, pendingRecovery:'retained original',
+    onRetryPending: () => actions.push('check'), onContinuePending: () => actions.push('resume')};
+  const panel = renderPanel(props);
+  const check = findNode(panel.props.pendingRecoveryActions, 'reload-local-delivery');
+  const resume = findNode(panel.props.pendingRecoveryActions, 'recover-original-delivery');
+  assert.equal(check.type, 'WorkbenchButton');
+  assert.equal(check.props.variant, 'secondary');
+  assert.equal(resume.type, 'WorkbenchButton');
+  assert.equal(resume.props.variant, 'primary');
+  assert.deepEqual(actions, []);
+  (check.props.onClick as () => void)();
+  assert.deepEqual(actions, ['check']);
+  (resume.props.onClick as () => void)();
+  assert.deepEqual(actions, ['check','resume']);
+  assert.equal(findNode(panel, 'preflight-export').props.disabled, true);
+
+  const unavailable = renderPanel({...props, pendingExportCheck: {kind: 'unavailable'}});
+  assert.match(textOf(unavailable.props.pendingRecovery), /暂时查不到上次的导出/);
+  const retry = findNode(unavailable.props.pendingRecoveryActions, 'retry-pending-export');
+  assert.equal(retry.props.variant, 'secondary');
+  assert.equal(nodes(unavailable.props.pendingRecoveryActions).some(node => node.props.variant === 'primary'), false);
+
+  const notExecuted = renderPanel({...props, pendingExportCheck: {kind: 'not_executed'}});
+  assert.equal(notExecuted.props.pendingRecovery, null);
+  assert.equal(notExecuted.props.pendingRecoveryActions, null);
+  assert.equal(findNode(notExecuted, 'continue-pending-export').props.variant, 'primary');
+
+  const retimed = renderPanel({...props, pendingExportCheck: {kind: 'not_executed_reason', errorCode: 'SPEED_RENDER_NOT_READY'}});
+  const reason = translate('zh-Hans', 'timeline.speed.renderNotReady');
+  assert.equal(textOf(findNode(retimed.props.pendingRecovery, 'export-pending-recovery')),
+    translate('zh-Hans', 'export.pending.notExecuted', {reason}));
+
+  const unknown = renderPanel({...props, pendingExportCheck: {kind: 'not_executed_reason', errorCode: 'UNKNOWN_ERROR'}});
+  assert.equal(textOf(findNode(unknown.props.pendingRecovery, 'export-pending-recovery')),
+    translate('zh-Hans', 'export.pending.notStarted'));
+});
 
 test('primary settings precede optional recovery while recovery needing attention remains open',()=>{
   const normal=renderPanel({recovery:'local recovery controls',recoveryRequired:false,loudness:'real loudness controls'});
@@ -461,6 +584,34 @@ for (const mismatch of [{ timelineId: id(99), timelineRevision: null }, { timeli
 const uncheckedReport = (patch: Record<string, unknown> = {}): Record<string, unknown> => report({ status: 'incomplete', timelineId: null, timelineRevision: null, snapshotHash: null, summary: null,
   checks: { totalAssets: 0, checkedAssets: 0, bytesHashed: 0, fullDecode: false },
   issues: [{ code: 'PREFLIGHT_SNAPSHOT_BUDGET', severity: 'warning', message: 'Ownership graph budget reached.' }], ...patch });
+
+test('busy media check shows preparation and permits only an explicit retry', async () => {
+  const f = fixture();
+  const binding = (await f.ready()).binding;
+  const uncheckedIntent = (await f.ready(uncheckedReport())).uncheckedIntent;
+  const issues = [{code: 'PREFLIGHT_BUSY', severity: 'warning', message: 'Preparation in progress.'}];
+  for (const pending of [uncheckedReport({issues}), report({status: 'incomplete', issues})]) {
+    await f.ready(pending);
+    assert.equal(f.state().phase, 'preparing');
+    assert.equal(f.state().report.status, 'incomplete');
+    assert.equal(f.state().binding, null);
+    assert.equal(f.state().uncheckedIntent, null);
+    assert.equal(f.controller.takeExportBinding(binding), null);
+    assert.equal(f.controller.takeUncheckedExportIntent(uncheckedIntent), null);
+
+    const tree = renderPanel({state: f.state(), exportBusy: false});
+    assert.match(textOf(findNode(tree, 'export-check-result')), /素材还在准备/);
+    assert.match(textOf(findNode(tree, 'preflight-issues')), /请稍后重新检查/);
+    assert.equal(findNode(tree, 'preflight-check').props.disabled, false);
+    assert.equal(findNode(tree, 'preflight-export').props.disabled, true);
+    assert.ok(!nodes(tree).some(node => node.props['data-testid'] === 'preflight-export-unchecked'));
+  }
+  const originalInput = f.calls.at(-1)!.input;
+  await f.ready();
+  assert.deepEqual(f.calls.at(-1)!.input, originalInput);
+  assert.equal(f.state().phase, 'ready');
+  assert.ok(f.state().binding);
+});
 
 test('unchecked intent is distinct, one-use, cannot be forged, and never enters checked-binding path', async () => {
   const f = fixture(); await f.ready(uncheckedReport()); const intent = f.state().uncheckedIntent;

@@ -19,7 +19,8 @@ import {format5ExportBlockersFromTimeline} from './format5-timeline-export.ts';
 import {timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
-import {readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5RenderShapeLimits, readFormat5RenderProjection} from './format5-timeline-render.ts';
+import {assertFormat5PreflightRecordReadable, assertFormat5RenderSnapshotLimits} from './timeline-format5-render-limits.ts';
 import type {DatabaseSync} from 'node:sqlite';
 import type {TimelinePreflightSnapshot,TimelinePreflightSnapshotAsset} from './timeline-sources.ts';
 import type {TimelineRecord} from './timeline-inputs.ts';
@@ -53,7 +54,7 @@ const messages: Readonly<Record<string,string>>=Object.freeze({
  PREFLIGHT_SNAPSHOT_BUDGET:'The saved metadata exceeds the bounded check budget. No media was changed.',
  PREFLIGHT_BUDGET:'The bounded file or total byte budget was reached. Export is still available.',
  PREFLIGHT_TIMEOUT:'The bounded media check reached its time limit. Export is still available.',
- PREFLIGHT_BUSY:'Another export check is running. Try this check again when it finishes.',
+ PREFLIGHT_BUSY:'Timeline media is still being prepared. Check again when preparation finishes.',
  PREFLIGHT_STALE:'The saved timeline or its source metadata changed. Run the check again.',
  PLACEHOLDER_CLIP:'The export range contains a placeholder segment. Generate it or split/remove it before exporting.',
  VERSION_TOO_SHORT:'A following segment selects a version shorter than its cut. Select or lock a usable version before exporting.',
@@ -62,12 +63,21 @@ const issue=(code: string,severity='error'): PreflightIssue=>({code,severity,mes
 const canonical=(v: unknown): string|undefined=>JSON.stringify(v,(_key: string,x: unknown)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.entries(x).sort(([a],[b])=>a.localeCompare(b))):x);
 const object=(value: unknown): value is Record<string, unknown>=>(value!==null&&typeof value==='object'&&!Array.isArray(value));
 export const timelineSnapshotHash=(snapshot: unknown): string=>createHash('sha256').update(canonical(snapshot) as string).digest('hex');
-function summary(snapshot: TimelinePreflightSnapshot,verified?: Map<string, {hasAudio?: boolean}>|null): Record<string, unknown>|null{
+
+/** A delivery name can be chosen after checking the content and settings. */
+export function sequenceExportBindingHash(snapshot: unknown): string {
+ if (!object(snapshot) || !Object.hasOwn(snapshot, 'deliveryName')) return timelineSnapshotHash(snapshot);
+ const {deliveryName: _name, ...binding} = snapshot;
+ return timelineSnapshotHash(binding);
+}
+function summary(snapshot: TimelinePreflightSnapshot,rangeTailId?: string,verified?: Map<string, {hasAudio?: boolean}>): Record<string, unknown>|null{
  const t=snapshot.timeline,assets=verified??new Map(snapshot.assets.map(a=>[a.id,a])),tracks=new Map(t.tracks.map(lane=>[lane.id,lane]));
  if(!isTimelineExportRangeWithinDuration(snapshot,t.durationFrames)||!timelineOutputPreset(t)||!Number.isInteger(t.durationFrames)||t.durationFrames<0||t.durationFrames>18000)return null;
- return {...timelineDeliveryNameFields(snapshot),...timelineExportRangeFields(snapshot),...(Object.hasOwn(snapshot,'delivery')?{delivery:snapshot.delivery}:{}),fps:t.fps,width:t.width,height:t.height,durationFrames:t.durationFrames,trackCount:t.tracks.length,clipCount:t.clips.length,assetCount:assets.size,
-  visualClipCount:t.clips.filter(c=>tracks.get(c.trackId)?.kind==='video'&&!tracks.get(c.trackId)!.hidden).length,
-  audibleClipCount:t.clips.filter(c=>tracks.has(c.trackId)&&!tracks.get(c.trackId)!.muted&&c.muted!==true&&c.gain>0&&assets.get(c.assetId)?.hasAudio===true).length,
+ const clips=rangeTailId===undefined?t.clips:t.clips.filter(clip=>clip.id!==rangeTailId);
+ const durationFrames=rangeTailId===undefined?t.durationFrames:t.durationFrames-1;
+ return {...timelineDeliveryNameFields(snapshot),...timelineExportRangeFields(snapshot),...(Object.hasOwn(snapshot,'delivery')?{delivery:snapshot.delivery}:{}),fps:t.fps,width:t.width,height:t.height,durationFrames,trackCount:t.tracks.length,clipCount:clips.length,assetCount:assets.size,
+  visualClipCount:clips.filter(c=>tracks.get(c.trackId)?.kind==='video'&&!tracks.get(c.trackId)!.hidden).length,
+  audibleClipCount:clips.filter(c=>tracks.has(c.trackId)&&!tracks.get(c.trackId)!.muted&&c.muted!==true&&c.gain>0&&assets.get(c.assetId)?.hasAudio===true).length,
   mutedTrackCount:t.tracks.filter(lane=>lane.muted===true).length,hiddenVideoTrackCount:t.tracks.filter(lane=>lane.kind==='video'&&lane.hidden===true).length};
 }
 function classify(error: unknown): [string,string]{
@@ -78,6 +88,7 @@ function classify(error: unknown): [string,string]{
  if(failure.code==='SUBTITLE_RENDERER_UNVERIFIED')return ['incomplete','PREFLIGHT_INCOMPLETE'];
  if(failure.code==='INSPECTION_BUDGET_EXCEEDED')return ['incomplete','PREFLIGHT_SNAPSHOT_BUDGET'];
  if(failure.code==='MANAGED_SOURCE_LIMIT'||failure.code==='PREFLIGHT_BUDGET')return ['incomplete','PREFLIGHT_BUDGET'];
+ if(failure.code==='PREFLIGHT_BUSY')return ['incomplete','PREFLIGHT_BUSY'];
  if(['MEDIA_TIMEOUT','MEDIA_OUTPUT_LIMIT','MEDIA_SPAWN_FAILED','MEDIA_INVALID_CONFIGURATION','MEDIA_CANCELLED','MEDIA_PROCESS_FAILED'].includes(failure.code as string))return ['incomplete','PREFLIGHT_INCOMPLETE'];
  if(['MEDIA_MISSING','MEDIA_NOT_MEDIA','MEDIA_OUTSIDE_NOT_CONFIRMED'].includes(failure.code as string))return ['blocked','PREFLIGHT_SOURCE_INVALID'];
  if(['MEDIA_CHANGED','MEDIA_CHANGED_DURING_READ'].includes(failure.code as string))return ['blocked','PREFLIGHT_SOURCE_CHANGED'];
@@ -90,23 +101,29 @@ function classify(error: unknown): [string,string]{
  return ['blocked','PREFLIGHT_MEDIA_INVALID'];
 }
 
-/** Explicit read-only check. Nothing is persisted, initialized, derived or
- * scheduled. One attempt per service, no backlog. Actual exports always recheck
+/** Explicit check of a saved timeline. Sampled references may complete their
+ * full hash in place. One attempt per service, no backlog. Actual exports recheck
  * ownership, bytes, streams and renderer rules; a report cannot promise future
  * bytes or full decode success. Owned children are joined before drain/close.
  */
 export function createTimelinePreflightServices(store: PreflightStore,{signal:ownerSignal,probe=probeTimelineSource,limits=EXPORT_PREFLIGHT_LIMITS,beforeEffect:hostBeforeEffect}: PreflightServiceOptions={}){
- const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null}=>{
+ const readSnapshot=(input: PreflightInput): {timeline: TimelineRecord|null;snapshot: TimelinePreflightSnapshot|null;rangeTailId?:string}=>{
   if(isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))){
-   const projection=readFormat5RenderProjection(store as never);
+   const range=object(input.exportRange)?{startFrame:Number(input.exportRange.startFrame),endFrame:Number(input.exportRange.endFrame)}:null;
+   const projection=readFormat5RenderProjection(store as never,range,{assertRenderLimits:true});
    if(!projection)return {timeline:null,snapshot:null};
-   return {timeline:projection.legacy,snapshot:freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input) as TimelinePreflightSnapshot};
+   const snapshot=freezeTimelineSnapshot(projection.legacy,projection.assets,input.exportSettings,input,assertFormat5RenderSnapshotLimits) as TimelinePreflightSnapshot;
+   if(projection.legacy.clips.length)assertFormat5PreflightRecordReadable(snapshot,input);
+   return {timeline:projection.legacy,rangeTailId:projection.rangeTailId,snapshot};
   }
   const read=readTimelinePreflightSnapshot(store,input.projectId,input.exportSettings,input);
   // The colour plan counts images per clip; a transition shows two at once.
   if(read.snapshot)assertTransitionImageBudget(read.snapshot as never);
   return read;
  };
+ const bindingHash = (snapshot: unknown): string =>
+  isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))
+   ? sequenceExportBindingHash(snapshot) : timelineSnapshotHash(snapshot);
  const active=new Set<PreflightAttempt>();let stopped=false,shutdownFailure: unknown;
  async function preflight(input: PreflightInput,{signal:callSignal}: PreflightCallOptions={}): Promise<TimelinePreflightReport>{
   assertProjectStore(store);
@@ -122,7 +139,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   // Format 5 placeholders and pending too-short follow versions block the exact
   // export range before any media hashing or probe work.
-  if(isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)))){
+  const nativeTimeline=isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)));
+  if(nativeTimeline){
    const format5Timeline=readFormat5TimelineRecord(store.db,'project');
    if(format5Timeline){
     report.timelineId=format5Timeline.id;report.timelineRevision=format5Timeline.revision;
@@ -140,27 +158,31 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
        message:messages[blocker.code],clipId:blocker.clipId,...(blocker.shotTitle?{shotTitle:blocker.shotTitle}:{})}));
      return report;
     }
+    if(timelineExportRangeBoundsIssue(input,format5Timeline.durationFrames)){
+     report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;
+    }
+    assertFormat5RenderShapeLimits(format5Timeline,requestedRange);
    }
   }
-  let initial,referencePreparedBytes=0;
+  let initial,referencePreparation: Awaited<ReturnType<typeof prepareTimelineReferenceHashes>>;
   try{if(!hasSampledTimelineReferences(store,input.projectId))initial=readSnapshot(input);}
-  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
+  catch(error){const failure=error as {code?:string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;const [status,code]=classify(error);report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];return report;}
   if(initial?.timeline){report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;}
   const referenceController=new AbortController(),referenceSignal=external?AbortSignal.any([external,referenceController.signal]):referenceController.signal;
   const referenceEntry: PreflightAttempt={controller:referenceController,task:null};active.add(referenceEntry);
   let referenceTimedOut=false;
   const referenceTimer=setTimeout(()=>{referenceTimedOut=true;referenceController.abort();},limits.timeoutMs);
   const referenceFence=():void=>{checkpoint(referenceSignal);beforeEffect?.();};
-  const referenceWork=prepareTimelineReferenceHashes(store,input.projectId,{signal:referenceSignal,beforeEffect:referenceFence,maxBytes:limits.sourceBytes,totalBytes:limits.totalBytes,validateSelection:saved=>{report.timelineId=typeof saved.id==='string'?saved.id:null;report.timelineRevision=typeof saved.revision==='number'?saved.revision:null;if(saved.revision!==input.expectedRevision)throw new AppError('PREFLIGHT_STALE','时间线版本已变化',409);}});
+  const referenceWork=prepareTimelineReferenceHashes(store,input.projectId,{signal:referenceSignal,beforeEffect:referenceFence,maxBytes:limits.sourceBytes,totalBytes:limits.totalBytes,preflight:true,validateSelection:saved=>{report.timelineId=typeof saved.id==='string'?saved.id:null;report.timelineRevision=typeof saved.revision==='number'?saved.revision:null;if(saved.revision!==input.expectedRevision)throw new AppError('PREFLIGHT_STALE','时间线版本已变化',409);}});
   referenceEntry.task=referenceWork.finally(()=>{clearTimeout(referenceTimer);active.delete(referenceEntry);});
   referenceEntry.task.catch(()=>{});
-  try{await awaitProvider(()=>referenceEntry.task!,referenceSignal);referenceFence();referencePreparedBytes=(await referenceWork).preparedBytes;initial=readSnapshot(input);}
+  try{await awaitProvider(()=>referenceEntry.task!,referenceSignal);referenceFence();referencePreparation=await referenceWork;initial=readSnapshot(input);}
   catch(error){
    checkpoint(external);if(stopped)checkpoint(referenceController.signal);if(hostEffectFailure)throw hostEffectFailure;
-   const failure=error as {code?: string};if(failure.code==='NOT_FOUND')throw error;
+   const failure=error as {code?: string};if(failure.code==='NOT_FOUND'||failure.code==='TIMELINE_LIMIT')throw error;
    const [status,code]=referenceTimedOut?['incomplete','PREFLIGHT_TIMEOUT']:classify(error);
    report.status=status;report.issues=[issue(code,status==='incomplete'?'warning':'error')];
-   if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=timelineSnapshotHash(initial.snapshot);report.summary=summary(initial.snapshot);report.checks.totalAssets=initial.snapshot.assets.length;}
+   if(failure.code?.startsWith('MEDIA_')&&initial?.snapshot){report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot,initial.rangeTailId);report.checks.totalAssets=initial.snapshot.assets.length;}
    const unavailable=error as {details?:{assetId?:unknown}};
    const assetId=unavailable.details?.assetId;
    if(typeof assetId==='string'&&initial?.snapshot?.assets.some(asset=>asset.id===assetId))report.issues[0].assetId=assetId;
@@ -168,8 +190,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   }finally{referenceController.abort();}
   if(!initial.timeline){report.issues=[issue('TIMELINE_MISSING')];return report;}
   report.timelineId=initial.timeline.id;report.timelineRevision=initial.timeline.revision;
-  report.snapshotHash=timelineSnapshotHash(initial.snapshot);report.summary=summary(initial.snapshot!);report.checks.totalAssets=initial.snapshot!.assets.length;
-  const rangeIssue=timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
+  report.snapshotHash=bindingHash(initial.snapshot);report.summary=summary(initial.snapshot!,initial.rangeTailId);report.checks.totalAssets=initial.snapshot!.assets.length;
+  const rangeIssue=nativeTimeline?null:timelineExportRangeBoundsIssue(input,initial.timeline.durationFrames);
   if(rangeIssue){report.snapshotHash=null;report.summary=null;}
   if(initial.timeline.revision!==input.expectedRevision){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];return report;}
   if(rangeIssue){report.issues=[issue('EXPORT_RANGE_BOUNDS')];return report;}
@@ -182,8 +204,8 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    if(validateSubtitleSnapshotProfile(validation))report.checks.subtitles={profileId:(validation as TimelinePreflightSnapshot).subtitleProfile!.profileId,fontVerified:false,inkMeasured:false};
    const savedAssets=new Map<string, TimelinePreflightSnapshotAsset>(validation.assets.map((a: TimelinePreflightSnapshotAsset)=>[a.id,a]));
    const trackFn=(timeline: TimelineRecord,id: string)=>timeline.tracks.find(t=>t.id===id)!;
-   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true});
-   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never});
+   validateTimeline(validationTimeline,savedAssets as unknown as ReadonlyMap<string, import('./timeline-inputs.ts').ManagedAssetRecord>,{structureOnly:true,exportRange:validation.exportRange});
+   validateSavedTimeline(JSON.parse(JSON.stringify(validationTimeline)),{track:trackFn,asset:(_projectId: string,id: string)=>savedAssets.get(id)! as never,exportRange:validation.exportRange});
   }
   catch{report.issues=[issue('INVALID_TIMELINE_SNAPSHOT')];return report;}
   const remaining=limits.timeoutMs-(performance.now()-started);
@@ -191,11 +213,11 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   if(active.size){report.status='incomplete';report.issues=[issue('PREFLIGHT_BUSY','warning')];return report;}
   const controller=new AbortController(),signal=external?AbortSignal.any([external,controller.signal]):controller.signal;
   const entry: PreflightAttempt={controller,task:null};active.add(entry);let timedOut=false;
-  const budget={sourceBytes:limits.sourceBytes,totalBytes:limits.totalBytes,bytesHashed:referencePreparedBytes};
+  const budget={sourceBytes:limits.sourceBytes,totalBytes:limits.totalBytes,bytesHashed:referencePreparation.preparedBytes};
   const timer=setTimeout(()=>{timedOut=true;controller.abort();},remaining);
   const preparation=(async()=>{
    if(report.checks.subtitles){await verifySubtitleFontResource({signal,beforeEffect});checkpoint(signal);report.checks.subtitles.fontVerified=true;await inspectSubtitleRenderer({signal,beforeEffect});checkpoint(signal);}
-   const options={signal,budget,beforeEffect,probe:async(file: string,probeOptions: PreflightProbeOptions)=>{beforeEffect?.();const result=await probe(file,{...probeOptions,beforeEffect});beforeEffect?.();return result;},onChecked:()=>{report.checks.checkedAssets++;}};
+   const options={signal,budget,preparedSources:referencePreparation.preparedSources,beforeEffect,probe:async(file: string,probeOptions: PreflightProbeOptions)=>{beforeEffect?.();const result=await probe(file,{...probeOptions,beforeEffect});beforeEffect?.();return result;},onChecked:()=>{report.checks.checkedAssets++;}};
    return prepareTimelineInputs(initial.snapshot as never,{root:store.root,projectId:input.projectId,readAsset:(id: string)=>{beforeEffect?.();return readOwnedTimelineAsset(store.db,input.projectId,id) as unknown as import('./timeline-inputs.ts').ManagedAssetRecord|null;},
     ...options,readLut:createTimelineColourLutReader(store.db,input.projectId) as never});
   })();
@@ -210,7 +232,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
   const work=(async()=>{
    try{
     const verified=await awaitProvider(()=>preparation,signal);
-    checkpoint(signal);beforeEffect?.();report.status='ready';report.summary=summary(initial.snapshot!,verified as Map<string,{hasAudio?: boolean}>);
+    checkpoint(signal);beforeEffect?.();report.status='ready';report.summary=summary(initial.snapshot!,initial.rangeTailId,verified as Map<string,{hasAudio?: boolean}>);
    }catch(rawError){
     const error=rawError as {terminationUnconfirmed?: boolean;code?: string;timelineAssetId?: string};
     if(error.terminationUnconfirmed){shutdownFailure=rawError;throw rawError;}
@@ -231,7 +253,7 @@ export function createTimelinePreflightServices(store: PreflightStore,{signal:ow
    let current;
    try{beforeEffect?.();current=readSnapshot(input);}
    catch{if(hostEffectFailure)throw hostEffectFailure;current=null;}
-   if(!current?.snapshot||timelineSnapshotHash(current.snapshot)!==report.snapshotHash){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];}
+   if(!current?.snapshot||bindingHash(current.snapshot)!==report.snapshotHash){report.status='stale';report.issues=[issue('PREFLIGHT_STALE')];}
    return report;
   })();
   return work;

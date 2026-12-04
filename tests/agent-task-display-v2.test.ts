@@ -235,6 +235,16 @@ test('approval target names remain project-local and metadata lookup is read-onl
     const read=agentTaskDisplayTargetReader(store,projectId),changes=store.db.prepare('SELECT total_changes() AS n').get()?.n,foreignChanges=foreignStore.db.prepare('SELECT total_changes() AS n').get()?.n,foreignRows=foreignStore.db.prepare('SELECT * FROM shots ORDER BY id').all();
     assert.equal(read({kind:'shot',id})?.title,'Current scene');assert.equal(read({kind:'shot',id:foreignId}),undefined);assert.equal(read({kind:'project',id:foreignProject}),undefined);assert.equal(read({kind:'constructor',id}),undefined);assert.equal(read({kind:'shot',id:'/private/path'}),undefined);
     const foreign=projectAgentTaskStepDisplay(step('mioon_shot_update',{shotId:foreignId,patch:{duration:3}},{kind:'shot',id:foreignId}),read);assert.equal(foreign?.targets[0]?.name,undefined);assert.doesNotMatch(JSON.stringify(foreign),/PRIVATE_FOREIGN_TARGET/u);assert.equal(store.db.prepare('SELECT total_changes() AS n').get()?.n,changes);assert.equal(foreignStore.db.prepare('SELECT total_changes() AS n').get()?.n,foreignChanges);assert.deepEqual(foreignStore.db.prepare('SELECT * FROM shots ORDER BY id').all(),foreignRows);
+
+    const exportId=randomUUID(),exported={id:exportId,projectId,status:'queued',snapshot:[]};
+    const exportRow=store.db.prepare('SELECT data FROM exports WHERE id=?');
+    const insert=store.db.prepare('INSERT INTO exports(id,projectId,data) VALUES(?,?,?)');
+    insert.run(exportId,projectId,JSON.stringify(exported));
+    assert.deepEqual(read({kind:'export',id:exportId}),exported);
+    const wrongOwner=JSON.stringify({...exported,projectId:foreignProject});
+    store.db.prepare('UPDATE exports SET data=? WHERE id=?').run(wrongOwner,exportId);
+    assert.equal(read({kind:'export',id:exportId}),undefined);
+    assert.equal(exportRow.get(exportId)?.data,wrongOwner);
   }finally{store.close();foreignStore.close();rmSync(root,{recursive:true,force:true});}
 });
 test('pending tools use exact retained arguments, one-sided global creation parameters and revision-checked generation metadata',()=>{

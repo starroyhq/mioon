@@ -1,4 +1,6 @@
 import {assertTimelineSpeedRenderable, isTimelineSpeedRenderError} from '../../contracts/src/timeline-speed-render.ts';
+import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
 import {hasSampledTimelineReferences, prepareTimelineReferenceHashes} from './timeline-reference-prepare.ts';
 import {mediaLocatorFields, validAssetLocator} from './asset-reference-record.ts';
 import type {MediaLocator} from './asset-reference-record.ts';
@@ -343,6 +345,10 @@ export function createTimelineClipLoudnessServices(store: TimelineClipLoudnessSt
       let response: TimelineClipLoudnessResponse;
       try {
         const result = await observe(joined, signal); fence();
+        // The operation budget includes lazy preparation. The report proves
+        // only the two full verification passes around the measurement.
+        const verificationBytes = preparedBytes > 0 && isSequenceProjectFormat(timelineStorageFormat(store.db, timelineStorageSchema(store.db)))
+          ? bytesHashed - preparedBytes : bytesHashed;
         const clip = initial.signal.clip, source = initial.sources[0]!;
         response = {...(volumeEnvelopeProcessingProfile([clip]) ? {volumeEnvelopeProcessingProfile: volumeEnvelopeProcessingProfile([clip])} : {}), ...input, status: 'ready', checkedAt: new Date().toISOString(), applyAllowed: false,
           processingProfile: TIMELINE_CLIP_LOUDNESS_PROFILE, stage: 'isolated_clip_post_gain_fades_pre_mix',
@@ -351,7 +357,7 @@ export function createTimelineClipLoudnessServices(store: TimelineClipLoudnessSt
             durationFrames: clip.durationFrames, sourceInFrame: clip.sourceInFrame, gain: clip.gain,
             fadeInFrames: clip.fadeInFrames ?? 0, fadeOutFrames: clip.fadeOutFrames ?? 0,
             trackMuted: false, measurementStartFrame: 0, measurementEndFrame: clip.durationFrames},
-          ...result, checks: {bytesHashed, pcmBytes, decodeWorkFrames: initial.plan.decodeWorkFrames,
+          ...result, checks: {bytesHashed: verificationBytes, pcmBytes, decodeWorkFrames: initial.plan.decodeWorkFrames,
             segmentCount: 1, passes: 1, audioFullyDecoded: true}};
         if (!isTimelineClipLoudnessResponse(response, input)) throw fault('TIMELINE_CLIP_LOUDNESS_INVALID_PCM');
         fence();

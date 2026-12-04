@@ -14,7 +14,7 @@ import {projectMediaPath} from '../packages/contracts/src/project-file.ts';
 const code = transformSync(readFileSync(new URL('../apps/web/src/ExportPreview.tsx', import.meta.url), 'utf8'), { loader: 'tsx', format: 'cjs' }).code;
 const mediaGateCode = transformSync(readFileSync(new URL('../apps/web/src/project-media-read-gate.tsx', import.meta.url), 'utf8'), {loader: 'tsx', format: 'cjs'}).code;
 function harness(locale = 'en') {
-  const hooks:HookSlot[] = [], pending:(()=>void)[] = [], events = new Map(); let cursor = 0, tree:PreviewTree, ownerCalls = 0, registered: (() => unknown)|null,workflowStep=1,formal:{record:FormalRecord;enabled:boolean;projectId?:string|null}={record:null,enabled:false};
+  const hooks:HookSlot[] = [], pending:(()=>void)[] = [], events = new Map(); let cursor = 0, tree:PreviewTree, ownerCalls = 0, registered: (() => unknown)|null,workflowStep=1,formal:{record:FormalRecord;enabled:boolean;awaitingRecovery:boolean;projectId?:string|null}={record:null,enabled:false,awaitingRecovery:false};
   const document = { visibilityState: 'visible', addEventListener: (key: unknown, value: unknown) => events.set(key, value), removeEventListener: (key: unknown) => events.delete(key) };
   const window = { addEventListener: (key: unknown, value: unknown) => events.set(key, value), removeEventListener: (key: unknown) => events.delete(key) };
   const effect = (fn:()=>void|(()=>void), deps: unknown[]) => {
@@ -56,7 +56,7 @@ function harness(locale = 'en') {
     while (pending.length) pending.shift()!();
     return video;
   }
-  return { render, props,setWorkflow(step:number,record:FormalRecord=null,enabled=false,projectId:string|null=null){workflowStep=step;formal={record,enabled,projectId};}, find:(predicate:(node:PreviewNode)=>boolean) => find(tree, predicate), ownerCalls: () => ownerCalls, element: () => element, document, events, pause: () => registered?.(), unmount: () => { hooks.forEach(hook => hook.cleanup?.()); hooks[0].current = null; } };
+  return { render, props,setWorkflow(step:number,record:FormalRecord=null,enabled=false,projectId:string|null=null,awaitingRecovery=false){workflowStep=step;formal={record,enabled,projectId,awaitingRecovery};}, find:(predicate:(node:PreviewNode)=>boolean) => find(tree, predicate), ownerCalls: () => ownerCalls, element: () => element, document, events, pause: () => registered?.(), unmount: () => { hooks.forEach(hook => hook.cleanup?.()); hooks[0].current = null; } };
 }
 test('actual TSX guards both play events and reciprocal pause without autoplay', () => {
   const h = harness(), video = h.render(), element = h.element();
@@ -94,6 +94,32 @@ test('step-specific preview never labels a sample as a running or completed form
  const formalProject='f0000000-0000-4000-8000-000000000001',formalAsset='f0000000-0000-4000-8000-000000000002';
  h.setWorkflow(5,{id:'formal',status:'succeeded',url:'/media/formal-immutable-output',assetId:formalAsset},true,formalProject);let video=h.render();assert.equal(video!.props.src,`/api/projects/${formalProject}/media/${formalAsset}`);assert.equal(video!.props.controls,undefined);assert.equal(video!.props.autoPlay,undefined);
  h.setWorkflow(5,{id:'formal',status:'succeeded',url:'/media/formal-immutable-output',assetId:formalAsset},false,formalProject);assert.equal(h.render(),null,'held output cannot borrow the sample URL');h.unmount();
+});
+
+test('unconfirmed export preview displays only the shared recovery status until a receipt is found', () => {
+  const h = harness('zh-Hans');
+  const title = () => h.find(node => node.type === 'h3')?.children;
+  h.setWorkflow(3);
+  assert.ok(h.render(), 'review can show the existing sample while prepare is in flight');
+  assert.deepEqual(title(), ['样片预览']);
+
+  h.setWorkflow(4, null, false, null, true);
+  assert.equal(h.render(), null, 'recovery cannot borrow the existing sample');
+  assert.deepEqual(title(), ['导出结果待确认']);
+  assert.equal(h.find(node => node.type === 'section')?.props['aria-label'], '导出结果待确认');
+  assert.equal(h.find(node => node.type === 'p' || node.type === 'output' ||
+    node.props?.['data-testid'] === 'export-preview-play' ||
+    node.type === 'input' && node.props.type === 'range'), null);
+
+  h.setWorkflow(4);
+  h.render();
+  assert.deepEqual(title(), ['样片预览'], 'cleared recovery must not claim encoding while the step resets');
+
+  h.setWorkflow(4, {id: 'checked-receipt', status: 'running'});
+  h.render();
+  assert.deepEqual(title(), ['编码预览']);
+  assert.deepEqual(h.find(node => node.type === 'p')?.children, ['正在编码']);
+  h.unmount();
 });
 test('custom player controls play and seek only their exact visible media owner',async()=>{
  const h=harness();let video=h.render(),element=h.element();video!.props.onLoadedMetadata({currentTarget:element});h.render();

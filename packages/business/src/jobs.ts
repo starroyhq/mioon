@@ -1,8 +1,12 @@
 import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-render.ts';
-import {exportAssetName, generatedVideoAssetName} from './output-asset-names.ts';
+import {translate} from '../../i18n/src/index.ts';
+import {isSequenceProjectFormat} from './project-file/schema/databases.ts';
+import {timelineStorageFormat, timelineStorageSchema} from './project-file/timeline-storage.ts';
+import {exportAssetName, generatedVideoAssetName, outputLocaleFor} from './output-asset-names.ts';
 import {CLIP_AUDIO_EXPORT_MODE, isClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
 import type {ClipAudioExportRecord} from '../../contracts/src/clip-audio-export.ts';
 import {runClipAudioExport} from './clip-audio-export.ts';
+import {FCPXML_EXPORT_TASK_SQL, isFcpExportTaskRecord} from './fcpxml-export-task.ts';
 import {isBackgroundTaskIndexUncertain} from './background-task-events.ts';
 import type {BackgroundTaskRef} from './background-task-events.ts';
 import {AppError} from '../../contracts/src/app-error.ts';
@@ -18,6 +22,7 @@ import {timelineRenderDeliveryFields,hasTimelineDeliveryIdentity,TIMELINE_DELIVE
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {isTimelineExportSnapshot} from '@mioon/contracts';
 import {isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 import {lstatSync} from 'node:fs';
 import {createHash,randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
@@ -44,8 +49,8 @@ import {isSeedance25Binding} from '../../contracts/src/seedance-video.ts';
 import {markGenerationPreflightFailure,isGenerationPreflightFailure,currentGenerationClaim,readGenerationLinkedJob} from './generation-inputs.ts';
 import {adoptFormat5GeneratedVersionInside} from './format5-sequence-sync.ts';
 import {assertMediaTerminated,awaitProvider,boundedShutdown,checkpoint} from './operation-lifecycle.ts';
-import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs} from './project-output-publication.ts';
-import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,sealOutputArtifactStage} from './output-artifact-storage.ts';
+import {publishProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isExportInstallUnresolved,reconcileInterruptedExportPublication,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
+import {createOutputArtifactStage,readOutputArtifact,writeOutputArtifact,outputArtifactStage,outputArtifactDigest,restoredArtifactAudioCheck,assertOutputArtifactStage,discardCompletedExportArtifact,sealOutputArtifactStage,generationArtifactBinding,LOCAL_GENERATION_RECOVERY_PHASE} from './output-artifact-storage.ts';
 import type {OutputArtifact} from '../../contracts/src/output-artifact.ts';
 import {exportOutputArtifactIdentity} from '../../contracts/src/output-artifact.ts';
 import type {ProjectOutputOwner} from '../../contracts/src/project-output-publication.ts';
@@ -119,12 +124,12 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
  const exportUuid=(value: string): boolean=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(value);
  const exportRowBytes=4*1024*1024,identity=(column: string): string=>`CASE WHEN typeof(${column})='text' AND length(CAST(${column} AS BLOB))=36 THEN ${column} END AS ${column}`;
  const exportColumns=`${identity('id')},${identity('projectId')},
-  CASE WHEN typeof(data)='text' THEN CASE WHEN json_valid(data) THEN CASE WHEN json_type(data)='object' THEN
+  CASE WHEN ${FCPXML_EXPORT_TASK_SQL} THEN NULL WHEN typeof(data)='text' THEN CASE WHEN json_valid(data) THEN CASE WHEN json_type(data)='object' THEN
    CASE WHEN (SELECT count(*) FROM json_each(exports.data) WHERE key='mode')<=1 THEN
     CASE WHEN json_type(data,'$.mode')='text' AND length(CAST(json_extract(data,'$.mode') AS BLOB))=8 AND json_extract(data,'$.mode')='timeline'
      THEN CASE WHEN length(CAST(data AS BLOB)) BETWEEN 1 AND ${exportRowBytes} THEN data END
      ELSE ${'data'} END
-   END END END END AS data`;
+   END END END END AS data, ${FCPXML_EXPORT_TASK_SQL} AS fcpxml`;
  let invalidExportReported=false;
  const invalidExport=(): null=>{if(!invalidExportReported){invalidExportReported=true;console.error('Skipped invalid local export record.');}return null;};
  function decodeExport(row: Record<string, unknown>|null|undefined): ExportRecord|null {
@@ -132,14 +137,19 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   if(typeof row.data!=='string')return invalidExport();
   let record: unknown;try{record=JSON.parse(row.data);}catch{return invalidExport();}
   if(!isRecord(record)||!exportUuid(String(row.id))||!exportUuid(String(row.projectId))||!exportUuid(String(record.id))||!exportUuid(String(record.projectId)))return invalidExport();
+  if(isFcpExportTaskRecord(record))return null;
   const value=record as ExportRecord;
   if(value.id!==row.id||value.projectId!==row.projectId)return invalidExport();
   if(value.mode==='timeline'&&property(property(value.snapshot,'timeline'),'projectId')!==row.projectId)return invalidExport();
+  if(retainedFormat5RenderLimit(store.db,record,{id:row.id,projectId:row.projectId}))return null;
   try{assertFloatTimelineExportRead(store.db,record,{isTimelineRenderRecord:(value,input)=>isTimelineRenderRecordFor(store.db,value,input),readOwnedAsset:(projectId: string,assetId: string)=>readOwnedTimelineAsset(store.db,projectId,assetId)});}catch(error){if(!invalidTimeline(error))throw error;return invalidExport();}
   return value;
  }
  const workerExport=(id: string,observe=true): ExportRecord|null=>{
-  const value=decodeExport(store.db.prepare(`SELECT ${exportColumns} FROM exports WHERE id=?`).get(id) as Record<string,unknown>|undefined);
+  const row=store.db.prepare(`SELECT ${exportColumns} FROM exports WHERE id=?`).get(id);
+  // FCPXML owns its worker, interruption records and publication fences.
+  if(row?.fcpxml===1)return null;
+  const value=decodeExport(row);
   if(!value&&observe)observeInvalid('export',id);return value;
  };
  // Custom delivery adds an awaited capability step. Preserve the complete
@@ -262,6 +272,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   let j=recordValue(get('jobs',original.id)) as JobRecord|null;
   if(!j)return;
   let provider:ReturnType<NonNullable<OrdinaryServices['resolveGenerationResultProvider']>>;
+  let hasSealedArtifact=false;
   const context: Record<string, unknown>={requestId:j.requestId,jobId:j.id,providerRegion:property(j.snapshot,'capabilities')&&property(property(j.snapshot,'capabilities'),'region'),providerAcceptedAt:j.providerAcceptedAt,signal};
   let acceptedProviderId: string|null=null,guardJob=j,postPermitted=false,blockedGate=false;
   const submissionCount=numberValue(j.submissionCount)??0;
@@ -269,6 +280,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const retry=credentialRetries.get(j.id);
   const attemptStorageEpoch=storageEpoch;
   const waitingOnStorage=j.phase==='connection_retrying'&&property(property(j.error,'diagnostic'),'cause')==='VIDEO_SETTINGS_STORAGE_UNAVAILABLE';
+  const localRecovery=j.status==='downloading'&&j.phase===LOCAL_GENERATION_RECOVERY_PHASE;
   if(nextPollAt&&Date.now()<nextPollAt){
    if(!waitingOnStorage||(retry?.storageEpoch??0)>=attemptStorageEpoch)return;
    const woken=saveGenerationGuarded(j,{nextPollAt:0});
@@ -276,7 +288,9 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    j=woken as JobRecord;guardJob=j;
   }
   try {
-   const localOwner=registeredProjectStore(root),localComplete=j.status==='downloading'&&localOwner?readOutputArtifact(localOwner,{kind:'generation',id:j.id,requestId:j.requestId,inputHash:j.requestHash},'generation',outputArtifactDigest(JSON.stringify([j.projectId,j.id,j.requestId,j.requestHash,j.providerId,j.providerJobId,j.model,j.snapshot]))):null;
+   const localOwner=registeredProjectStore(root),binding=generationArtifactBinding(j);
+   const localComplete=j.status==='downloading'&&localOwner?readOutputArtifact(localOwner,binding.owner,'generation',binding.sourceIdentity):null;
+   if(localRecovery&&!localComplete)throw new AppError('INVALID_OUTPUT_ARTIFACT','原任务的本地生成结果已缺失或改变',409);
    const originalProvider=(job:JobRecord)=>services.resolveGenerationProvider?services.resolveGenerationProvider(job):providers.get(job.providerId);
    if(j.status==='queued') {
     assertAgentTaskJobEffect(store.db,'job',j.id);
@@ -363,7 +377,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     else services.saveJob(j as JobRecord,{nextPollAt:Date.now()+5000});
     return;
    }
-   provider=localComplete?providers.get(j.providerId):j.providerJobId&&services.resolveGenerationResultProvider
+   provider=localRecovery?undefined:localComplete?providers.get(j.providerId):j.providerJobId&&services.resolveGenerationResultProvider
     ?services.resolveGenerationResultProvider(j,signal):originalProvider(j);
    if(!provider&&!localComplete)throw Object.assign(Error('Provider is unavailable'),{code:'PROVIDER_NOT_FOUND'});
    if(j.status==='running') {
@@ -378,11 +392,18 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    }
    if(j.status==='downloading') {
     checkpoint(signal);
-    const projectOwner=registeredProjectStore(root),owner:ProjectOutputOwner={kind:'generation',id:j.id,requestId:j.requestId,inputHash:j.requestHash},sourceIdentity=outputArtifactDigest(JSON.stringify([j.projectId,j.id,j.requestId,j.requestHash,j.providerId,j.providerJobId,j.model,j.snapshot]));
+    const projectOwner=registeredProjectStore(root),{owner,sourceIdentity}=generationArtifactBinding(j);
     // Local completion retains an already accepted result; dispatch authorization
     // remains at the queued/POST fences and selection has its own target gate.
-    const checkOutput=():void=>{checkpoint(signal);const latest=recordValue(get('jobs',j!.id));if(!latest||latest.status!=='downloading'||outputArtifactDigest(JSON.stringify([latest.projectId,latest.id,latest.requestId,latest.requestHash,latest.providerId,latest.providerJobId,latest.model,latest.snapshot]))!==sourceIdentity)throw Object.assign(Error('Generation output owner changed'),{code:'GENERATION_STATE_CHANGED'});if(projectOwner&&artifact&&lstatSync(outputArtifactStage(projectOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(projectOwner,artifact);};
-    let artifact=projectOwner?readOutputArtifact(projectOwner,owner,'generation',sourceIdentity):null;
+    const checkOutput=():void=>{
+     checkpoint(signal);
+     const latest=recordValue(get('jobs',j!.id)) as JobRecord|null;
+     if(!latest||latest.status!=='downloading'||localRecovery&&latest.phase!==LOCAL_GENERATION_RECOVERY_PHASE||
+      generationArtifactBinding(latest).sourceIdentity!==sourceIdentity)throw Object.assign(Error('Generation output owner changed'),{code:'GENERATION_STATE_CHANGED'});
+     if(projectOwner&&artifact&&lstatSync(outputArtifactStage(projectOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(projectOwner,artifact);
+    };
+    let artifact=localRecovery?localComplete:projectOwner?readOutputArtifact(projectOwner,owner,'generation',sourceIdentity):null;
+    hasSealedArtifact=artifact!==null;
     const relativePath=`media/result-${j.id}.mp4`,file=path.join(root,relativePath),part=projectOwner?(artifact?outputArtifactStage(projectOwner,artifact):createOutputArtifactStage(projectOwner,owner,'generation')):file+'.part.mp4';
     let info;
     if(artifact)info=artifact.info;
@@ -440,28 +461,34 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
      j=recorded as JobRecord;
     }
     if(projectOwner&&!artifact)artifact=writeOutputArtifact(projectOwner,{owner,kind:'generation',sourceIdentity,stageFile:part,info},checkOutput);
-    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput}):null;
+    hasSealedArtifact=artifact!==null;
+    const published=projectOwner&&artifact?await publishProjectOutput(projectOwner,{owner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'generated',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes},{signal,beforeEffect:checkOutput,retryGenerationNames:localRecovery}):null;
     const publishedReference=published?(({relativePath:_path,...locator})=>locator)(published):null;
     const commit = () => tx(()=>{if(projectOwner){checkOutput();if(published)assertPublishedProjectOutput(projectOwner,published.publication);}const previous=list('versions',j!.projectId).map(value=>recordValue(value)).find(v=>v?.jobId===j!.id);if(previous){if(artifact&&(previous.id!==artifact.versionId||previous.assetId!==artifact.assetId||previous.sha256!==artifact.info.sha256))throw Object.assign(Error('Generation result conflicts with completed artifact'),{code:'INVALID_OUTPUT_ARTIFACT'});services.saveJob(j!,{status:'succeeded',phase:'complete',versionId:previous.id,progress:100,error:null});return;}
      const asset={id:artifact?.assetId??randomUUID(),projectId:j!.projectId,name:generatedVideoAssetName(store.db,j!,String(property(j!.snapshot,'title'))),mimeType:'video/mp4',...info,...(publishedReference?{...publishedReference,producer:{kind:'generation',id:j!.id}}:{relativePath}),url:null as string|null,provenance:j!.providerId==='mock'?'synthetic-mock':'generated',createdAt:now()};asset.url=`/media/${asset.id}`;put('assets',asset);
      const version={id:artifact?.versionId??randomUUID(),projectId:j!.projectId,shotId:j!.shotId,jobId:j!.id,number:list('versions',j!.projectId).filter(value=>property(value,'shotId')===j!.shotId).length+1,providerId:j!.providerId,model:j!.model,isMock:j!.providerId==='mock',snapshot:j!.snapshot,assetId:asset.id,url:asset.url,sha256:info.sha256,createdAt:now()};put('versions',version);
-     const format5=projectOwner!==null&&projectOwner!==undefined&&Number(projectOwner.db.prepare('PRAGMA project.user_version').get()?.user_version)===5;
-     // Format-5 adoption is a background mutation of the generated shot. It
+     const sequenceTimeline=projectOwner&&isSequenceProjectFormat(Number(projectOwner.db.prepare('PRAGMA project.user_version').get()?.user_version));
+     // Native timeline adoption is a background mutation of the generated shot. It
      // uses the same Mio target gate as the version selection below (one call
      // records the skipped/conflict event); user-owned jobs have no binding and
      // pass. A denied check leaves the placeholder and version untouched.
-     const targetAllowed=!format5||allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId});
-     const adopted=format5&&projectOwner&&targetAllowed?adoptFormat5GeneratedVersionInside(projectOwner,j!,version):false;
-     // Format-5 edit-created shots adopt only while their placeholder and the
-     // frozen shot revision still match. A late result records the version but
-     // never rewrites a moved-on shot.
-     const shot=recordValue(get('shots',j!.shotId));if(shot&&!shot.selectedVersionId&&typeof shot.revision==='number'&&!isCanvasArchived(store.db,'shots',j!.shotId)&&(format5?targetAllowed:allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId})))put('shots',{...shot,selectedVersionId:version.id,revision:shot.revision+1,updatedAt:now()});services.saveJob(j!,{status:'succeeded',phase:'complete',progress:100,versionId:version.id,error:null});
+     const targetAllowed=!sequenceTimeline||allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId});
+     if(sequenceTimeline&&projectOwner&&targetAllowed)adoptFormat5GeneratedVersionInside(projectOwner,j!,version);
+     // Adoption resolves the first usable placeholder. A later result records
+     // its version without overwriting the selected shot or timeline source.
+     const shot=recordValue(get('shots',j!.shotId));if(shot&&!shot.selectedVersionId&&typeof shot.revision==='number'&&!isCanvasArchived(store.db,'shots',j!.shotId)&&(sequenceTimeline?targetAllowed:allowAgentTaskJobTargetMutation(store.db,'job',j!.id,{kind:'shot',id:j!.shotId})))put('shots',{...shot,selectedVersionId:version.id,revision:shot.revision+1,updatedAt:now()});services.saveJob(j!,{status:'succeeded',phase:'complete',progress:100,versionId:version.id,error:null});
     });
     if (projectOwner && published) {
-      await registerVerifiedProjectOutputs(projectOwner, {signal, beforeEffect: checkOutput}, () => {
-        commit();
-        return markProjectOutputRegistered(projectOwner, published.publication, {signal});
-      });
+      try {
+        await registerVerifiedProjectOutputs(projectOwner, {signal, beforeEffect: checkOutput}, () => {
+          commit();
+          return markProjectOutputRegistered(projectOwner, published.publication, {signal});
+        });
+      } catch (error) {
+        try {await discardUnregisteredFatOutput(projectOwner, published.publication);}
+        catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
+        throw error;
+      }
     } else commit();
     credentialRetries.delete(j.id);
    }
@@ -529,6 +556,10 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     // restart resumes that task; it never creates a replacement generation.
     if(property(error,'terminationUnconfirmed'))persistMediaPause('jobs',j.id,'');
     return;
+   } else if(latest?.status==='downloading'&&(isUnrecoverableProjectOutput(error)||
+      (hasSealedArtifact||localRecovery&&latest.phase===LOCAL_GENERATION_RECOVERY_PHASE)&&errorCode==='INVALID_OUTPUT_ARTIFACT')) {
+    const failure=isUnrecoverableProjectOutput(error)?error:new AppError('INVALID_MEDIA','无法核对原任务的完整暂存文件。已有文件已保留，此任务无法恢复。',409);
+    saveGenerationGuarded(latest,{status:'failed',phase:'output_publication_failed',error:{...safeError(failure),retryable:false},nextPollAt:0});
    } else if(j.providerId==='mock'&&j.status==='downloading'&&errorCode==='MOCK_RENDERER_UNSUPPORTED')services.saveJob(latest as JobRecord,{status:'failed',phase:'provider_failed',error:{...safeError(error),retryable:false},nextPollAt:0});
    else if(['running','downloading','submission_unknown'].includes(j.status))services.saveJob(latest as JobRecord,{...rejectionPatch,error:safeError(error,j.status==='downloading'?'DOWNLOAD_FAILED':'POLL_ERROR'),nextPollAt:Date.now()+1000});
    else saveGenerationGuarded(guardJob,{status:'failed',error:safeError(error)});
@@ -557,11 +588,59 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   const readLut=colourExport?createTimelineColourLutReader(store.db,e.projectId):undefined;
   const agentBound=!!agentTaskJobBinding(store.db,'export',e.id);
   const fencedAttempt=floatExport||hasSelectedTimelineExportRange(e.snapshot)||colourExport,effectError=timelineExportRangeEffectError;
-  let preparedAssets: Map<string, unknown>|undefined,linkedOutput=false,publicationAccepted=false,
+  let preparedAssets: Map<string, unknown>|undefined,linkedOutput=false,publicationAccepted=false,discardCompleted=false,
    outputIdentity: {dev: number; ino: number; isFile(): boolean; nlink: number}|undefined,outputHandle: Awaited<ReturnType<typeof open>>|undefined,claimLive=true,validateSources: (()=>void)|undefined,
    floatMeasurement: ReturnType<typeof ownedFloatTimelineMeasurement>|undefined,terminationUnconfirmed=false,renderStarted=false,blockedGate=false;
   const beforeStart=():void=>{if(agentBound&&!renderStarted){try{assertAgentTaskJobEffect(store.db,'export',e.id);}catch(error){if(isAgentTaskEffectBlocked(error))blockedGate=true;throw error;}renderStarted=true;}};
-  const beforeEffect=(): void=>{if(agentBound&&!renderStarted){try{assertAgentTaskJobEffect(store.db,'export',e.id);}catch(error){if(isAgentTaskEffectBlocked(error))blockedGate=true;throw error;}}const latest=currentOwnedExport(e);if(!claimLive||stopped||signal.aborted||latest?.status!=='running'||writerOwner&&outputArtifactDigest(exportOutputArtifactIdentity(latest))!==outputOwner.inputHash)throw effectError();if(outputIdentity){let actual;try{actual=lstatSync(linkedOutput?file:part);}catch{throw effectError();}if(!actual.isFile()||actual.dev!==outputIdentity.dev||actual.ino!==outputIdentity.ino)throw effectError();}if(writerOwner&&artifact&&lstatSync(outputArtifactStage(writerOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(writerOwner,artifact);validateSources?.();};
+  const checkRunning=(): void=>{
+   if(agentBound&&!renderStarted){
+    try{assertAgentTaskJobEffect(store.db,'export',e.id);}
+    catch(error){if(isAgentTaskEffectBlocked(error))blockedGate=true;throw error;}
+   }
+   if(!claimLive||stopped||signal.aborted)throw effectError();
+  };
+  const checkOutputIdentity=(): void=>{
+   if(outputIdentity){
+    let actual;
+    try{actual=lstatSync(linkedOutput?file:part);}catch{throw effectError();}
+    if(!actual.isFile()||actual.dev!==outputIdentity.dev||actual.ino!==outputIdentity.ino)throw effectError();
+   }
+   if(writerOwner&&artifact&&lstatSync(outputArtifactStage(writerOwner,artifact),{throwIfNoEntry:false}))assertOutputArtifactStage(writerOwner,artifact);
+  };
+  const beforeEffect=(): void=>{
+   checkRunning();
+   const latest=currentOwnedExport(e);
+   if(latest?.status!=='running'||writerOwner&&outputArtifactDigest(exportOutputArtifactIdentity(latest))!==outputOwner.inputHash)throw effectError();
+   checkOutputIdentity();
+   validateSources?.();
+  };
+  // These schemas remain attached for the lifetime of this exact store.
+  // total_changes covers local row writes; data_version covers other
+  // connections. Schema versions also cover DDL on the worker connection.
+  // Neither an in-transaction read nor a changing generation can seed the memo.
+  const finalOutputFence=()=>{
+   const changeCount=store.db.prepare('SELECT total_changes() AS n');
+   changeCount.setReadBigInts(true);
+   const schemas=['main','project','cache'];
+   const dataVersions=schemas.map(schema=>store.db.prepare('PRAGMA '+schema+'.data_version'));
+   const schemaVersions=[...schemas,'temp'].map(schema=>store.db.prepare('PRAGMA '+schema+'.schema_version'));
+   const generation=()=>[changeCount.get()!.n,
+    ...dataVersions.map(statement=>statement.get()!.data_version),
+    ...schemaVersions.map(statement=>statement.get()!.schema_version)].join('/');
+   let validated: string | undefined;
+   const full=(): void=>{
+    validated=undefined;
+    const start=store.db.isTransaction?undefined:generation();
+    beforeEffect();
+    if(start!==undefined&&!store.db.isTransaction&&generation()===start)validated=start;
+   };
+   const chunk=(): void=>{
+    checkRunning();
+    if(validated===undefined||store.db.isTransaction||generation()!==validated)full();
+    else checkOutputIdentity();
+   };
+   return {beforeEffect:full,beforeChunk:chunk};
+  };
   const checkCustomSources=(): void=>{if(customExport(e))validatePreparedTimelineSources(store.db,e.projectId,e.snapshot as never,preparedAssets as never,{root});};
   try {
    beforeEffect?.();
@@ -570,6 +649,7 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    // Every cancellable export owns its staging inode, including legacy
    // delivery without an opt-in profile. A late cancel may land after link.
    if(writerOwner){artifact=readOutputArtifact(writerOwner,outputOwner,'export',outputOwner.inputHash);part=artifact?outputArtifactStage(writerOwner,artifact):createOutputArtifactStage(writerOwner,outputOwner,'export');artifactComplete=Boolean(artifact);resumedArtifact=Boolean(artifact);}
+   if(writerOwner&&artifact)await reconcileInterruptedExportPublication(writerOwner,outputOwner,artifact.assetId,{signal});
    if(!artifact){
    outputHandle=await open(part,'wx',writerOwner?0o600:0o666);outputIdentity=await outputHandle.stat();beforeEffect?.();
    if(e.mode==='timeline') {
@@ -617,7 +697,13 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
    }
    exportStage(store,e.id,'finalizing');
    }
-   const info=artifact?.info??await fileInfo(part,{signal,beforeEffect});checkpoint(signal);
+   // Rendering is finished. The remaining streams only read the stage or
+   // destination. Full checks still run at the boundaries of each byte pass,
+   // before publishing receipts and during the registration transaction.
+   const outputFence=writerOwner?finalOutputFence():undefined;
+   outputFence?.beforeEffect();
+   const info=artifact?.info??await fileInfo(part,{signal,beforeEffect:outputFence?.beforeChunk??beforeEffect});checkpoint(signal);
+   outputFence?.beforeEffect();
    // Recheck the preserved relational owner immediately before publication.
    if(currentOwnedExport(e)?.status!=='running')return;
    if(artifact){
@@ -645,16 +731,19 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
     const audioCheck=floatExport?restoredArtifactAudioCheck(artifact,e):undefined;
     const displayName=e.mode==='timeline'&&e.purpose!=='export'?undefined
      :stringValue(property(e.snapshot,'deliveryName'))??stringValue(property(get('projects',e.projectId),'name'))??'';
-    const published=await publishProjectOutput(writerOwner,{owner:outputOwner,assetId:artifact.assetId,publicationId:artifact.publicationId,targetKind:'exports',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes,...(displayName===undefined?{}:{displayName})},{signal,beforeEffect});checkpoint(signal);beforeEffect();
-    const {relativePath:_publishedPath,...locator}=published;
-    await registerVerifiedProjectOutputs(writerOwner, {signal, beforeEffect}, () => {
-     tx(()=>{try{assertPublishedProjectOutput(writerOwner,published.publication);}catch(error){if(property(error,'code')==='INVALID_MEDIA')throw effectError();throw error;}beforeEffect();if(!resumedArtifact)checkCustomSources();if(!artifact)throw Error('Missing completed export artifact');
-     const asset={id:artifact.assetId,projectId:e.projectId,name:exportAssetName(store.db,e,outputGeometry),mimeType:'video/mp4',...info,...locator,producer:{kind:'export',id:e.id},provenance:'export',createdAt:artifact.createdAt,url:`/media/${artifact.assetId}`};
+    const publicationOptions={signal,beforeEffect,...outputFence};
+    const completed=artifact;
+    const published=await publishProjectOutput(writerOwner,{owner:outputOwner,assetId:completed.assetId,publicationId:completed.publicationId,targetKind:'exports',stageFile:part,mimeType:'video/mp4',sha256:info.sha256,sizeBytes:info.sizeBytes,...(displayName===undefined?{}:{displayName})},publicationOptions,published=>{
+     beforeEffect();if(!resumedArtifact)checkCustomSources();
+     const {relativePath:_publishedPath,...locator}=published;
+     const asset={id:completed.assetId,projectId:e.projectId,name:exportAssetName(store.db,e,outputGeometry),mimeType:'video/mp4',...info,...locator,producer:{kind:'export',id:e.id},provenance:'export',createdAt:completed.createdAt,url:`/media/${completed.assetId}`};
      put('assets',asset);put('exports',{...e,status:'succeeded',assetId:asset.id,url:asset.url,error:null,...(audioCheck?{audioCheck}:{}),updatedAt:now()});
-     });
-     publicationAccepted=true;
-     return markProjectOutputRegistered(writerOwner,published.publication,{signal});
+    }).catch(error=>{
+     if(property(error,'code')==='INVALID_MEDIA'&&property(property(error,'details'),'point')==='registration')throw effectError();
+     throw error;
     });
+    publicationAccepted=true;
+    await markProjectOutputRegistered(writerOwner,published.publication,{signal});
     return;
    }
    // link is an atomic, non-overwriting publication on the managed filesystem.
@@ -669,21 +758,33 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
   } catch(error) {
    terminationUnconfirmed=Boolean(property(error,'terminationUnconfirmed')||hasUnconfirmedMediaProcesses({signal}));
    if(terminationUnconfirmed)failShutdown(error);
-   if(publicationAccepted)return;
+   if(publicationAccepted||isExportInstallUnresolved(error))return;
    if(isBackgroundTaskIndexUncertain(error))return;
    if(pauseUnavailableBackgroundTask(store.db,{kind:'export',taskId:e.id},error))return;
-   const failExport=(): void=>{
+   const failExport=(): boolean=>{
     const latest=currentOwnedExport(e);
     const latestStatus=stringValue(property(latest,'status'));
-    if(!latest||isCancelledExport(latest)||latestStatus==='cancelled'||(customExport(e)||writerOwner&&artifact&&latest.assetId===artifact.assetId)&&latestStatus==='succeeded')return;
-    if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return;}
+    if(!latest||(customExport(e)||writerOwner&&artifact&&latest.assetId===artifact.assetId)&&latestStatus==='succeeded')return false;
+    if(isCancelledExport(latest)||latestStatus==='cancelled')return latest.assetId===null&&latest.url===null;
+    if(agentBound&&!renderStarted&&(blockedGate||isAgentTaskEffectBlocked(error))){const cancelled=isAgentTaskJobStopped(store.db,'export',e.id);put('exports',{...(floatExport?requeueFloatTimelineExport(latest):latest),status:cancelled?'failed':'queued',error:cancelled?{code:'EXPORT_CANCELLED',message:'导出已取消',retryable:false}:null,updatedAt:now()});return cancelled;}
     const audioCheck=floatExport&&!signal.aborted?(floatMeasurement?bindFloatTimelineMeasurement(e as never,floatMeasurement,now()):bindFloatTimelineFailure(e as never,error,now())):undefined;
-    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...safeError(error,'EXPORT_FAILED'),...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    const {code,message,retryable}=safeError(error,'EXPORT_FAILED');
+    const failure={code,message,retryable};
+    const deliveryFailure=code==='EXPORT_OUTPUT_NAME_EXHAUSTED'?'redesign.export.failure.nameExhausted'
+     :code==='OUTPUT_COMPANION_CONFLICT'?'redesign.export.failure.companionConflict':null;
+    if(deliveryFailure){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans',deliveryFailure);failure.retryable=false;}
+    const sourceChanged=e.mode==='timeline'&&e.purpose==='export'&&failure.code==='MANAGED_SOURCE_CHANGED'&&
+     isSequenceProjectFormat(timelineStorageFormat(store.db,timelineStorageSchema(store.db)));
+    if(sourceChanged){failure.message=translate(outputLocaleFor(store.db,e.id)??'zh-Hans','redesign.export.failure.sourceChanged');failure.retryable=false;}
+    put('exports',{...(floatExport&&signal.aborted?requeueFloatTimelineExport(latest):latest),status:signal.aborted?'queued':'failed',error:terminationUnconfirmed?mediaPauseError('exports',latestStatus??'failed'):signal.aborted?null:{...failure,...(audioCheck?.code==='EXPORT_AUDIO_OVER_RANGE'?{retryable:false}:{})},...(audioCheck?{audioCheck}:{}),updatedAt:now()});
+    return !signal.aborted;
    };
-   tx(failExport);
+   discardCompleted=tx(failExport);
   } finally {
    claimLive=false;
    const cleanup=async(): Promise<void>=>{
+   if(outputHandle)await outputHandle.close().catch(()=>{});
+   if(writerOwner&&artifact&&discardCompleted)try{discardCompletedExportArtifact(writerOwner,artifact);}catch{/* An unverified file is not removed. */}
    const unpublished=(): boolean=>{const latest=currentOwnedExport(e,{cleanupOnly:floatExport});const status=stringValue(property(latest,'status'));return Boolean(latest&&exportIdentity(latest)===exportIdentity(e)&&status!==undefined&&['queued','running','failed'].includes(status)&&latest.assetId===null&&latest.url===null);};
    if(outputIdentity&&(!writerOwner||!artifactComplete)){try{const actual=await lstat(part).catch(()=>null);if(actual?.isFile()&&actual.dev===outputIdentity.dev&&actual.ino===outputIdentity.ino&&unpublished())await unlink(part).catch(()=>{});}catch{/* an uncertain read preserves the part file */}}
    // An uncertain commit, hostile replacement, foreign export, changed inode,
@@ -697,7 +798,6 @@ export function startWorker(inputStore: ServiceStore,services: Services,provider
      }
     }catch{/* An uncertain read or cleanup preserves the link and original error. */}
    }
-   if(outputHandle)await outputHandle.close().catch(()=>{});
    };
    if(terminationUnconfirmed)void waitForMediaProcesses({signal}).then(cleanup).catch(()=>{});
    else await cleanup();

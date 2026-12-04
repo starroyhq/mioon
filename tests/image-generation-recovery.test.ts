@@ -3,7 +3,7 @@ import type {TypedStore, TypedServices, TypedCall} from './helpers/strict-servic
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, unlinkSync, renameSync,
+import {mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync, unlinkSync, renameSync,
   symlinkSync, lstatSync, existsSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
@@ -11,14 +11,21 @@ import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
 import {DatabaseSync} from 'node:sqlite';
 import {setTimeout as pause} from 'node:timers/promises';
-import {openStore} from '../packages/business/src/project-file/test-store.ts';
+import {openServerTestStore, openStore} from '../packages/business/src/project-file/test-store.ts';
+import {createProjectFile} from '../packages/business/src/project-file/connection.ts';
+import {FORMAT5_HISTORY_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
+import {setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
 import {ownsStoreLock} from '../packages/business/src/store-runtime.ts';
 import {createServices} from '../packages/business/src/services.ts';
-import {renderMockImagePng} from '../packages/business/src/images/png.ts';
-import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS} from '../packages/contracts/src/images.ts';
+import {renderMockImagePng, validatePng} from '../packages/business/src/images/png.ts';
+import {IMAGE_FIXED_OPTIONS, IMAGE_MODELS, imageGroupResponseSchema, imageReceiptSchema, imageTaskResponseSchema} from '../packages/contracts/src/images.ts';
 import {mediaReferenceSchema} from '../packages/contracts/src/media-reference.ts';
 import {errorView} from './helpers/test-error.ts';
 import {schemaObjects, withoutForeignKeys, withoutProcessTargetRevisions} from './helpers/project-database.ts';
+import {leaveLegacyPublication} from './helpers/legacy-project-output-fixture.ts';
+import {mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
 
 interface RecoveryInput {projectId: string; name: string; providerId: string; model: string; prompt: string;
   options: Record<string, unknown>; requestId: string; [key: string]: unknown}
@@ -88,6 +95,199 @@ async function fixture(t: import('node:test').TestContext, {autoRun = true, gene
   return f;
 }
 const state = (f: RecoveryFixture, id: string, expected: string) => until(async () => {const value = await f.get(id); return value.state === expected && value;}, `${id} -> ${expected}`);
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`image companion conflict on ${format} is terminal and readable after downgrade`, {
+  timeout: 120_000,
+}, async t => {
+  const volume = await mountProjectVolumeFixture(t, format);
+  if (!volume) return;
+  const projectFile = path.join(volume.mount, 'Film.mioon');
+  const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+  const options = {projectFile, locate: () => ({localDir: path.join(volume.root, 'local'),
+    cacheDir: path.join(volume.root, 'cache'), tempDir: path.join(volume.root, 'publication-temp')})};
+  const app = path.join(volume.root, 'app'), request = inputFor(projectId);
+  const bytes = await png();
+  const metadata = {...await validatePng(bytes), isMock: true, providerRequestId: null, usage: null};
+  const store = openServerTestStore(options, app);
+  let visible = '', companion = '', edited!: Buffer, generated = 0;
+  const services = createServices(store, new Map(), {env: {}, imageOptions: {
+    generate: async (_input, {beforeDispatch}) => {
+      generated++;
+      assert.ok(typeof beforeDispatch === 'function', 'Missing dispatch fence');
+      beforeDispatch();
+      return {bytes, metadata};
+    },
+    fault(point) {
+      if (point !== 'after_media_publication') return;
+      companion = nativeAppleDoubleFixture(visible, 'external edit during image registration');
+      edited = readFileSync(companion);
+      throw Error('Stop before image registration');
+    },
+  }});
+  setProjectOutputPublicationTestHooks(store, {fault(point, proof, workingFile) {
+    if (point === 'after_target_identity') nativeAppleDoubleFixture(workingFile!, 'before install');
+    if (point === 'after_visible_create') visible = path.join(volume.mount, proof.relativePath);
+  }});
+  const trigger = (opened: typeof store) => opened.db.prepare(
+    "SELECT sql FROM main.sqlite_schema WHERE name='image_task_state_transitions'").get()?.sql;
+  const originalTrigger = trigger(store);
+  let ack!: ReturnType<typeof imageTaskResponseSchema.parse>, failed!: typeof ack;
+  const assertPreserved = (opened: typeof store) => {
+    assert.deepEqual(readFileSync(visible), bytes);
+    assert.deepEqual(readFileSync(companion), edited);
+    assert.equal(opened.list('assets').length, 0);
+    assert.equal(count(opened.db, 'image_versions'), 0);
+    assert.equal(trigger(opened), originalTrigger);
+  };
+  try {
+    await services.call('project.create', {name: 'Companion conflict'});
+    ack = imageTaskResponseSchema.parse(await services.call('image.generate', request));
+    failed = await until(async () => {
+      const value = imageTaskResponseSchema.parse(await services.call('image.task.get', {projectId, taskId: ack.id}));
+      return value.state === 'failed' && value;
+    }, 'companion conflict');
+    assert.equal(failed.errorCode, 'OUTPUT_COMPANION_CONFLICT');
+    assert.equal(failed.versionId, null);
+    assert.equal(generated, 1);
+    assert.equal(imageGroupResponseSchema.parse(await services.call('image.group.get', {projectId, groupId: ack.groupId})).activeTaskId, null);
+    await assert.rejects(services.call('image.task.recoverResult', {projectId, taskId: ack.id,
+      expectedRevision: failed.revision, requestId: randomUUID()}), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    assertPreserved(store);
+  } finally {await services.drain();store.close();}
+
+  const verify = async (open: typeof openServerTestStore, assemble: typeof createServices) => {
+    const opened = open(options, app), reader = assemble(opened, new Map());
+    try {
+      assert.deepEqual(await reader.call('image.task.get', {projectId, taskId: ack.id}), failed);
+      assert.deepEqual(await reader.call('image.generate', request), ack);
+      assertPreserved(opened);
+    } finally {await reader.drain();opened.close();}
+  };
+  for (const tag of ['v0.5.0', 'v0.5.1'] as const) await t.test(tag, async () => {
+    const root = path.join(volume.root, tag);
+    mkdirSync(root);
+    const release = prepareDowngradeRelease(root, tag);
+    const {openServerTestStore: open} = await release.load('packages/business/src/project-file/test-store.ts') as
+      {openServerTestStore: typeof openServerTestStore};
+    const {createServices: assemble} = await release.load('packages/business/src/services.ts') as {createServices: typeof createServices};
+    await verify(open, assemble);
+  });
+  await verify(openServerTestStore, createServices);
+});
+
+test('a v0.5.0 exFAT image residue is preserved when recovering an exact stage or ending a lost result', {timeout: 120_000}, async t => {
+  const volume = await mountProjectVolumeFixture(t, 'exFAT');
+  if (!volume) return;
+  const bytes = await png();
+  const metadata = {...await validatePng(bytes), isMock: true, providerRequestId: null, usage: null};
+  for (const stage of ['available', 'missing'] as const) await t.test(stage, async () => {
+    const projectDir = path.join(volume.mount, stage), projectFile = path.join(projectDir, 'Film.mioon');
+    mkdirSync(projectDir);
+    const projectId = createProjectFile(projectFile, {targetFormat: FORMAT5_PROJECT_SCHEMA_VERSION});
+    const scratch = path.join(volume.root, stage);
+    const open = () => openServerTestStore({projectFile, locate: () => ({localDir: path.join(scratch, 'local'),
+      cacheDir: path.join(scratch, 'cache'), tempDir: path.join(scratch, 'temp')})}, path.join(scratch, 'app'));
+    let calls = 0, store = open();
+    const start = () => createServices(store, new Map(), {env: {}, imageOptions: {generate: async (_input, {beforeDispatch}) => {
+      calls++;
+      assert.ok(typeof beforeDispatch === 'function');
+      beforeDispatch();
+      return {bytes, metadata};
+    }}});
+    let services = start();
+    const reopen = async () => {
+      await services.drain();
+      store.close();
+      store = open();
+      services = start();
+    };
+    const get = async (taskId: string) => imageTaskResponseSchema.parse(await services.call('image.task.get', {projectId, taskId}));
+    const imageRow = (id: string) => store.db.prepare('SELECT input, snapshot, stagedReceipt FROM image_tasks WHERE id=?').get(id);
+    const format = () => ({
+      project: store.db.prepare('PRAGMA project.user_version').get()?.user_version,
+      history: store.db.prepare('SELECT version FROM main.schema_version').get()?.version,
+      schema: schemaObjects(store.db).filter(value => value.schema !== 'temp'),
+    });
+    const projectStamp = () => store.db.prepare('SELECT projectId,contentSequence,contentToken FROM project.project_file').get()!;
+    try {
+      await services.call('project.create', {name: 'Legacy recovery'});
+      const request = inputFor(projectId);
+      let legacy: ReturnType<typeof leaveLegacyPublication> | undefined;
+      const remove = setProjectOutputPublicationTestHooks(store, {fault(point, proof) {
+        if (point !== 'after_intent' || proof.owner.kind !== 'image') return;
+        legacy = leaveLegacyPublication(store, proof, bytes);
+        throw Error('Reproduce the v0.5.0 copy identity mismatch');
+      }});
+      let accepted: ReturnType<typeof imageTaskResponseSchema.parse>;
+      let local: ReturnType<typeof imageTaskResponseSchema.parse>;
+      try {
+        accepted = imageTaskResponseSchema.parse(await services.call('image.generate', request));
+        local = await until(async () => {const current = await get(accepted.id); return current.state === 'local_result_error' && current;}, 'legacy image local result');
+      } finally {remove();}
+      assert.ok(legacy);
+      legacy.assertRetained();
+      assert.equal(local.errorCode, 'IMAGE_RESULT_INVALID');
+      const originalRow = imageRow(accepted.id), originalFormat = format(), originalStamp = projectStamp();
+      assert.ok(typeof originalRow?.stagedReceipt === 'string');
+      const originalReceipt = imageReceiptSchema.parse(JSON.parse(originalRow.stagedReceipt));
+      if (stage === 'missing') unlinkSync(legacy.stageFile);
+      assert.equal(originalFormat.project, FORMAT5_PROJECT_SCHEMA_VERSION);
+      assert.equal(originalFormat.history, FORMAT5_HISTORY_SCHEMA_VERSION);
+
+      await reopen();
+      assert.deepEqual(await get(accepted.id), local);
+      assert.deepEqual(await services.call('image.generate', request), accepted);
+      const recovery = {projectId, taskId: accepted.id, expectedRevision: local.revision, requestId: randomUUID()};
+      const recoveryAck = imageTaskResponseSchema.parse(await services.call('image.task.recoverResult', recovery));
+      assert.equal(recoveryAck.state, 'persisting');
+      const expectedState = stage === 'available' ? 'succeeded' : 'failed';
+      const finished = await until(async () => {const current = await get(accepted.id); return current.state === expectedState && current;}, 'terminal old image recovery');
+      assert.equal(finished.errorCode, stage === 'missing' ? 'IMAGE_OUTPUT_RECOVERY_FAILED' : null);
+      assert.equal(finished.versionId, stage === 'missing' ? null : originalReceipt.versionId);
+      assert.equal(finished.dispatched, true);
+      assert.equal(finished.revision, recoveryAck.revision + 1);
+      const group = imageGroupResponseSchema.parse(await services.call('image.group.get', {projectId, groupId: accepted.groupId}));
+      assert.equal(group.activeTaskId, null);
+      assert.equal(group.headVersionId, finished.versionId);
+      assert.deepEqual(imageRow(accepted.id), originalRow);
+      assert.deepEqual(format(), originalFormat);
+      const finishedStamp = projectStamp();
+      assert.equal(finishedStamp.projectId, originalStamp.projectId);
+      assert.ok(Number(finishedStamp.contentSequence) > Number(originalStamp.contentSequence), 'releasing the group is a normal project edit');
+      if (stage === 'available') {
+        assert.equal(count(store.db, 'assets'), 1);
+        assert.equal(count(store.db, 'image_versions'), 1);
+        const asset = store.get('assets', originalReceipt.assetId);
+        assert.ok(asset && typeof asset === 'object' && 'reference' in asset);
+        const reference = mediaReferenceSchema.parse(asset.reference);
+        assert.equal(reference.fullSha256, originalReceipt.sha256);
+        const published = path.join(projectDir, reference.path);
+        assert.notEqual(published, legacy.target);
+        assert.deepEqual(readFileSync(published), bytes);
+      } else {
+        assert.equal(count(store.db, 'assets'), 0);
+        assert.equal(count(store.db, 'image_versions'), 0);
+      }
+      assert.equal(calls, 1);
+      legacy.assertOriginalFile();
+
+      await reopen();
+      assert.deepEqual(await get(accepted.id), finished);
+      assert.deepEqual(await services.call('image.task.recoverResult', recovery), recoveryAck);
+      assert.deepEqual(await services.call('image.generate', request), accepted);
+      await assert.rejects(services.call('image.task.recoverResult', {...recovery, requestId: randomUUID(), expectedRevision: finished.revision}),
+        stage === 'missing' ? {code: 'IMAGE_OUTPUT_RECOVERY_FAILED', message: /无法核实原任务的文件身份。已有文件已保留/u} : {code: 'IMAGE_STATE_CONFLICT'});
+      assert.deepEqual(imageRow(accepted.id), originalRow);
+      assert.deepEqual(format(), originalFormat);
+      assert.deepEqual(projectStamp(), finishedStamp);
+      assert.equal(calls, 1);
+      legacy.assertOriginalFile();
+    } finally {
+      await services.drain();
+      store.close();
+    }
+  });
+});
 
 test('synthetic exception before request receipt rolls back all admission rows and dispatch remains zero', async t => {
   const f = await fixture(t), before = snapshot(f.store.db), input = f.input();
@@ -229,10 +429,44 @@ test('cancellation while another task owns the worker removes only the undispatc
   assert.equal((await f.get(second.id)).state, 'cancelled_before_dispatch'); assert.equal(f.calls, 1); assert.equal(count(f.store.db, 'assets'), 1);
 });
 
-for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 'receipt-identity', 'receipt-path', 'oversized-receipt'])
+test('an unregistered image with an intact stage completes once under a new name after its target is replaced', async t => {
+  const f = await fixture(t), input = f.input();
+  f.setFault(label => {if (label === 'after_media_publication') throw Error('synthetic result pause');});
+  const ack = await f.call('image.generate', input), paused = await state(f, ack.id, 'local_result_error');
+  f.setFault(() => {});
+  const stage = imageReceiptSchema.parse(JSON.parse(String(f.row(ack.id)?.stagedReceipt)));
+  const directory = path.join(f.root, '生成'), [name] = readdirSync(directory);
+  assert.ok(name);
+  const target = path.join(directory, name), original = target + '.original';
+  renameSync(target, original);
+  const foreignBytes = Buffer.from('Synthetic unrelated file');
+  writeFileSync(target, foreignBytes, {flag: 'wx', mode: 0o600});
+  const foreign = lstatSync(target, {bigint: true});
+  const request = f.recovery(paused), accepted = await f.call('image.task.recoverResult', request);
+  assert.equal(accepted.state, 'persisting');
+  await state(f, ack.id, 'succeeded');
+  const asset = f.store.db.prepare('SELECT data FROM assets WHERE id=?').get(stage.assetId);
+  assert.ok(asset);
+  const reference = mediaReferenceSchema.parse(JSON.parse(String(asset.data)).reference);
+  assert.equal(reference.pathForm, 'relative');
+  const file = path.join(f.root, reference.path);
+  assert.notEqual(file, target);
+  assert.deepEqual(readFileSync(file), await png());
+  const retained = lstatSync(target, {bigint: true});
+  assert.deepEqual([retained.dev, retained.ino, retained.birthtimeNs], [foreign.dev, foreign.ino, foreign.birthtimeNs]);
+  assert.deepEqual(readFileSync(target), foreignBytes);
+  assert.deepEqual(readFileSync(original), await png());
+  assert.deepEqual(await f.call('image.task.recoverResult', request), accepted);
+  assert.deepEqual(await f.call('image.generate', input), ack);
+  assert.equal(count(f.store.db, 'assets'), 1);
+  assert.equal(count(f.store.db, 'image_versions'), 1);
+  assert.equal(f.calls, 1);
+});
+
+for (const variant of ['staged-symlink', 'directory-symlink', 'receipt-identity', 'receipt-path', 'oversized-receipt'])
   test(`local recovery rejects ${variant}, retains evidence and does not delete foreign bytes`, async t => {
     const f = await fixture(t);
-    f.setFault(label => {if (label === (variant === 'final-conflict' ? 'after_media_publication' : 'after_result_receipt')) throw Error('synthetic result pause');});
+    f.setFault(label => {if (label === 'after_result_receipt') throw Error('synthetic result pause');});
     const ack = await f.call('image.generate', f.input()), local = await state(f, ack.id, 'local_result_error'); f.setFault(() => {});
     const row = f.row(ack.id), receipt = JSON.parse((row)!.stagedReceipt as string), directory = path.join(f.root,'.mioon-store','tmp','image-staging');
     const external = mkdtempSync(path.join(tmpdir(), 'mioon-image-foreign-')); t.after(() => rmSync(external, {recursive: true, force: true}));
@@ -240,8 +474,6 @@ for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 
     writeFileSync(foreign, foreignBytes, {mode: 0o600});
     if (variant === 'staged-symlink') {unlinkSync(path.join(directory, `${ack.id}.png`)); symlinkSync(foreign, path.join(directory, `${ack.id}.png`));}
     if (variant === 'directory-symlink') {renameSync(directory, path.join(f.root, 'original-image-staging')); symlinkSync(external, directory);}
-    let finalFile: string | undefined;
-    if (variant === 'final-conflict') {const names=readdirSync(path.join(f.root,'生成'));assert.equal(names.length,1);finalFile=path.join(f.root,'生成',names[0]!);renameSync(finalFile,finalFile+'.original');writeFileSync(finalFile,foreignBytes,{mode:0o600});}
     if (variant.startsWith('receipt-') || variant === 'oversized-receipt') {
       f.store.db.exec('PRAGMA ignore_check_constraints=ON; DROP TRIGGER immutable_image_task_identity; DROP TRIGGER image_task_state_transitions;');
       const bad = variant === 'receipt-identity' ? {...receipt, projectId: f.other.id} : variant === 'receipt-path' ? {...receipt, assetId: '../foreign'} : {...receipt, private: 'PRIVATE_SENTINEL'.repeat(400)};
@@ -257,7 +489,6 @@ for (const variant of ['staged-symlink', 'directory-symlink', 'final-conflict', 
     assert.equal(count(f.store.db, 'assets'), 0); assert.equal(count(f.store.db, 'image_versions'), 0);
     if (variant === 'staged-symlink') assert.equal(lstatSync(path.join(directory, `${ack.id}.png`)).isSymbolicLink(), true);
     if (variant === 'directory-symlink') assert.equal(lstatSync(directory).isSymbolicLink(), true);
-    if (variant === 'final-conflict') assert.deepEqual(readFileSync(finalFile!), foreignBytes);
   });
 
 function childEnvironment() {

@@ -81,10 +81,13 @@ test('macOS portable and desktop checks share one required job', async () => {
   const macos = workflowJob(workflow, 'macos');
   assert.match(macos, /runs-on: macos-15/);
   assert.match(macos, /timeout-minutes: 45/);
-  assert.match(macos, /node scripts\/tooling\.ts typecheck/);
+  assert.doesNotMatch(macos, /node scripts\/tooling\.ts typecheck|steps\.typecheck/);
+  assert.match(workflowJob(workflow, 'source'), /node scripts\/tooling\.ts build --channel=development/);
   assert.match(macos, /node scripts\/tooling\.ts test --suite=portable --concurrency=1 --reporter=tap/);
   assert.match(macos, /tests\/actions-test-shards\.test\.ts/);
   assert.match(macos, /node scripts\/tooling\.ts test --suite=macos-desktop --concurrency=2 --reporter=tap/);
+  assert.match(macos, /node scripts\/tooling\.ts test --suite=macos-media --concurrency=2 --reporter=tap/);
+  assert.match(macos, /node scripts\/tooling\.ts test --suite=macos-focus --concurrency=1 --reporter=tap/);
   assert.ok(macos.indexOf('Test portable source behavior') < macos.indexOf('Test the reviewed macOS desktop group'),
     'the portable checks must run before the desktop group on the shared runner');
   assert.match(macos, /name: checks-macos-diagnostics/);

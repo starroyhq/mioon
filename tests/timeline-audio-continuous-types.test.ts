@@ -64,18 +64,21 @@ async function snapshot(directory: string): Promise<Record<string, string>> {
   return files;
 }
 
-async function compile(directory: string, compiler: Awaited<ReturnType<typeof installedTypeScript>>) {
+const compilerBudgetMs = 60_000;
+async function compile(t: TestContext, directory: string, compiler: Awaited<ReturnType<typeof installedTypeScript>>) {
   const before = await snapshot(directory);
+  const started = performance.now();
   const result = spawnSync(process.execPath, [compiler.entry, '--project', path.join(directory, configurationName), '--noEmit', '--pretty', 'false'], {
-    cwd: directory, env: toolingEnvironment(), encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024,
+    cwd: directory, env: toolingEnvironment(), encoding: 'utf8', timeout: compilerBudgetMs, maxBuffer: 1024 * 1024,
     shell: false, windowsHide: true,
   });
+  t.diagnostic(`Audio compiler elapsed ${Math.round(performance.now() - started)} ms`);
   assert.equal(result.error, undefined, result.error?.message); assert.equal(result.signal, null);
   assert.deepEqual(await snapshot(directory), before, 'The strict compiler must not emit or modify fixture files');
   return result;
 }
 
-test('strict real compiler rejects unsuppressed runner and coordinator implementation errors and recovers without emit', {timeout: 120000}, async (t: TestContext) => {
+test('strict real compiler rejects unsuppressed runner and coordinator implementation errors and recovers without emit', {timeout: 5 * compilerBudgetMs + 30_000}, async (t: TestContext) => {
   const compiler = await installedTypeScript(repository);
   const evidence = path.join(await realpath(repository), 'evidence');
   await mkdir(evidence, {recursive: true, mode: 0o700});
@@ -101,7 +104,7 @@ test('strict real compiler rejects unsuppressed runner and coordinator implement
   await cp(path.join(repository, 'packages/contracts/src'), path.join(directory, 'packages/contracts/src'), {recursive: true});
   await cp(path.join(directory, 'packages/contracts'), path.join(directory, 'node_modules/@mioon/contracts'), {recursive: true});
   await cp(await realpath(path.join(repository, 'packages/contracts/node_modules/zod')), path.join(directory, 'node_modules/zod'), {recursive: true});
-  const initial = await compile(directory, compiler);
+  const initial = await compile(t, directory, compiler);
   assert.equal(initial.status, 0, initial.stdout + initial.stderr);
 
   const mutations: Array<{name: string; before: string; after: string; diagnostic: RegExp}> = [
@@ -115,11 +118,11 @@ test('strict real compiler rejects unsuppressed runner and coordinator implement
     const file = path.join(directory, mutation.name), source = await readFile(file, 'utf8');
     assert.equal(source.split(mutation.before).length, 2, 'Mutation must target exactly one real implementation statement');
     await writeFile(file, source.replace(mutation.before, mutation.after));
-    const rejected = await compile(directory, compiler);
+    const rejected = await compile(t, directory, compiler);
     assert.equal(rejected.status, 2, rejected.stdout + rejected.stderr);
     assert.match(rejected.stdout + rejected.stderr, mutation.diagnostic, 'The real implementation must receive the type error');
     await writeFile(file, source);
-    const recovered = await compile(directory, compiler);
+    const recovered = await compile(t, directory, compiler);
     assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
   }
 });

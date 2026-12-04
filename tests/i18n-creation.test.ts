@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { LOCALES, translate, renderMessage, validateCatalogs } from '../packages/i18n/src/index.ts';
 import { creationMessages } from '../packages/i18n/src/catalogs/creation.ts';
 import { imageTaskLabelDescriptor, imageTaskMessageDescriptor, imageInputIssue, imageInputIssueDescriptor } from '../apps/web/src/image-generation.ts';
-import { jobStatusDescriptor, taskErrorDescriptor, safeTaskErrorCode, providerDisplayName, videoJobConnection } from '../apps/web/src/creation-i18n.ts';
+import { jobStatusDescriptor, taskErrorDescriptor, generationFailureDescriptor, safeTaskErrorCode, providerDisplayName, videoJobConnection } from '../apps/web/src/creation-i18n.ts';
 import { providerAvailabilityDescriptor, generationInputIssueDescriptor } from '../apps/web/src/generation-settings.ts';
 
 test('creation catalog has complete four-language templates with exact placeholder parity', () => {
@@ -27,6 +27,16 @@ test('creation diagnostics map only stable codes, handle prototype-shaped codes,
   for (const locale of LOCALES) for (const descriptor of descriptors) { const rendered = renderMessage(locale, descriptor); assert.ok(rendered); assert.doesNotMatch(rendered, /private provider|secret|<script>/); }
   assert.equal(JSON.stringify(original), before);
   assert.equal(safeTaskErrorCode(original.error), 'NETWORK_ERROR');
+  const outputFailure = imageTaskMessageDescriptor('failed', 'IMAGE_OUTPUT_RECOVERY_FAILED');
+  assert.equal(outputFailure?.key, 'image.state.outputRecoveryFailed');
+  assert.match(renderMessage('zh-Hans', outputFailure), /文件身份.*文件已保留.*无法恢复/);
+  const companionConflict = { code: 'OUTPUT_COMPANION_CONFLICT' };
+  for (const locale of LOCALES) {
+    const expected = translate(locale, 'redesign.export.failure.companionConflict');
+    assert.equal(renderMessage(locale, imageTaskMessageDescriptor('failed', companionConflict.code)), expected);
+    assert.equal(renderMessage(locale, taskErrorDescriptor(companionConflict)), expected);
+    assert.equal(renderMessage(locale, generationFailureDescriptor(companionConflict)), expected);
+  }
   for (const code of ['__proto__', 'constructor', 'toString', 'Raw private body with spaces']) {
     assert.equal(imageTaskLabelDescriptor(code).key, 'image.state.statusUnconfirmed');
     assert.equal(imageTaskMessageDescriptor(code), null); assert.equal(safeTaskErrorCode({ code }), null);

@@ -4,6 +4,7 @@ import {MIO_PROJECT_MEDIA_LIST_OPERATION,MIO_PROJECT_MEDIA_LIST_TOOL} from '../.
 import {MIO_PROJECT_FILE_IMPORT_OPERATION,MIO_PROJECT_FILE_IMPORT_TOOL} from '../../../contracts/src/mio-project-import.ts';
 import {mioCanvasOperations,mioCanvasOperationForTool,mioCanvasToolName} from '../../../contracts/src/mio-canvas.ts';
 import {timelineProcessingSchemas} from '../../../contracts/src/timeline-processing.ts';
+import {MIO_FCP_EXPORT_OPERATIONS} from './task-fcpxml-export-v2.ts';
 
 export const AGENT_TASK_TOOLS_LOAD_NAME='mioon_tools_load';
 export const AGENT_TASK_TOOLS_LOAD_OPERATION='tools.load';
@@ -88,7 +89,7 @@ export const FORMAT5_UNAVAILABLE_OPERATIONS:Readonly<Record<string,string>>=Obje
  'timeline.history.get':'格式 5 使用序列统一历史，旧 timeline.history.get 不可用',
  'timeline.undo':'格式 5 使用序列统一撤销，旧 timeline.undo 不可用',
  'timeline.redo':'格式 5 使用序列统一重做，旧 timeline.redo 不可用',
- 'timeline.render':'格式 5 导出/渲染归 FR-B，旧 timeline.render 暂不可用',
+ 'timeline.render':'当前项目暂不能通过 Mio 导出视频。',
  'shot.create':'画板创建归 FR-C，格式 5 暂不可用',
  'shot.update':'画板创建/更新归 FR-C，格式 5 暂不可用',
  'shot.reorder':'格式 5 用明确链顺序，旧 shot.reorder 不代表成片重排',
@@ -121,6 +122,7 @@ const groupedTools=AGENT_TASK_TOOL_GROUP_IDS.flatMap(group=>AGENT_TASK_TOOL_GROU
 export type AgentTaskToolCatalogProfile='native'|'legacy'|'format4'|'format5'|'format6';
 const format4GroupedTools=[...groupedTools,...mioCanvasCopyOperations.map(operation=>({group:'canvas' as const,operation,name:`mioon_${operation.replaceAll('.','_')}`})),...mioCanvasOperations.map(operation=>({group:'canvas' as const,operation,name:mioCanvasToolName(operation)}))];
 const format5GroupedTools=[...groupedTools.filter(tool=>FORMAT5_UNAVAILABLE_OPERATIONS[tool.operation]===undefined),
+ ...MIO_FCP_EXPORT_OPERATIONS.map(operation=>({group:'exports' as const,operation,name:toolName(operation)})),
  {group:'core' as const,operation:'sequence.inspect',name:'mioon_sequence_inspect'},
  {group:'core' as const,operation:'sequence.board.get',name:'mioon_sequence_board_get'},
  {group:'core' as const,operation:'sequence.generation-inputs.get',name:'mioon_sequence_generation_inputs_get'},

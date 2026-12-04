@@ -46,6 +46,7 @@ export function parseRecordedBudgets(text: string): RecordedBudget[] {
 }
 
 const startMarker = /^TEST_FILE_START (\S+)$/u;
+const endMarker = /^TEST_FILE_END (\S+)$/u;
 const failedMarker = /^TEST_FILE_FAILED (\S+) \(([0-9.]+)s\)$/u;
 const timeoutMarker = /^TEST_FILE_TIMEOUT (\S+) \(([0-9.]+)s\)$/u;
 const failedTest = /^not ok \d+ - (.+)$/u;
@@ -53,22 +54,23 @@ const failedTest = /^not ok \d+ - (.+)$/u;
 /** Parse the shard driver's streamed output into per-file failed test names. */
 export function parseNightlyLog(lines: readonly string[]): NightlyFailure[] {
   const failures: NightlyFailure[] = [];
-  let current: {file: string; kind: NightlyFailureKind; seconds: number; tests: string[]} | null = null;
+  const active = new Map<string, Set<string>>();
   for (const line of lines) {
     const start = startMarker.exec(line);
-    if (start) {current = {file: start[1]!, kind: 'failed', seconds: 0, tests: []}; continue;}
+    if (start) {active.set(start[1]!, new Set()); continue;}
+    const end = endMarker.exec(line);
+    if (end) {active.delete(end[1]!); continue;}
     const failed = failedMarker.exec(line);
-    if (failed && current && current.file === failed[1]) {
-      current.kind = 'failed'; current.seconds = Number(failed[2]!);
-      failures.push(current); current = null; continue;
-    }
-    const timeout = timeoutMarker.exec(line);
-    if (timeout && current && current.file === timeout[1]) {
-      current.kind = 'timeout'; current.seconds = Number(timeout[2]!);
-      failures.push(current); current = null; continue;
+    const terminal = failed ?? timeoutMarker.exec(line);
+    if (terminal) {
+      const file = terminal[1]!;
+      failures.push({file, kind: failed ? 'failed' : 'timeout', seconds: Number(terminal[2]), tests: [...(active.get(file) ?? [])]});
+      active.delete(file);
+      continue;
     }
     const test = failedTest.exec(line);
-    if (test && current && !current.tests.includes(test[1]!)) current.tests.push(test[1]!);
+    // Bare TAP lines have no file identity while several children are active.
+    if (test && active.size === 1) active.values().next().value?.add(test[1]!);
   }
   return failures;
 }
@@ -93,7 +95,7 @@ export function renderNightlySummary({totalSeconds, exitCode, files, failures, r
     for (const name of failure.tests) lines.push(`  - ${name}`);
     if (!failure.tests.length) lines.push('  - (no individual test name captured; see raw log)');
   }
-  if (!failures.length) lines.push('', '- no test failures');
+  if (!failures.length) lines.push('', exitCode === 0 ? '- no test failures' : '- no failed-file markers; see raw log');
   if (skipped.length) {
     lines.push('', '### Skipped by design (platform-independent; Linux CI gates them)', '');
     for (const file of skipped) lines.push(`- \`${file}\` (not repeated on the macOS nightly VM)`);

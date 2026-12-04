@@ -291,6 +291,24 @@ test('known invalid copy tickets require a fresh destination and never reuse an 
     assert.equal(attempts, 2); assert.equal(f.calls.filter(call => call.action === 'chooseLocation').length, 2); assert.equal(f.controller.readCloseSnapshot().unknown, false); assert.deepEqual(f.opened, [createdId]);
   });
 });
+test('a definite copy source change offers a fresh destination rather than opening the source', async t => {
+  let attempts = 0;
+  const f = await fixture(t, {duplicate: request => {
+    if (++attempts === 1) throw Object.assign(Error('PROJECT_INVALID'), {code: 'PROJECT_INVALID', status: 422,
+      details: {database: 'project', reason: 'unusable', copySourceChanged: true}});
+    return {requestId: request.requestId, sourceProjectId: projectId, project: created, contentSequence: 0, contentToken: 'a'.repeat(32), versions: 0};
+  }});
+  assert.equal(await f.controller.duplicate(projectId), false);
+  assert.equal(f.controller.readCloseSnapshot().unknown, false);
+  assert.deepEqual(f.controller.getState().failure?.issue, {code: 'PROJECT_INVALID', reason: 'unusable', copySourceChanged: true,
+    projectId, projectFile: registered.registered[0].project.projectFile});
+  assert.equal(attempts, 1);
+  assert.equal(await f.controller.retryFailure(), true);
+  assert.equal(attempts, 2);
+  assert.equal(f.calls.filter(call => call.action === 'chooseLocation').length, 2);
+  assert.deepEqual(f.opened, [createdId]);
+});
+
 test('held selected-file response is isolated after replacement directory instance and cannot publish or dispatch', async t => {
   const held = Promise.withResolvers<unknown>(); const f = await fixture(t, {openSelectedFile: () => held.promise});
   const pending = f.controller.openFile(); await new Promise(setImmediate); assert.equal(f.controller.getState().busy, true);

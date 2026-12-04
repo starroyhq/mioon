@@ -113,6 +113,18 @@ test('absent timeline stays null and inspection requires an existing owned proje
   assert.deepEqual(capture(f), before);
 });
 
+test('project inspection counts export rows without interpreting their payload', async t => {
+  const f = await fixture(t), {db} = f.store;
+  const projectId = f.project.id;
+  assert.equal((await f.call('project.inspect')).counts.exports, 0);
+  db.prepare('INSERT INTO exports(id,projectId,data) VALUES(?,?,?)').run(randomUUID(), projectId, '{');
+  const rows = () => db.prepare('SELECT id,projectId,data FROM exports').all();
+  const before = rows();
+  assert.equal((await f.call('project.inspect')).counts.exports, 1);
+  await assert.rejects(f.call('project.inspect', {}, f.other.id), unavailable);
+  assert.deepEqual(rows(), before);
+});
+
 test('SQL pagination limits rows before JSON materialization and signed cursors bind operation, limit and backend lifetime; a foreign project is unavailable', async t => {
   const f = await fixture(t);
   const all = Array.from({length: 7}, () => asset(f)).sort((a, b) => a.id.localeCompare(b.id));

@@ -13,6 +13,8 @@ import {createProjectServiceApplication} from '../packages/business/src/project-
 import type {ServiceApplicationPorts} from '../packages/business/src/services.ts';
 import {onMediaProcess} from '../packages/business/src/media-processes.ts';
 import {createProjectStore, openProjectStore} from '../packages/business/src/project-file/store.ts';
+import {upgradeProjectSequenceFormat} from '../packages/business/src/project-file/format5-upgrade.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createTimelineServices} from '../packages/business/src/timeline.ts';
 import {timelineSnapshotHash} from '../packages/business/src/timeline-preflight.ts';
 import {validateProjectRetainedRows} from '../packages/business/src/project-retained-validation.ts';
@@ -21,6 +23,7 @@ import {validateTimelineColourRows} from '../packages/business/src/timeline-reta
 import {validateTimelineVolumeEnvelopeRows} from '../packages/business/src/timeline-retained-volume-envelope.ts';
 import {clipAudioExportRecordSchema} from '../packages/contracts/src/clip-audio-export.ts';
 import {AppError} from '../packages/contracts/src/app-error.ts';
+import {FORMAT5_RENDER_LIMITS} from '../packages/contracts/src/timeline-limits.ts';
 
 /** A real format-5 project file re-opened through the production server
  * assembly. It carries every row the «clip sound» card writes: a muted source
@@ -53,7 +56,7 @@ const temporary = (): string => mkdtempSync(path.join(realpathSync(tmpdir()), 'f
 function testApplication(library: ReturnType<typeof openAppLibrary>): ServiceApplicationPorts {
   const configuration = createWorkspaceConfiguration({root: library.dataDir, documents: createAppCompanionDocuments(library)});
   const assertOwner = createProjectServiceApplication(library).assertMutationAllowed;
-  return {configuration, outsidePaths: library.outsidePaths, assertMutationAllowed() {
+  return {configuration, outsidePaths: library.outsidePaths, receipts: library.receipts, assertMutationAllowed() {
     assertOwner(); assert.equal(library.db.isOpen, true, 'the real application connection must still own admission');
   }};
 }
@@ -212,4 +215,60 @@ test('a format-5 project with muted/sound-only clips, its video export and clip-
   assert.doesNotThrow(() => validateTimelineAudioRoleRows(reopened.db));
   assert.doesNotThrow(() => validateTimelineColourRows(reopened.db));
   assert.doesNotThrow(() => validateProjectRetainedRows(reopened));
+});
+
+for (const upgrade of [false, true]) test(
+  `a retained render over the legacy duration limit is inert ${upgrade ? 'after upgrading to format 6' : 'in format 5'}`,
+  async t => {
+  const root=temporary();
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const location={localDir:path.join(root,'records'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')};
+  const projectFile=path.join(root,'project.mioon');
+  const store=createProjectStore({projectFile,projectId,targetFormat:5,locate:()=>location});
+  t.after(()=>{try{store.close();}catch{}});
+  seed(store);
+  const requestId='clip-sound-reopen-over-limit-0001';
+  const {response}=store.db.prepare('SELECT response FROM main.timeline_requests WHERE requestId=?').get('clip-sound-reopen-render-0001')!;
+  const original=JSON.parse(String(response)) as {
+    id:string;requestId:string;snapshot:{timeline:{durationFrames:number;clips:{id:string;startFrame:number;durationFrames:number;assetId:string}[]}};
+  };
+  original.id=randomUUID();original.requestId=requestId;
+  const {timeline}=original.snapshot;
+  timeline.durationFrames=FORMAT5_RENDER_LIMITS.durationFrames+1;
+  const audio=timeline.clips.find(clip=>clip.id===soundClip)!;
+  audio.startFrame=timeline.durationFrames-audio.durationFrames;
+  const write=()=>{
+    const frozen=JSON.stringify(original);
+    store.db.prepare('INSERT INTO main.exports(id,projectId,data) VALUES(?,?,?)').run(original.id,projectId,frozen);
+    store.db.prepare('INSERT INTO main.timeline_requests(requestId,requestHash,response) VALUES(?,?,?)').run(requestId,'a'.repeat(64),frozen);
+    return frozen;
+  };
+  const unknown={...audio,unrecognizedField:true};
+  timeline.clips.splice(timeline.clips.indexOf(audio),1,unknown);
+  assert.throws(()=>store.tx(()=>{write();validateProjectRetainedRows(store);}),{code:'WORKSPACE_AUDIO_ROLE_INVALID'});
+  timeline.clips.splice(timeline.clips.indexOf(unknown),1,audio);
+  const ownedId=audio.assetId;
+  audio.assetId=randomUUID();
+  assert.throws(()=>store.tx(()=>{write();validateProjectRetainedRows(store);}),{code:'WORKSPACE_VOLUME_ENVELOPE_INVALID'});
+  audio.assetId=ownedId;
+  const frozen=store.tx(write);
+  store.close();
+  const locate=()=>location;
+  const reopened=upgrade
+    ? upgradeProjectSequenceFormat(FORMAT6_PROJECT_SCHEMA_VERSION,{projectFile,locate,approveUpgrade:()=>true}).store
+    : openProjectStore({projectFile,locate});
+  const expectedFormat = upgrade ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION;
+  assert.equal(Number(reopened.db.prepare('PRAGMA project.user_version').get()?.user_version), expectedFormat);
+  const {runtime}=await composeExisting(t,reopened,root);
+  assert.equal(runtime.backgroundTasks.snapshot().some(task=>task.kind==='export'&&task.taskId===original.id),false);
+  const worker=runtime.startWorker();
+  try{await worker.tick();}finally{await worker.stop();}
+  const view=await runtime.serviceCall('export.get',{exportId:original.id}) as Record<string,unknown>;
+  assert.equal(view.status,'failed');
+  assert.equal(Object.hasOwn(view,'snapshot'),false);
+  assert.equal(view.assetId,null);
+  assert.match(String((view.error as {message:string}).message),/10:01/);
+  await assert.rejects(async()=>runtime.serviceCall('export.cancel',{projectId,exportId:original.id}),{code:'TIMELINE_LIMIT',status:409});
+  assert.equal(reopened.db.prepare('SELECT data FROM main.exports WHERE id=?').get(original.id)?.data,frozen);
+  assert.equal(reopened.db.prepare('SELECT response FROM main.timeline_requests WHERE requestId=?').get(requestId)?.response,frozen);
 });

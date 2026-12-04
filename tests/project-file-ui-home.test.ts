@@ -580,6 +580,18 @@ test('12-03e-i render complete translated issues while unprovided system and cop
   assert.equal(disabled(tagOf(unknown, 'pf-open-recheck')), false);
 });
 
+test('a copy source change explains the interruption and offers retry instead of backup restore', () => {
+  const failure = {...OPEN_FAILURES.corrupt, code:'PROJECT_INVALID', reason:'unusable', copySourceChanged:true} as const;
+  for (const locale of LOCALES) {
+    const changed = controlled.render('failure', {...openProps, failure, action:{kind:'error',action:'copyTo'},
+      onRetry:noAction, onRestoreBackup:noAction}, locale);
+    assert.ok(changed.includes(escapeHtml(translate(locale,'projectFile.open.copySourceChanged.body'))));
+    assert.ok(tagOf(changed,'pf-open-retry'));
+    assert.equal(tagOf(changed,'pf-open-restore'),null);
+    assert.equal(tagOf(changed,'pf-open-error'),null);
+  }
+});
+
 test('12-15 is controlled by the current open session and makes no claim without positive facts', () => {
   for (const locale of LOCALES) {
     assert.equal(controlled.render('banner', {risks: [], onDismiss: noAction}, locale), '');

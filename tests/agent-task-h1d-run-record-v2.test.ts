@@ -13,8 +13,10 @@ import {openStore} from '../packages/business/src/project-file/test-store.ts';
 import {createAgentTaskJournal} from '../packages/business/src/agent/task-journal-v2.ts';
 import {projectAgentTaskChangeDisplay} from '../packages/business/src/agent/task-display-v2.ts';
 import {taskRunRecordMessage,TASK_RUN_RECORD_BYTES,TASK_RUN_RECORD_KIND} from '../packages/business/src/agent/task-run-record-v2.ts';
+import {collectTaskProjectOverview} from '../packages/business/src/agent/task-context-observations-v2.ts';
 import type {TaskRunRecordInput} from '../packages/business/src/agent/task-run-record-v2.ts';
 import type {AgentTaskJson,AgentTaskLocale,AgentTaskStatus} from '../packages/contracts/src/agent-tasks-v2.ts';
+import {FCPXML_EXPORT_TASK_KIND} from '../packages/contracts/src/project-registry.ts';
 import {beginFixtureToolStep} from './helpers/mio-model-fixture.ts';
 
 const stamp='2026-10-28T00:00:00.000Z';
@@ -124,6 +126,82 @@ test('late background states and Changes are read locally at send time while the
  const first=f.journal.modelContextRuns(f.projectId,run.conversationId!)[0]!,frozen=taskRunRecordMessage(first.record,'en'),saved=JSON.stringify(frozen);assert.deepEqual(first.record.background.items,[{kind:'job',id:jobId,status:'queued',cost:'unknown'}]);
  f.store.put('jobs',{id:jobId,projectId:f.projectId,status:'succeeded',privatePayload:marker});f.store.tx(()=>f.journal.appendChangesInside(run.id,step.id,[{projectId:f.projectId,operation:'generation.publish',targets:[{kind:'asset',id:randomUUID(),revision:1}],before:[],after:[],reversible:false}]));
  const second=f.journal.modelContextRuns(f.projectId,run.conversationId!)[0]!;assert.equal(second.record.background.items[0]!.status,'succeeded');assert.equal(second.record.changes.total,1);assert.equal(JSON.stringify(frozen),saved);assert.equal(first.record.background.items[0]!.status,'queued');assert.ok(!JSON.stringify(second).includes(marker));
+});
+
+test('Mio projects an owned Final Cut Pro export from its saved origin and treats a missing export as unknown', t => {
+  const f = fixture(t, root => openStore(root, 5)), run = createRun(f, 'Final Cut Pro export');
+  const exportId = randomUUID(), requestId = randomUUID();
+  const step = beginFixtureToolStep(f.journal, run.id, {toolCall: {id: randomUUID(), name: 'mioon_export_fcpxml_start',
+    arguments: {name: 'Cut', copyMedia: false, destination: {kind: 'project'}}}});
+  f.journal.markDispatch(run.id, step.id);
+  const row = {id: exportId, projectId: f.projectId, requestId, title: 'Cut',
+    kind: FCPXML_EXPORT_TASK_KIND, mode: FCPXML_EXPORT_TASK_KIND, status: 'running',
+    progress: {files: 0, totalFiles: 0, bytes: 0, totalBytes: 0}, revision: 1, createdAt: stamp, updatedAt: stamp};
+  f.store.tx(() => {
+    f.store.put('exports', row);
+    f.store.db.prepare('INSERT INTO mio_job_origins(kind,jobId,runId,stepId,projectId,requestId,operation) VALUES(?,?,?,?,?,?,?)')
+      .run('export', exportId, run.id, step.id, f.projectId, requestId, 'export.fcpxml.start');
+    f.journal.completeStepInside(run.id, step.id, {result: {exportId}});
+  });
+  endRun(f, run.id, 'completed');
+  const read = () => {
+    const changes = f.store.db.prepare('SELECT total_changes() AS n');
+    const before = changes.get()!.n;
+    const view = {pending: f.journal.snapshot(run.id).backgroundPending,
+      history: f.journal.modelContextRuns(f.projectId, run.conversationId!)[0]!.record.background,
+      overview: collectTaskProjectOverview(f.store, f.projectId).counts.pendingBackground};
+    assert.equal(changes.get()!.n, before);
+    return view;
+  };
+  const history = (status: string) => ({items: [{kind: 'export', id: exportId, status}], total: 1});
+  assert.deepEqual(read(), {pending: true, history: history('running'), overview: 1});
+
+  const finished = {...row, status: 'done', revision: 2,
+    result: {bundleName: 'Cut.fcpxmld', displayPath: marker, bytes: 0, missingCount: 0}};
+  f.store.put('exports', finished);
+  assert.deepEqual(read(), {pending: false, history: history('done'), overview: 0});
+  assert.deepEqual(f.store.get('exports', exportId), finished);
+
+  const malformed = {...finished, id: randomUUID(), mode: 'timeline'};
+  const unrelated = {...finished, id: randomUUID(), kind: 'unknown', mode: 'unknown'};
+  const {result: _result, ...withoutResult} = finished;
+  const missingResult = {...withoutResult, id: randomUUID()};
+  const unfinished = [malformed, unrelated, missingResult];
+  for (const value of unfinished) f.store.put('exports', value);
+  assert.equal(read().overview, 3, 'a damaged FCP row or foreign task cannot claim the terminal FCP status');
+  const remove = f.store.db.prepare('DELETE FROM exports WHERE id=?');
+  for (const value of unfinished) {
+    assert.deepEqual(f.store.get('exports', value.id), value);
+    remove.run(value.id);
+  }
+
+  const cleanFailed = {...withoutResult, status: 'failed', error: {code: 'NOT_WRITABLE'}};
+  const cleanCancelled = {...withoutResult, status: 'cancelled'};
+  const cases: [string, boolean, (data: string, id: string) => string][] = [
+    ['duplicate request identity', true, data => `{"requestId":"${randomUUID()}",${data.slice(1)}`],
+    ['duplicate result', true, data => `{"result":null,${data.slice(1)}`],
+    ['duplicate result member', true, data => data.replace('"result":{', '"result":{"bytes":-1,')],
+    ['ordinary terminal status first', true, data => `{"status":"succeeded",${data.slice(1)}`],
+    ['FCP discriminators after other discriminators', true,
+      data => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`],
+    ['done awaiting cleanup', true, data => `{"cleanupPending":true,${data.slice(1)}`],
+    ['failed awaiting cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: true})],
+    ['failed with a numeric cleanup flag', true, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: 1})],
+    ['failed without cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id})],
+    ['cancelled without cleanup', false, (_data, id) => JSON.stringify({...cleanCancelled, id})],
+  ];
+  const insert = f.store.db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  const raw = f.store.db.prepare('SELECT data FROM exports WHERE id=?');
+  for (const [label, pending, rewrite] of cases) {
+    const id = randomUUID(), data = rewrite(JSON.stringify({...finished, id}), id);
+    insert.run(id, f.projectId, data);
+    assert.equal(read().overview, Number(pending), label);
+    assert.equal(raw.get(id)?.data, data, label);
+    remove.run(id);
+  }
+
+  remove.run(exportId);
+  assert.deepEqual(read(), {pending: true, history: history('unknown'), overview: 0});
 });
 
 test('non-array legacy change snapshots keep A6 fallback and reverted failed runs retain the historical failure category',t=>{

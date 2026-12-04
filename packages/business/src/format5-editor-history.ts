@@ -23,13 +23,14 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {AppError} from '@mioon/contracts';
 import type {
-  SequenceEditEnvelope, SequenceEditErrorCode, SequenceEditHistoryCommand, SequenceEditHistoryEntry, SequenceEditHistoryView,
+  SequenceEditEnvelope, SequenceEditErrorCode, SequenceEditFailureEvidence, SequenceEditHistoryCommand, SequenceEditHistoryEntry, SequenceEditHistoryView,
   SequenceEditPatch, SequenceEditReceipt, SequenceEditStateDelta,
 } from '@mioon/contracts/sequence-edit';
 import {
   SEQUENCE_EDIT_LIMITS, canonicalSequenceEditInput, isSequenceEditEnvelope, sequenceEditEnvelopeOperationName,
   sequenceEditHistoryEntrySchema, sequenceEditReceiptSchema,
 } from '@mioon/contracts/sequence-edit';
+import {assertHeldProjectReaderRequirements} from './project-file/reader-requirements.ts';
 import type {ProjectStore} from './project-file/store.ts';
 
 type Row = Record<string, unknown>;
@@ -116,6 +117,7 @@ function entryFromRow(row: Row): SequenceEditHistoryEntry {
 }
 
 export function readSequenceEditHistoryEntry(store: ProjectStore, actionId: string): SequenceEditHistoryEntry | null {
+  assertHeldProjectReaderRequirements(store);
   const row = store.db.prepare(`SELECT actionId,projectId,epoch,position,operation,origin,beforePatch,afterPatch,createdAt
     FROM main.editor_history_entries WHERE actionId=? AND projectId=?`).get(actionId, store.projectId) as Row | undefined;
   return row ? entryFromRow(row) : null;
@@ -135,6 +137,7 @@ function historyView(store: ProjectStore, state: SequenceEditHistoryState): Sequ
 export function prepareSequenceEditHistory(store: ProjectStore, observedEpoch?: string): {
   readonly state: SequenceEditHistoryState; readonly view: SequenceEditHistoryView;
 } {
+  assertHeldProjectReaderRequirements(store);
   let state = readStateRow(store);
   if (!state) {
     const epoch = observedEpoch ?? randomUUID();
@@ -152,6 +155,7 @@ export function patchFromEntry(entry: SequenceEditHistoryEntry): SequenceEditPat
 }
 
 export function findSequenceEditReceipt(store: ProjectStore, requestId: string): SequenceEditStoredReceipt | null {
+  assertHeldProjectReaderRequirements(store);
   const row = store.db.prepare('SELECT inputDigest,response FROM main.editor_requests WHERE requestId=? AND projectId=?')
     .get(requestId, store.projectId) as Row | undefined;
   if (!row) return null;
@@ -253,7 +257,7 @@ function evidence(entry: SequenceEditHistoryEntry, receipt: SequenceEditReceiptD
  * matches the intent). Only the immutable receipt is written; no history entry,
  * cursor revision or content stamp moves. */
 export function writeSequenceEditFailure(store: ProjectStore, envelope: SequenceEditEnvelope,
-  code: SequenceEditErrorCode): SequenceEditReceipt {
+  code: SequenceEditErrorCode, evidence?: SequenceEditFailureEvidence): SequenceEditReceipt {
   const {state, view} = prepareSequenceEditHistory(store, envelope.epoch);
   if (envelope.projectId !== store.projectId) contractInvalid('动作不属于这个项目。', {reason: 'PROJECT'});
   if (envelope.epoch !== state.epoch) contractInvalid('动作 epoch 与当前统一历史不一致。', {reason: 'EPOCH'});
@@ -264,7 +268,7 @@ export function writeSequenceEditFailure(store: ProjectStore, envelope: Sequence
   const receipt: SequenceEditReceipt = {
     version: 1, requestId: envelope.requestId, inputDigest: sequenceEditInputDigest(envelope), projectId: store.projectId,
     actionId: envelope.actionId, operation: sequenceEditEnvelopeOperationName(envelope), originSide: envelope.originSide,
-    status: 'not_applied', code, affected: {nodes: 0, edges: 0, mainTrackClips: 0, otherTrackItems: 0, subtitleCues: 0},
+    status: 'not_applied', code, ...(evidence ? {failure: evidence} : {}), affected: {nodes: 0, edges: 0, mainTrackClips: 0, otherTrackItems: 0, subtitleCues: 0},
     history: view, contentRevision: Number(content?.contentSequence ?? 0), timelineRevision,
     syncRevision: Number(sync?.revision ?? 1),
   };

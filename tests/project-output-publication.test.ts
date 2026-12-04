@@ -1,25 +1,38 @@
 import test,{type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
-import {appendFileSync,chmodSync,closeSync,existsSync,fstatSync,linkSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmSync,statSync,unlinkSync,utimesSync,writeFileSync,writeSync} from 'node:fs';
-import {open,type FileHandle} from 'node:fs/promises';
+import {appendFileSync,chmodSync,closeSync,createReadStream,existsSync,fstatSync,fsyncSync,linkSync,lstatSync,mkdirSync,mkdtempSync,openSync,readFileSync,readdirSync,renameSync,rmdirSync,rmSync,statSync,symlinkSync,truncateSync,unlinkSync,utimesSync,writeFileSync,writeSync,type BigIntStats} from 'node:fs';
+import fsPromises, {open,statfs,type FileHandle} from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+import {setImmediate as nextTurn} from 'node:timers/promises';
+import {promisify} from 'node:util';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
 import {realpathSync} from 'node:fs';
 import {createProjectFile,openProjectStore} from '../packages/business/src/project-file/index.ts';
 import {registerProjectMediaStore,registeredProjectAssetReferences} from '../packages/business/src/project-media-storage.ts';
-import {registerProjectOutputAdmission} from '../packages/business/src/project-output-owner.ts';
+import {outputFileIdentity,registerProjectOutputAdmission,sameOutputIdentity} from '../packages/business/src/project-output-owner.ts';
+import {createOutputArtifactStage,writeOutputArtifact} from '../packages/business/src/output-artifact-storage.ts';
 import {ensurePrivateDirectory} from '../packages/contracts/src/private-storage.ts';
-import {publishProjectOutput,inspectProjectOutput,readPublishedProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isPublishedProjectOutput,restorePublishedProjectOutput,setProjectOutputPublicationTestHooks} from '../packages/business/src/project-output-publication.ts';
+import {publishProjectOutput,inspectProjectOutput,readPublishedProjectOutput,markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isPublishedProjectOutput,restorePublishedProjectOutput,setProjectOutputPublicationTestHooks,discardUnregisteredFatOutput} from '../packages/business/src/project-output-publication.ts';
 import type {ProjectOutputInput,PublishedProjectOutput} from '../packages/business/src/project-output-publication.ts';
 import {png,pngChunk} from './helpers/timeline-image-fixtures.ts';
 import {mp4HeaderFixture} from './helpers/media-reference-fixtures.ts';
 import {canonicalJson} from '../packages/business/src/project-versions/document.ts';
+import {detectFatProjectVolume,requiresAllocatedProjectVolumeIdentity} from '../packages/business/src/media-reference/location.ts';
+import {appleDoubleFixture, nativeAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
+import {mockProjectMountRead,mountProjectVolumeFixture} from './helpers/project-volume-fixture.ts';
+import {testEnv} from './helpers/test-env.ts';
 
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 const bytes=png({rgba:false,extra:[pngChunk('tEXt',Buffer.from('comment\0'+'x'.repeat(150000)))]});
-function fixture(t:TestContext,kind:ProjectOutputInput['targetKind']='generated'){
- const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-pub-')),projectDir=path.join(root,'movie');mkdirSync(projectDir,{mode:0o755});
+function describeOutputStat(info:BigIntStats){
+ return {...outputFileIdentity(info),size:String(info.size),nlink:String(info.nlink),mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs)};
+}
+function fixture(t:TestContext,kind:ProjectOutputInput['targetKind']='generated',volume?:string){
+ const root=mkdtempSync(path.join(realpathSync(tmpdir()),'mioon-output-pub-'));
+ const projectDir=path.join(volume??root,volume?randomUUID():'movie');mkdirSync(projectDir,{mode:0o755});
  const projectFile=path.join(projectDir,'movie.mioon'),projectId=createProjectFile(projectFile);
  const store=openProjectStore({projectFile,locate:()=>({localDir:path.join(root,'local'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')})});
  store.put('projects',{id:projectId,name:'Publication fixture',revision:1});const release=registerProjectMediaStore(store);
@@ -37,18 +50,42 @@ function useUmask(t: TestContext, mask: number): void {
 }
 const permissionBits = (file: string): number => statSync(file).mode & 0o777;
 
+test('staged export artifacts larger than 64 MiB are published with their verified size and hash', async t => {
+ const {store, projectDir, input} = fixture(t, 'exports');
+ const sizeBytes = 64 * 1024 ** 2 + 1;
+ const stageFile = createOutputArtifactStage(store, input.owner, 'export');
+ writeFileSync(stageFile, mp4HeaderFixture('Large export'), {mode: 0o600});
+ truncateSync(stageFile, sizeBytes);
+ const hash = createHash('sha256');
+ for await (const chunk of createReadStream(stageFile)) hash.update(chunk);
+ const sha256 = hash.digest('hex');
+ const artifact = writeOutputArtifact(store, {owner: input.owner, kind: 'export', sourceIdentity: input.owner.inputHash,
+  stageFile, info: {sizeBytes, sha256, width: 1280, height: 720, duration: 1800, hasVideo: true, hasAudio: true}}, () => {});
+ const output = await publishProjectOutput(store, {...input, assetId: artifact.assetId, publicationId: artifact.publicationId,
+  stageFile, mimeType: 'video/mp4', sizeBytes, sha256});
+ assert.equal(output.reference.sizeBytes, sizeBytes);
+ assert.equal(output.reference.fullSha256, sha256);
+ assert.equal(statSync(path.join(projectDir, output.relativePath)).size, sizeBytes);
+});
+
 for (const {kind, mask, forceCopy} of [
  {kind: 'exports', mask: 0o022, forceCopy: false},
  {kind: 'generated', mask: 0o022, forceCopy: false},
  {kind: 'generated', mask: 0o002, forceCopy: true},
+ {kind: 'assets', mask: 0o002, forceCopy: true},
  {kind: 'exports', mask: 0o077, forceCopy: false},
 ] as const) test(`${kind} publication honors umask ${mask.toString(8)} with a private stage`, async t => {
- const f = fixture(t, kind), expectedMode = 0o666 & ~mask;
+ const f = fixture(t, kind), expectedMode = (kind==='assets'?0o644:0o666) & ~mask;
  useUmask(t, mask);
  let createdMode: number | undefined;
- setProjectOutputPublicationTestHooks(f.store, {forceCopy, fault(point, proof) {
+ setProjectOutputPublicationTestHooks(f.store, {forceCopy, fault(point, proof, workingFile) {
   if (point === 'after_target_create') {
-   createdMode = permissionBits(path.join(f.projectDir, proof.relativePath));
+   const finalFile = path.join(f.projectDir, proof.relativePath);
+   if (kind === 'exports') {
+    assert.ok(workingFile);
+    assert.equal(existsSync(finalFile), false);
+   } else assert.equal(workingFile,undefined,'keep the existing ordinary-volume publication path');
+   createdMode = permissionBits(workingFile ?? finalFile);
    assert.equal(permissionBits(f.input.stageFile), 0o600);
   }
  }});
@@ -115,8 +152,8 @@ function changeCtimeOnly(file: string): void {
  assert.fail('the fixture must change ctime');
 }
 
-async function outputHandlePrototype(probe: string): Promise<Pick<FileHandle, 'read' | 'sync'>> {
- const sample = await open(probe, 'r'), prototype = Object.getPrototypeOf(sample) as Pick<FileHandle, 'read' | 'sync'>;
+async function outputHandlePrototype(probe: string): Promise<Pick<FileHandle, 'read' | 'sync' | 'write'>> {
+ const sample = await open(probe, 'r'), prototype = Object.getPrototypeOf(sample) as Pick<FileHandle, 'read' | 'sync' | 'write'>;
  await sample.close();
  return prototype;
 }
@@ -159,18 +196,24 @@ function linkLegacyStage(f: ReturnType<typeof fixture>): () => string {
 }
 
 for (const kind of ['exports','generated'] as const) test(`${kind} publication accepts ctime-only changes during the final full read`, async t => {
- const f = fixture(t, kind), target = observePublicationTarget(f);
+ const f = fixture(t, kind);
+ let target = '', verificationFile = '';
+ setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
+  if (point === 'after_intent') target = path.join(f.projectDir, proof.relativePath);
+  if (point === 'after_target_create') verificationFile = workingFile ?? target;
+ }});
  let changed = false;
- await afterFullOutputRead(t, f.input.stageFile, target, file => {
+ await afterFullOutputRead(t, f.input.stageFile, () => verificationFile, file => {
   if (changed) return;
+  if (kind === 'exports') assert.equal(existsSync(target), false);
   changeCtimeOnly(file);
   changed = true;
  });
  const output = await publishProjectOutput(f.store, f.input);
  assert.ok(changed);
- assert.equal(path.join(f.projectDir, output.relativePath), target());
+ assert.equal(path.join(f.projectDir, output.relativePath), target);
  assert.equal(output.sha256, f.input.sha256);
- assert.deepEqual(readFileSync(target()), bytes);
+ assert.deepEqual(readFileSync(target), bytes);
 });
 
 test('publication accepts ctime-only changes during the private stage hash', async t => {
@@ -426,12 +469,462 @@ test('publication collisions are bounded and do not destroy the complete artifac
  assert.equal(readdirSync(path.join(f.projectDir,'生成')).length,16);assert.deepEqual(readFileSync(f.input.stageFile),bytes);assert.equal(f.store.get('assets',f.input.assetId),null);
 });
 
+for (const format of ['exFAT', 'FAT32'] as const) test(`${format} safely publishes when the mount type is wrong or unrecognized`, async t => {
+ const volume = await mountProjectVolumeFixture(t, format);
+ if (!volume) return;
+ let type = 'apfs';
+ const probe = mockProjectMountRead(t, () => `/dev/fixture on ${volume.mount} (${type}, local)\n`);
+ for (const label of ['apfs', 'third-party-exfat']) await t.test(label, async sub => {
+  type = label;
+  const f = fixture(sub, 'assets', volume.mount);
+  const calls = probe.calls;
+  assert.equal(await detectFatProjectVolume(f.projectFile), null);
+  assert.equal(probe.calls, calls + 1);
+  assert.equal(await requiresAllocatedProjectVolumeIdentity(f.projectFile), true);
+  let stagedPrivately = false;
+  setProjectOutputPublicationTestHooks(f.store, {forceCopy: true, fault(point, _proof, workingFile) {
+   if (point === 'after_target_create') stagedPrivately = workingFile !== undefined;
+  }});
+  const output = await publishProjectOutput(f.store, f.input);
+  assert.equal(stagedPrivately, true);
+  f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+  await markProjectOutputRegistered(f.store, output.publication);
+  assert.ok(f.store.get('assets', f.input.assetId));
+  assert.deepEqual(await readPublishedProjectOutput(f.store, f.key(), {maxBytes: bytes.length}), bytes);
+  assert.deepEqual(readdirSync(path.join(f.projectDir, '.mioon-export-staging')), []);
+ });
+});
+
+test('APFS publication never starts a subprocess when importing or saving generated bytes', {skip: process.platform !== 'darwin'}, async t => {
+ const outputs = [fixture(t, 'assets'), fixture(t, 'generated')];
+ const {type: startupType} = await statfs('/System/Volumes/Data');
+ assert.notEqual(startupType, 0);
+ for (const f of outputs) assert.equal((await statfs(f.projectDir)).type, startupType);
+ const methods = ['exec', 'execSync', 'execFile', 'execFileSync', 'fork', 'spawn', 'spawnSync'] as const;
+ const originals = methods.map(method => [method, childProcess[method]] as const), attempts: string[] = [];
+ try {
+  for (const method of methods) Object.defineProperty(childProcess, method, {value: () => {
+   attempts.push(method);
+   throw new Error('Unexpected subprocess during APFS publication');
+  }});
+  syncBuiltinESMExports();
+  for (const f of outputs) {
+   const output = await publishProjectOutput(f.store, f.input);
+   f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+   await markProjectOutputRegistered(f.store, output.publication);
+   assert.deepEqual(await readPublishedProjectOutput(f.store, f.key(), {maxBytes: bytes.length}), bytes);
+  }
+  assert.deepEqual(attempts, []);
+ } finally {
+  for (const [method, original] of originals) Object.defineProperty(childProcess, method, {value: original});
+  syncBuiltinESMExports();
+ }
+});
+
+test('known macOS network volumes keep ordinary publication', {skip: process.platform !== 'darwin'}, async t => {
+ const f = fixture(t, 'assets');
+ mockProjectMountRead(t, () => `//fixture/share on ${f.projectDir} (smbfs, nodev)\n`, {hideStartupType: true, hideStartupDevice: true});
+ assert.equal(await detectFatProjectVolume(f.projectFile), false);
+ assert.equal(await requiresAllocatedProjectVolumeIdentity(f.projectFile), false);
+ const output = await publishProjectOutput(f.store, f.input);
+ assert.equal(statSync(path.join(f.projectDir, output.relativePath)).nlink, 2, 'ordinary import links the source stage');
+});
+
+test('APFS imports share one timeout from an unknown mount table until the cache expires', {skip: process.platform !== 'darwin', timeout: 15_000}, async t => {
+ const f = fixture(t, 'assets');
+ const firstProbe = Promise.withResolvers<void>(), timeOut = Promise.withResolvers<never>();
+ const timeout = Object.assign(new Error('Synthetic mount command timeout'), {killed: true});
+ let now = 1_000, queries = 0;
+ t.mock.method(performance, 'now', () => now);
+ const probe = mockProjectMountRead(t, async timeoutMs => {
+  assert.equal(timeoutMs, 5_000);
+  if (++queries === 1) {firstProbe.resolve(); await timeOut.promise;}
+  throw timeout;
+ }, {hideStartupType: true});
+ const importFile = async () => {
+  const id = randomUUID(), stageFile = path.join(path.dirname(f.input.stageFile), id + '.png');
+  writeFileSync(stageFile, bytes, {mode: 0o600});
+  const output = await publishProjectOutput(f.store, {...f.input, stageFile, assetId: id,
+   owner: {...f.input.owner, id, requestId: randomUUID()}});
+  f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+  await markProjectOutputRegistered(f.store, output.publication);
+ };
+ const simultaneous = Promise.all([importFile(), importFile()]);
+ await firstProbe.promise;
+ await simultaneous;
+ await importFile();
+ assert.equal(probe.calls, 1, 'all imports finish while the query is pending');
+ now += 5_000;
+ timeOut.reject(timeout);
+ await nextTurn();
+ now += 29_999;
+ await importFile();
+ assert.equal(probe.calls, 1);
+ now += 1;
+ await importFile();
+ assert.equal(probe.calls, 2);
+ assert.equal(f.store.list('assets', f.projectId).length, 5);
+});
+
+test('APFS uses a delayed native classification only for new publications', {skip: process.platform !== 'darwin'}, async t => {
+ const f = fixture(t, 'assets'), resumed = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+ const read = fsPromises.statfs;
+ const native = t.mock.method(fsPromises, 'statfs', async (...args: Parameters<typeof read>) => {
+  if (args[0] === '/System/Volumes/Data') {entered.resolve(); await resumed.promise;}
+  return read(...args);
+ });
+ const mount = mockProjectMountRead(t, () => assert.fail('a matching native probe does not need mount'));
+ t.after(() => {resumed.resolve();native.mock.restore();syncBuiltinESMExports();});
+ syncBuiltinESMExports();
+ const kind = new Map<string, boolean>();
+ setProjectOutputPublicationTestHooks(f.store, {forceCopy: true, fault(point, proof, candidate) {
+  if (point === 'after_target_create') kind.set(proof.assetId, Boolean(candidate));
+ }});
+ const first = publishProjectOutput(f.store, f.input);
+ await entered.promise;
+ const published = await first;
+ assert.equal(kind.get(f.input.assetId), true);
+ resumed.resolve();
+ // An independently completed probe is visible only to subsequent requests.
+ await fsPromises.statfs('/System/Volumes/Data');
+ await nextTurn();
+ const assetId = randomUUID(), stageFile = path.join(path.dirname(f.input.stageFile), assetId + '.png');
+ writeFileSync(stageFile, bytes, {mode: 0o600});
+ await publishProjectOutput(f.store, {...f.input, assetId, stageFile});
+ assert.equal(kind.get(assetId), false);
+ assert.deepEqual(await publishProjectOutput(f.store, f.input), published);
+ assert.equal(mount.calls, 0);
+});
+
+test('a late APFS mount reply is invalidated when its project volume is replaced', {skip: process.platform !== 'darwin', timeout: 10_000}, async t => {
+ const f = fixture(t, 'assets'), reply = Promise.withResolvers<string>();
+ const queried = Promise.withResolvers<void>(), queriedAgain = Promise.withResolvers<void>();
+ const probe = mockProjectMountRead(t, () => {
+  if (probe.calls === 1) queried.resolve();
+  else queriedAgain.resolve();
+  return reply.promise;
+ }, {hideStartupType: true});
+ const pending = publishProjectOutput(f.store, f.input);
+ await queried.promise;
+ await pending;
+ const moved = path.join(f.root, 'moved');
+ renameSync(f.projectDir, moved);
+ mkdirSync(f.projectDir);
+ // A reply received while the project path points elsewhere must not be cached.
+ reply.resolve('');
+ await nextTurn();
+ assert.deepEqual(readdirSync(f.projectDir), []);
+ rmdirSync(f.projectDir);
+ renameSync(moved, f.projectDir);
+ await publishProjectOutput(f.store, {...f.input, assetId: randomUUID()});
+ await queriedAgain.promise;
+ assert.equal(probe.calls, 2);
+});
+
+test('closing an APFS project kills its pending mount subprocess', {skip: process.platform !== 'darwin', timeout: 10_000}, async t => {
+ const f = fixture(t, 'assets');
+ const original = childProcess.execFile, run = promisify(original);
+ const ready = Promise.withResolvers<void>();
+ const closed = Promise.withResolvers<{signal: NodeJS.Signals | null}>();
+ const signals: Array<NodeJS.Signals | number> = [];
+ const query = (_file: string, _args: string[], options: Parameters<typeof run>[2]) => {
+  const result = run(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); console.log('ready')"], {...options, env: testEnv()});
+  const child = result.child;
+  const kill = child.kill.bind(child);
+  t.mock.method(child, 'kill', (signal: NodeJS.Signals | number = 'SIGTERM') => {
+   signals.push(signal);
+   return kill(signal);
+  });
+  child.stdout?.once('data', () => ready.resolve());
+  child.once('close', (_code, signal) => closed.resolve({signal}));
+  return result;
+ };
+ const read = fsPromises.statfs;
+ const native = t.mock.method(fsPromises, 'statfs', (...args: Parameters<typeof read>) => {
+  if (args[0] === '/System/Volumes/Data') return Promise.reject(new Error('Fixture startup type unavailable'));
+  return read(...args);
+ });
+ Object.defineProperty(query, promisify.custom, {value: query, configurable: true});
+ Object.defineProperty(childProcess, 'execFile', {value: query});
+ syncBuiltinESMExports();
+ t.after(() => {childProcess.execFile = original; native.mock.restore(); syncBuiltinESMExports();});
+ await publishProjectOutput(f.store, f.input);
+ await ready.promise;
+ assert.deepEqual(signals, []);
+ f.store.close();
+ assert.deepEqual(await closed.promise, {signal: 'SIGKILL'});
+ assert.deepEqual(signals, ['SIGKILL']);
+});
+
+for(const format of ['exFAT','FAT32'] as const)test(`real ${format} media publication replays disk-full and legacy receipts without clobbering`,{timeout:120000},async t=>{
+ const volume=await mountProjectVolumeFixture(t,format);
+ if(!volume)return;
+ for(const kind of ['assets','generated'] as const)await t.test(`${kind} disk full keeps the staged bytes and exact request`,async sub=>{
+  const f=fixture(sub,kind,volume.mount);
+  let final='',candidate='',assetId='',publicationId='';
+  const remove=setProjectOutputPublicationTestHooks(f.store,{fault(point,proof,workingFile){
+   if(point!=='after_target_create')return;
+   assert.ok(workingFile);
+   candidate=workingFile;
+   final=path.join(f.projectDir,proof.relativePath);
+   ({assetId,publicationId}=proof);
+  }});
+  const prototype=await outputHandlePrototype(f.input.stageFile),original=prototype.write;
+  let diskFull:Error|undefined;
+  const patched=sub.mock.method(prototype,'write',async function(this:FileHandle,...args:unknown[]){
+   if(Number(args[3])>0&&targetInfo(this,candidate)&&!diskFull){
+    assert.equal(statSync(candidate).size,args[3]);
+    assert.equal(existsSync(final),false);
+    diskFull=Object.assign(Error('Disk is full'),{code:'ENOSPC',path:candidate});
+    throw diskFull;
+   }
+   return Reflect.apply(original,this,args);
+  });
+  try{
+   await assert.rejects(publishProjectOutput(f.store,f.input),error=>error instanceof Error&&diskFull!==undefined&&error.cause===diskFull);
+  }finally{patched.mock.restore();remove();}
+  assert.equal(f.store.get('assets',f.input.assetId),null);
+  assert.deepEqual(readdirSync(path.dirname(final)),[]);
+  assert.deepEqual(readdirSync(path.dirname(candidate)),[]);
+  assert.deepEqual(readFileSync(f.input.stageFile),bytes);
+  const output=await publishProjectOutput(f.store,f.input);
+  assert.equal(output.publication.assetId,assetId);
+  assert.equal(output.publication.publicationId,publicationId);
+  assert.deepEqual(readFileSync(path.join(f.projectDir,output.relativePath)),bytes);
+  f.store.tx(()=>{assertPublishedProjectOutput(f.store,output.publication);f.register(output);});
+  await markProjectOutputRegistered(f.store,output.publication);
+  assert.equal(f.store.list('assets',f.projectId).length,1);
+  assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+ });
+ for(const state of ['owned', 'orphan-companion', 'same-inode-rewrite', 'complete-stage', 'missing-stage'] as const)await t.test(`legacy ${state} output is recovered without claiming an unrelated file`,async sub=>{
+  const owned = state === 'owned' || state === 'orphan-companion';
+  const f=fixture(sub,owned?'assets':'generated',volume.mount);
+  let final='',receiptFile='';
+  const stop=Error('Stop before copying a legacy output');
+  const remove=setProjectOutputPublicationTestHooks(f.store,{fault(point,proof){
+   if(point!=='after_intent')return;
+   final=path.join(f.projectDir,proof.relativePath);
+   receiptFile=path.join(f.store.tempDir,'publications',`${proof.publicationId}.json`);
+   throw stop;
+  }});
+  try{await assert.rejects(publishProjectOutput(f.store,f.input),stop);}finally{remove();}
+  const receipt=JSON.parse(readFileSync(receiptFile,'utf8')) as Record<string,unknown>;
+  const rewrite = state === 'same-inode-rewrite';
+  const payload=owned || rewrite ? bytes.subarray(0,65536) : bytes;
+  const writeLegacyFile=()=>{
+   const fd=openSync(final,'wx',0o644);
+   try{
+    const empty=fstatSync(fd,{bigint:true});
+    writeFileSync(fd,payload);
+    const written=fstatSync(fd,{bigint:true});
+    fsyncSync(fd);
+    const synced=fstatSync(fd,{bigint:true}), visibleWhileOpen=lstatSync(final,{bigint:true});
+    return {empty,written,synced,visibleWhileOpen};
+   }finally{closeSync(fd);}
+  };
+  const {empty,written,synced,visibleWhileOpen}=writeLegacyFile();
+  const orphan = state === 'orphan-companion' ? appleDoubleFixture(final) : undefined;
+  if (state === 'owned') {
+   const incidental = path.join(path.dirname(final), '._' + path.basename(final));
+   if (existsSync(incidental)) unlinkSync(incidental);
+  }
+  // Recovery uses a closed pathname. FAT may report different facts on the
+  // still-open writer, so use the closed file to seed the provably owned case.
+  const closed=lstatSync(final,{bigint:true});
+  const emptyIdentity=outputFileIdentity(empty), closedIdentity=outputFileIdentity(closed);
+  const targetIdentity=owned || rewrite ?closedIdentity:sameOutputIdentity(emptyIdentity,closedIdentity)
+   ?{...emptyIdentity,ino:String(BigInt(emptyIdentity.ino)-1n)}:emptyIdentity;
+  writeFileSync(receiptFile,JSON.stringify({...receipt,phase:'copying',mode:'copy',targetIdentity}));
+  const retained = Buffer.from(payload);
+  if (rewrite) {
+   retained[0] = retained[0]! ^ 0xff;
+   const fd=openSync(final,'r+');
+   try {assert.equal(writeSync(fd,retained,0,retained.length,0),retained.length);fsyncSync(fd);} finally {closeSync(fd);}
+  }
+  const beforeRecovery=lstatSync(final,{bigint:true});
+  sub.diagnostic(`legacy ${format} file identity ${JSON.stringify({empty:describeOutputStat(empty),written:describeOutputStat(written),
+   synced:describeOutputStat(synced),visibleWhileOpen:describeOutputStat(visibleWhileOpen),closed:describeOutputStat(closed),
+   receipt:targetIdentity,beforeRecovery:describeOutputStat(beforeRecovery)})}`);
+  assert.equal(beforeRecovery.size,BigInt(payload.length));
+  assert.equal(sameOutputIdentity(targetIdentity,outputFileIdentity(beforeRecovery)),owned || rewrite);
+  if (orphan) {
+   const original = readFileSync(orphan), identity = outputFileIdentity(lstatSync(orphan, {bigint: true}));
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'OUTPUT_COMPANION_CONFLICT'});
+   assert.deepEqual(readFileSync(final), payload);
+   assert.deepEqual(outputFileIdentity(lstatSync(final, {bigint: true})), closedIdentity);
+   assert.deepEqual(readFileSync(orphan), original);
+   assert.deepEqual(outputFileIdentity(lstatSync(orphan, {bigint: true})), identity);
+  } else if(owned){
+   const output=await publishProjectOutput(f.store,f.input);
+   assert.equal(output.relativePath,path.relative(f.projectDir,final));
+   assert.deepEqual(readFileSync(final),bytes);
+   assert.deepEqual(readdirSync(path.dirname(final)).filter(name=>!name.startsWith('._')),[path.basename(final)]);
+  }else{
+   const identity=outputFileIdentity(statSync(final,{bigint:true}));
+   if (state === 'missing-stage') {
+    unlinkSync(f.input.stageFile);
+    const terminal = {code:'INVALID_MEDIA',details:{publicationFailure:'stage-identity'}};
+    await assert.rejects(inspectProjectOutput(f.store,f.key()), terminal);
+    await assert.rejects(publishProjectOutput(f.store,f.input), terminal);
+    assert.equal(JSON.parse(readFileSync(receiptFile,'utf8')).failure, undefined);
+   } else {
+    assert.equal(await inspectProjectOutput(f.store,f.key()), null);
+    const output = await publishProjectOutput(f.store,f.input);
+    const saved = JSON.parse(readFileSync(receiptFile,'utf8'));
+    assert.equal(saved.attempt, 2);
+    assert.deepEqual(saved.abandoned, [path.relative(f.projectDir, final)]);
+    assert.notEqual(output.relativePath,path.relative(f.projectDir,final));
+    assert.deepEqual(readFileSync(path.join(f.projectDir,output.relativePath)),bytes);
+    assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+    if (rewrite) {
+     f.store.tx(() => {assertPublishedProjectOutput(f.store, output.publication); f.register(output);});
+     await markProjectOutputRegistered(f.store, output.publication);
+     assert.deepEqual(await publishProjectOutput(f.store,f.input),output);
+    }
+   }
+   assert.deepEqual(outputFileIdentity(statSync(final,{bigint:true})),identity);
+   assert.deepEqual(readFileSync(final),retained);
+  }
+  assert.equal(f.store.list('assets',f.projectId).length,rewrite ? 1 : 0);
+ });
+ for (const damage of ['json','duplicate','oversized','unsafe'] as const) await t.test(`invalid ${damage} sidecar confers no recovery authority`, async sub => {
+  const f = fixture(sub, 'generated', volume.mount);
+  let publicationId = '';
+  const stop = Error('Keep the original primary receipt');
+  const remove = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof) {
+   if (point === 'after_intent') {publicationId = proof.publicationId; throw stop;}
+  }});
+  try {await assert.rejects(publishProjectOutput(f.store, f.input), stop);} finally {remove();}
+  const main = path.join(f.store.tempDir, 'publications', publicationId + '.json'), raw = readFileSync(main);
+  const directory = path.join(f.store.tempDir, 'publication-recovery-v1'), file = path.join(directory, publicationId + '.json');
+  const digest = sha(raw), foreign = path.join(f.root, 'foreign.txt');
+  const bad = damage === 'duplicate' ? JSON.stringify({version: 1, records: [{digest, failure: 'target-identity'}, {digest, privateCopy: true}]})
+   : damage === 'oversized' ? 'x'.repeat(4097) : '{bad';
+  if (damage === 'unsafe') {unlinkSync(file);writeFileSync(foreign, bad);symlinkSync(foreign, file);}
+  else writeFileSync(file, bad);
+  assert.equal(await inspectProjectOutput(f.store, f.key()), null);
+  if (damage === 'unsafe') {
+   await assert.rejects(publishProjectOutput(f.store, f.input), {code: 'INVALID_MEDIA', details: {publicationFailure: 'sidecar-unavailable'}});
+   assert.ok(lstatSync(file).isSymbolicLink());
+   assert.equal(readFileSync(foreign, 'utf8'), bad);
+   assert.deepEqual(readFileSync(main), raw);
+   assert.deepEqual(readdirSync(path.join(f.projectDir, '生成')), []);
+  } else {
+   const output = await publishProjectOutput(f.store, f.input);
+   assert.equal(output.publication.publicationId, publicationId);
+   assert.deepEqual(await readPublishedProjectOutput(f.store, f.key(), {maxBytes: bytes.length}), bytes);
+   const quarantined = readdirSync(directory).filter(name => name.startsWith('corrupt-'));
+   assert.equal(quarantined.length, 1);
+   assert.equal(readFileSync(path.join(directory, quarantined[0]!, path.basename(file)), 'utf8'), bad);
+   const receipt = JSON.parse(readFileSync(main, 'utf8'));
+   assert.equal(receipt.privateCopy, undefined);assert.equal(receipt.failure, undefined);
+   f.register(output);await markProjectOutputRegistered(f.store, output.publication);
+   assert.deepEqual(await publishProjectOutput(f.store, f.input), output);
+  }
+ });
+ await t.test('rollback after private install and before registration',async t=>{
+  const f=fixture(t,'generated',volume.mount),published=await publishProjectOutput(f.store,f.input);
+  const final=path.join(f.projectDir,published.relativePath);
+  let receiptReset=false;
+  await discardUnregisteredFatOutput(f.store,published.publication,()=>{
+   assert.ok(existsSync(final));receiptReset=true;
+  });
+  assert.equal(receiptReset,true);
+  assert.deepEqual(readdirSync(path.dirname(final)),[]);
+  assert.deepEqual(readFileSync(f.input.stageFile),bytes);
+  const replay=await publishProjectOutput(f.store,f.input);
+  assert.deepEqual(replay.publication,published.publication);
+  assert.deepEqual(readFileSync(final),bytes);
+  f.register(replay);
+  await discardUnregisteredFatOutput(f.store,replay.publication,()=>assert.fail('a committed asset cannot be rolled back'));
+  assert.deepEqual(readFileSync(final),bytes);
+ });
+});
+
 function videoExport(f: ReturnType<typeof fixture>, displayName: string, payload: Buffer): ProjectOutputInput {
  const assetId = randomUUID(), stageFile = path.join(path.dirname(f.input.stageFile), `${assetId}.mp4`);
  writeFileSync(stageFile, payload, {mode: 0o600, flag: 'wx'});
  return {...f.input, owner: {...f.input.owner, id: randomUUID(), requestId: randomUUID()}, assetId, stageFile,
   mimeType: 'video/mp4', sha256: sha(payload), sizeBytes: payload.length, displayName};
 }
+
+test('a disk-full error after the first export copy block leaves no final file or temporary candidate', async t => {
+ const f = fixture(t, 'exports');
+ const payload = Buffer.concat([mp4HeaderFixture('Export that exceeds the available disk space'), Buffer.alloc(150000, 1)]);
+ const input = videoExport(f, 'Mioon混剪', payload);
+ let final = '', candidate = '';
+ setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
+  if (point === 'after_target_create') {
+   assert.ok(workingFile);
+   candidate = workingFile;
+   final = path.join(f.projectDir, proof.relativePath);
+  }
+ }});
+ const prototype = await outputHandlePrototype(input.stageFile), original = prototype.write;
+ let failure: Error | undefined;
+ t.mock.method(prototype, 'write', async function(this: FileHandle, ...args: unknown[]) {
+  const position = args[3];
+  if (typeof position === 'number' && position > 0 && targetInfo(this, candidate)) {
+   assert.equal(statSync(candidate).size, position);
+   assert.equal(existsSync(final), false);
+   failure = Object.assign(Error('Disk is full'), {code: 'ENOSPC', path: candidate});
+   throw failure;
+  }
+  return await Reflect.apply(original, this, args);
+ });
+ const register = t.mock.fn(f.register);
+ await assert.rejects(publishProjectOutput(f.store, input, {}, register), error =>
+  error instanceof Error && failure !== undefined && error.cause === failure);
+ assert.equal(register.mock.callCount(), 0);
+ assert.equal(f.store.get('assets', input.assetId), null);
+ assert.deepEqual(readdirSync(path.dirname(final)), []);
+ assert.equal(existsSync(candidate), false);
+ assert.deepEqual(readFileSync(input.stageFile), payload);
+});
+
+for (const change of ['none', 'replace', 'rewrite'] as const) test(`export rollback after installation with ${change}`, async t => {
+ const f = fixture(t, 'exports');
+ const payload = mp4HeaderFixture('Verified export before database commit');
+ const input = videoExport(f, 'Mioon混剪', payload);
+ const sentinel = Error('Fail after installation and before database commit');
+ let final = '', candidate = '', retainedIdentity: ReturnType<typeof outputFileIdentity> | undefined;
+ const retained = Buffer.from(payload);
+ setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
+  if (point === 'after_final') {
+   assert.ok(workingFile);
+   candidate = workingFile;
+   final = path.join(f.projectDir, proof.relativePath);
+   assert.equal(existsSync(final), false);
+   assert.deepEqual(readFileSync(candidate), payload);
+  }
+  if (point === 'after_install') {
+   assert.equal(f.store.db.isTransaction, true);
+   assert.ok(f.store.get('assets', input.assetId));
+   assert.deepEqual(readFileSync(final), payload);
+   if (change === 'replace') {
+    renameSync(final, path.join(f.root, 'displaced-output.mp4'));
+    writeFileSync(final, payload, {flag: 'wx'});
+    retainedIdentity = outputFileIdentity(statSync(final, {bigint: true}));
+   } else if (change === 'rewrite') {
+    retainedIdentity = outputFileIdentity(statSync(final, {bigint: true}));
+    retained[0] = retained[0]! ^ 0xff;
+    const fd = openSync(final, 'r+');
+    try {assert.equal(writeSync(fd, retained, 0, retained.length, 0), retained.length); fsyncSync(fd);}
+    finally {closeSync(fd);}
+   }
+   throw sentinel;
+  }
+ }});
+ await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), error => error === sentinel);
+ assert.equal(f.store.get('assets', input.assetId), null);
+ assert.equal(existsSync(candidate), false);
+ if (change !== 'none') {
+  assert.deepEqual(outputFileIdentity(statSync(final, {bigint: true})), retainedIdentity);
+  assert.deepEqual(readFileSync(final), retained);
+ } else assert.deepEqual(readdirSync(path.dirname(final)), []);
+ assert.deepEqual(readFileSync(input.stageFile), payload);
+});
 
 test('concurrent exports use separate numbered filenames without replacing any existing file', async t => {
  const f = fixture(t, 'exports'), directory = path.join(f.projectDir, '导出');
@@ -523,4 +1016,50 @@ test('a registered output keeps its visible inode epoch stable while asynchronou
  const ready=statSync(final,{bigint:true}),read=registeredProjectAssetReferences(f.projectDir)!.read(f.input.assetId,{maxBytes:bytes.length,expectedSha256:f.input.sha256,expectedReferenceRevision:1});
  await registered;assert.deepEqual((await read).bytes,bytes);
  const finished=statSync(final,{bigint:true});for(const key of ['dev','ino','size','mtimeNs','ctimeNs','nlink'] as const)assert.equal(finished[key],ready[key],`a ready result must not acquire a later ${key} change from private cleanup`);
+});
+
+for (const format of ['exFAT', 'FAT32'] as const) test(`publication protects orphan and rewritten AppleDouble files on ${format}`, {
+  timeout: 90_000,
+}, async t => {
+  const volume = await mountProjectVolumeFixture(t, format);
+  if (!volume) return;
+  for (const scenario of ['orphan before install', 'appeared at public location', 'rewritten before proof', 'rewritten during rollback'] as const) await t.test(scenario, async sub => {
+    const f = fixture(sub, 'exports', volume.mount);
+    const payload = mp4HeaderFixture('AppleDouble rollback');
+    const input = videoExport(f, 'Protected', payload);
+    let file = '', companion = '', companionBytes: Buffer | undefined, companionIdentity: ReturnType<typeof outputFileIdentity> | undefined;
+    let visibleIdentity: ReturnType<typeof outputFileIdentity> | undefined;
+    const clear = setProjectOutputPublicationTestHooks(f.store, {fault(point, proof, workingFile) {
+      file = path.join(f.projectDir, proof.relativePath);
+      if (point === 'after_target_identity' && (scenario === 'rewritten before proof' || scenario === 'rewritten during rollback'))
+        nativeAppleDoubleFixture(workingFile!, 'before install');
+      if (point === 'after_final' && scenario === 'orphan before install') {
+        companion = appleDoubleFixture(file);
+        companionBytes = readFileSync(companion);
+        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+      }
+      if (point === 'after_visible_create' && (scenario === 'rewritten before proof' || scenario === 'appeared at public location') ||
+          point === 'after_install' && scenario === 'rewritten during rollback') {
+        companion = nativeAppleDoubleFixture(file, 'external value written after install');
+        companionBytes = readFileSync(companion);
+        companionIdentity = outputFileIdentity(lstatSync(companion, {bigint: true}));
+        visibleIdentity = outputFileIdentity(lstatSync(file, {bigint: true}));
+      }
+      if (point === 'after_install' && (scenario === 'rewritten before proof' || scenario === 'rewritten during rollback'))
+        throw Error('Stop before database commit');
+    }});
+    try {
+      await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), {code: 'OUTPUT_COMPANION_CONFLICT'});
+      await assert.rejects(publishProjectOutput(f.store, input, {}, f.register), {code: 'OUTPUT_COMPANION_CONFLICT'});
+    } finally {clear();}
+    assert.equal(f.store.get('assets', input.assetId), null);
+    if (scenario === 'orphan before install') assert.equal(existsSync(file), false);
+    else {
+      assert.deepEqual(readFileSync(file), payload);
+      assert.deepEqual(outputFileIdentity(lstatSync(file, {bigint: true})), visibleIdentity);
+    }
+    assert.deepEqual(readFileSync(companion), companionBytes);
+    assert.deepEqual(outputFileIdentity(lstatSync(companion, {bigint: true})), companionIdentity);
+    assert.deepEqual(readFileSync(input.stageFile), payload);
+  });
 });

@@ -9,14 +9,14 @@ import {bindAgentTaskJobInside,assertAgentTaskJobEffect,withAgentTaskJobOrigin,r
 import {createComfyAdmission,COMFY_MODULE_UNAVAILABLE_MESSAGE} from './comfy/admission.ts';
 import {randomUUID,createHash} from 'node:crypto';
 import type {DatabaseSync,SQLInputValue} from 'node:sqlite';
-import {IMAGE_LIMITS,IMAGE_MODELS,IMAGE_FIXED_OPTIONS,IMAGE_MUTATION_OPERATIONS,IMAGE_UNRESOLVED_STATES,isImageMutationResponse} from '@mioon/contracts';
+import {IMAGE_LIMITS,IMAGE_MODELS,IMAGE_FIXED_OPTIONS,IMAGE_MUTATION_OPERATIONS,IMAGE_OUTPUT_RECOVERY_FAILED,IMAGE_UNRESOLVED_STATES,isImageMutationResponse} from '@mioon/contracts';
 import {createImageHistoryReaders,imageServiceMessages as messages,imageServiceError as error} from './images/history.ts';
 import type {ImageHistoryReaders,ImageHistoryTask,ImageGroupView,ImageTaskView,ImageGenerationView} from './images/history.ts';
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {createImageEditSourceResolver,imageEditFields} from './images/edit-source.ts';
 import type {ImageEditSourceResolver,VerifiedEditSource} from './images/edit-source.ts';
 import {createImageStorage} from './image-storage.ts';
-import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs} from './project-output-publication.ts';
+import {markProjectOutputRegistered,assertPublishedProjectOutput,registerVerifiedProjectOutputs,isUnrecoverableProjectOutput,isProjectOutputCompanionConflict,discardUnregisteredFatOutput} from './project-output-publication.ts';
 import type {ImageReceipt,ImageStorageTask} from './image-storage.ts';
 import {createMockImageAdapter} from './images/adapter.ts';
 import type {ImageAdapterResult} from './images/adapter.ts';
@@ -44,6 +44,8 @@ import {IMAGE_REVIEW_DESTINATION} from '../../contracts/src/image-reviews.ts';
 import type {OutputLocale} from '../../contracts/src/output-locale.ts';
 import {generatedImageAssetName,recordOutputLocale} from './output-asset-names.ts';
 import {GENERATION_SERVICE_UNAVAILABLE,generationServiceUnavailable} from './provider-registry.ts';
+import {isProjectId} from '../../contracts/src/project-file.ts';
+import {IMAGE_TASK_STATE_TRANSITION_SQL} from './project-file/schema/domains/tasks.ts';
 
 type ImageSettingsService=Awaited<ReturnType<typeof createImageSettings>>;
 type CustomImageSettingsV2=Awaited<ReturnType<typeof createCustomImageSettingsV2>>;
@@ -231,6 +233,31 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   if(release){const g=reader(value.row.projectId).group(value.row.groupId);maxRevision(g.revision);if(g.activeTaskId!==value.row.id)invalid();db.prepare('UPDATE image_groups SET activeTaskId=NULL,headVersionId=?,revision=revision+1,updatedAt=? WHERE id=? AND projectId=? AND revision=?').run(headVersionId??g.headVersionId,timestamp,g.id,g.projectId,g.revision);}
   return task(value.row.projectId,value.row.id,{shallow:true});
  }
+ const terminalOutputError = (code: unknown): code is typeof IMAGE_OUTPUT_RECOVERY_FAILED | 'OUTPUT_COMPANION_CONFLICT' =>
+  code===IMAGE_OUTPUT_RECOVERY_FAILED||code==='OUTPUT_COMPANION_CONFLICT';
+ function finishUnrecoverableOutput(target: ImageHistoryTask, cause: unknown): void {
+  const {id,projectId,revision,state,stagedReceipt}=target.row;
+  const errorCode=isProjectOutputCompanionConflict(cause)?'OUTPUT_COMPANION_CONFLICT':IMAGE_OUTPUT_RECOVERY_FAILED;
+  const name='image_task_state_transitions';
+  if (!db.isTransaction || !isProjectId(id) || !isProjectId(projectId) || !Number.isSafeInteger(revision) ||
+      state!=='persisting' || !stagedReceipt) return invalid();
+  const definition=db.prepare("SELECT sql FROM main.sqlite_schema WHERE type='trigger' AND name=?").get(name)?.sql;
+  if (definition!==IMAGE_TASK_STATE_TRANSITION_SQL) return invalid();
+
+  // The published history manifest is shared by existing projects. Extend
+  // its guard for this exact row and revision only, then restore it before
+  // the outer synchronous transaction commits. A rollback restores both
+  // the original guard and any partial task/group changes.
+  const canonical=definition.replace('CREATE TRIGGER ', 'CREATE TRIGGER main.');
+  const before="\n (OLD.state='queued'";
+  if (!canonical.includes(before)) return invalid();
+  const terminal=`\n (OLD.id='${id}' AND OLD.projectId='${projectId}' AND OLD.revision=${revision}
+   AND OLD.state='persisting' AND NEW.state='failed' AND NEW.errorCode='${errorCode}'
+   AND NEW.stagedReceipt IS OLD.stagedReceipt AND NEW.dispatched IS OLD.dispatched AND NEW.versionId IS NULL) OR`;
+  db.exec(`DROP TRIGGER main.${name}; ${canonical.replace(before, terminal + before)}`);
+  change(target,{state:'failed',errorCode},{release:true,allowStopped:true});
+  db.exec(`DROP TRIGGER main.${name}; ${canonical}`);
+ }
  const count=(table: string,where: string,args: readonly SQLInputValue[],cap: number): number=>{
   const value=db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM ${table}${where?' WHERE '+where:''} LIMIT ?)`).get(...args,cap+1)?.n;
   return typeof value==='number'?value:0;
@@ -279,6 +306,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
     if(!['queued','interrupted_before_dispatch'].includes(target.row.state)||target.dto.dispatched)fail('IMAGE_STATE_CONFLICT');
     value=change(target,{state:'cancelled_before_dispatch',errorCode:null},{release:true}).dto;
    }else{
+    if(target.row.state==='failed'&&terminalOutputError(target.dto.errorCode))fail(target.dto.errorCode);
     if(!['local_result_error','outcome_unknown'].includes(target.row.state))fail('IMAGE_STATE_CONFLICT');
     const receipt=asReceipt(target.receipt)??storage.readReceipt(stageTask(target));if(!receipt)fail('IMAGE_RESULT_INVALID');
     value=change(target,{state:'persisting',stagedReceipt:target.row.stagedReceipt??canonical(receipt),errorCode:null}).dto;
@@ -291,7 +319,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
  // Async edit preflights cannot prove durable nonacceptance from a missing row.
  // Keep their original key; only the existing synchronous legacy refusal path
  // emits operation-bound absence evidence.
- const proofCodes=new Set([GENERATION_SERVICE_UNAVAILABLE,'IMAGE_LIVE_DISABLED','IMAGE_REVIEW_REQUIRED','IMAGE_CAPACITY','IMAGE_QUEUE_FULL','IMAGE_GROUP_BUSY','IMAGE_REVISION_CONFLICT','IMAGE_STATE_CONFLICT','IMAGE_RESULT_INVALID']);
+ const proofCodes=new Set([GENERATION_SERVICE_UNAVAILABLE,'IMAGE_LIVE_DISABLED','IMAGE_REVIEW_REQUIRED','IMAGE_CAPACITY','IMAGE_QUEUE_FULL','IMAGE_GROUP_BUSY','IMAGE_REVISION_CONFLICT','IMAGE_STATE_CONFLICT','IMAGE_RESULT_INVALID',IMAGE_OUTPUT_RECOVERY_FAILED,'OUTPUT_COMPANION_CONFLICT']);
  function notAccepted(cause: unknown,operation: string,input: ImageMutationInput): void {
   const code=property(cause,'code');
   if(input.purpose!=='edit'&&typeof code==='string'&&proofCodes.has(code)&&!db.isTransaction){
@@ -317,7 +345,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   if(replay){if(approval)reviews.verifyReplay(toInput(input),replay.id,approval);return replay;}
   if(operation==='image.generate')assertMockAllowed(input.providerId);
   const target=operation==='image.generate'?null:task(input.projectId as string,input.taskId as string),generation=target?.input??input;
-  if(generation.purpose!=='edit')return mutate(operation,input,approval,undefined,outputLocale);
+  if(generation.purpose!=='edit'||terminalOutputError(target?.dto.errorCode))return mutate(operation,input,approval,undefined,outputLocale);
   const expected=target?.snapshot.sourceImage??(approval?reviews.sourceForApproval(approval):undefined);
   return editSources.verify(toInput(generation as ImageGenerationView),expected).then((verified: VerifiedEditSource)=>{editSources.assertCurrent(toInput(generation as ImageGenerationView),verified);return mutate(operation,input,approval,verified,outputLocale);});
  }
@@ -327,29 +355,38 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
   const target=current(original),receipt=asReceipt(target.receipt);reviewBinding(target);if(!receipt)fail('IMAGE_RESULT_INVALID');
   const source=target.input.purpose==='edit'?await editSources.verify(toInput(target.input),target.snapshot.sourceImage):null;
   const check=(): ImageHistoryTask=>{const latest=current(target);if(source)editSources.assertCurrent(toInput(latest.input),source);return latest;};
-  const file=await storage.publish(stageTask(target),receipt,check);check();fault('after_media_publication',{taskId:target.row.id});
-  check();
-  const referenceFields=isProjectStore(store)?await referenceForPublishedMedia(store,path.join(store.root,file.relativePath),{sha256:receipt.sha256,beforeEffect:()=>{check();}}):null;
-  const commit=()=>tx(()=>{
-   const latest=current(target);if(source)editSources.assertOwned(toInput(latest.input),source.descriptor);if(isProjectStore(store)&&file.publication)assertPublishedProjectOutput(store,file.publication,{beforeEffect:()=>{check();}});const g=group(latest.row.projectId,latest.row.groupId);if(g.activeTaskId!==latest.row.id)invalid();
-   const maximum=Number(db.prepare('SELECT max(number) AS n FROM image_versions WHERE groupId=?').get(g.id)?.n??0);maxRevision(maximum);const timestamp=now();
-   const asset={id:receipt.assetId,projectId:g.projectId,name:generatedImageAssetName(db,latest.row.id,g.projectId,g.name,maximum+1),mimeType:'image/png',sha256:receipt.sha256,width:receipt.width,height:receipt.height,sizeBytes:receipt.byteLength,...(referenceFields??{relativePath:file.relativePath}),...(file.publication?{publication:file.publication}:{}),url:`/media/${receipt.assetId}`,provenance:receipt.isMock?'synthetic-mock':'generated',createdAt:timestamp};
-   const version={id:receipt.versionId,projectId:g.projectId,groupId:g.id,taskId:latest.row.id,number:maximum+1,assetId:asset.id,sha256:receipt.sha256,mimeType:'image/png',width:receipt.width,height:receipt.height,byteLength:receipt.byteLength,isMock:receipt.isMock,providerId:latest.snapshot.providerId,model:latest.snapshot.model,options:latest.snapshot.options,...imageEditFields(latest.snapshot),createdAt:timestamp};
-   db.prepare('INSERT INTO assets(id,projectId,data) VALUES(?,?,?)').run(asset.id,asset.projectId,JSON.stringify(asset));
-   db.prepare('INSERT INTO image_versions(id,projectId,groupId,taskId,number,assetId,data) VALUES(?,?,?,?,?,?,?)').run(version.id,g.projectId,g.id,latest.row.id,version.number,asset.id,JSON.stringify(version));
-   const completed=change(latest,{state:'succeeded',versionId:version.id,errorCode:null},{release:true,headVersionId:version.id});
-   (createOwnedMediaGraphReader(db,g.projectId) as unknown as {asset(id: string): unknown}).asset(asset.id);
-   resultListeners.get(db)?.({projectId:g.projectId,requestId:latest.row.requestId,taskId:latest.row.id,versionId:version.id,assetId:asset.id});
-   fault('before_result_commit',{taskId:latest.row.id});return completed;
-  });
-  const publication = file.publication;
-  const result = isProjectStore(store) && publication
-    ? await registerVerifiedProjectOutputs(store, {beforeEffect: check}, () => {
-      const completed = commit();
-      return markProjectOutputRegistered(store, publication, {beforeEffect: owner})
-        .catch(() => {/* A committed result can reconcile a retained publication intent. */}).then(() => completed);
-    }) : commit();
-  try{storage.discardStagedPng(stageTask(result),()=>{current(result);});}catch{/* A retained private stage is safe; never undo a committed result. */}
+  const file=await storage.publish(stageTask(target),receipt,check);
+  try {
+   check();fault('after_media_publication',{taskId:target.row.id});
+   check();
+   const referenceFields=isProjectStore(store)?await referenceForPublishedMedia(store,path.join(store.root,file.relativePath),{sha256:receipt.sha256,beforeEffect:()=>{check();}}):null;
+   const commit=()=>tx(()=>{
+    const latest=current(target);if(source)editSources.assertOwned(toInput(latest.input),source.descriptor);if(isProjectStore(store)&&file.publication)assertPublishedProjectOutput(store,file.publication,{beforeEffect:()=>{check();}});const g=group(latest.row.projectId,latest.row.groupId);if(g.activeTaskId!==latest.row.id)invalid();
+    const maximum=Number(db.prepare('SELECT max(number) AS n FROM image_versions WHERE groupId=?').get(g.id)?.n??0);maxRevision(maximum);const timestamp=now();
+    const asset={id:receipt.assetId,projectId:g.projectId,name:generatedImageAssetName(db,latest.row.id,g.projectId,g.name,maximum+1),mimeType:'image/png',sha256:receipt.sha256,width:receipt.width,height:receipt.height,sizeBytes:receipt.byteLength,...(referenceFields??{relativePath:file.relativePath}),...(file.publication?{publication:file.publication}:{}),url:`/media/${receipt.assetId}`,provenance:receipt.isMock?'synthetic-mock':'generated',createdAt:timestamp};
+    const version={id:receipt.versionId,projectId:g.projectId,groupId:g.id,taskId:latest.row.id,number:maximum+1,assetId:asset.id,sha256:receipt.sha256,mimeType:'image/png',width:receipt.width,height:receipt.height,byteLength:receipt.byteLength,isMock:receipt.isMock,providerId:latest.snapshot.providerId,model:latest.snapshot.model,options:latest.snapshot.options,...imageEditFields(latest.snapshot),createdAt:timestamp};
+    db.prepare('INSERT INTO assets(id,projectId,data) VALUES(?,?,?)').run(asset.id,asset.projectId,JSON.stringify(asset));
+    db.prepare('INSERT INTO image_versions(id,projectId,groupId,taskId,number,assetId,data) VALUES(?,?,?,?,?,?,?)').run(version.id,g.projectId,g.id,latest.row.id,version.number,asset.id,JSON.stringify(version));
+    const completed=change(latest,{state:'succeeded',versionId:version.id,errorCode:null},{release:true,headVersionId:version.id});
+    (createOwnedMediaGraphReader(db,g.projectId) as unknown as {asset(id: string): unknown}).asset(asset.id);
+    resultListeners.get(db)?.({projectId:g.projectId,requestId:latest.row.requestId,taskId:latest.row.id,versionId:version.id,assetId:asset.id});
+    fault('before_result_commit',{taskId:latest.row.id});return completed;
+   });
+   const publication = file.publication;
+   const result = isProjectStore(store) && publication
+     ? await registerVerifiedProjectOutputs(store, {beforeEffect: check}, () => {
+       const completed = commit();
+       return markProjectOutputRegistered(store, publication, {beforeEffect: owner})
+         .catch(() => {/* A committed result can reconcile a retained publication intent. */}).then(() => completed);
+     }) : commit();
+   try{storage.discardStagedPng(stageTask(result),()=>{current(result);});}catch{/* A retained private stage is safe; never undo a committed result. */}
+  } catch (error) {
+   if (isProjectStore(store) && file.publication) {
+    try {await discardUnregisteredFatOutput(store, file.publication);}
+    catch (rollback) {if (isProjectOutputCompanionConflict(rollback)) throw rollback;}
+   }
+   throw error;
+  }
  }
  const remote=createComfyRemoteServices(store,{signal,owner,readTask:(projectId: string,taskId: string)=>task(projectId,taskId) as unknown as ComfyRemoteTask,readReview:(projectId: string,taskId: string)=>reviews.getForTask(projectId,taskId),connector:comfyConnector as unknown as ComfyRemoteConnector,admission:comfyAdmission,fault,
   failTask:(target: ComfyRemoteTask)=>change(target as unknown as ImageHistoryTask,{state:'failed',errorCode:'COMFY_EXECUTION_FAILED'},{release:true}),
@@ -357,7 +394,7 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
    let original=current(target as unknown as ImageHistoryTask);const check=(): ImageHistoryTask=>{claim();return current(original);};
    try{check();const receipt=await storage.stage(stageTask(original),candidate,check);fault('after_result_manifest',{taskId:original.row.id});
     original=tx(()=>{check();return change(original,{state:'persisting',stagedReceipt:canonical(receipt),errorCode:null});});fault('after_result_receipt',{taskId:original.row.id});await finalize(original);
-   }catch(cause){if(isBackgroundTaskIndexUncertain(cause))throw cause;try{const checked=current(original,{allowStopped:true});claim();let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}tx(()=>{claim();if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});else if(checked.row.state!=='outcome_unknown')change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});});}catch{}throw cause;}
+   }catch(cause){if(isBackgroundTaskIndexUncertain(cause))throw cause;try{const checked=current(original,{allowStopped:true});claim();let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}tx(()=>{claim();if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked,cause);else if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});else if(checked.row.state!=='outcome_unknown')change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});});}catch{}throw cause;}
   }});
  function execute(entry:ImageAttempt):Promise<void>{return withAgentTaskJobOrigin(db,'image',entry.id,()=>executeInside(entry));}
  async function executeInside(entry: ImageAttempt): Promise<void> {
@@ -397,7 +434,8 @@ export function createImageServices(store: ImageStore,{signal:ownerSignal,genera
     let receipt=asReceipt(checked.receipt);try{receipt??=storage.readReceipt(stageTask(checked));}catch{}
     tx(()=>{
      if(checked.input.providerId==='comfy-local'&&checked.dto.dispatched)remote.submissionUnknown(checked.row.projectId,checked.row.id);
-     if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});
+     if(receipt&&isUnrecoverableProjectOutput(cause))finishUnrecoverableOutput(checked,cause);
+     else if(receipt)change(checked,{state:'local_result_error',stagedReceipt:checked.row.stagedReceipt??canonical(receipt),errorCode:'IMAGE_RESULT_INVALID'},{allowStopped:true});
      else if(checked.dto.dispatched)change(checked,{state:'outcome_unknown',errorCode:'IMAGE_OUTCOME_UNKNOWN'},{allowStopped:true});
      else if(stopped||signal.aborted)change(checked,{state:'interrupted_before_dispatch',errorCode:'IMAGE_INTERRUPTED'},{allowStopped:true});
      else{const code=property(cause,'code');change(checked,{state:'failed',errorCode:typeof code==='string'&&(messages[code]||code===GENERATION_SERVICE_UNAVAILABLE)?code:checked.snapshot.providerId==='openai-compatible'&&typeof code==='string'&&customPreDispatchCodes.has(code)?code:'IMAGE_STORAGE_FAILED'},{release:true,allowStopped:true});}

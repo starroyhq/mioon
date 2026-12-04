@@ -4,6 +4,7 @@ import { createDesktopLutRecoveryStore } from './lut-recovery-store.ts';
 import { CLIP_LUT_RECOVERY_CHANNEL } from '../../../packages/contracts/src/clip-lut-recovery.ts';
 import { calculateWorkspaceScope } from '../../../packages/contracts/src/workspace-scope.ts';
 import { isProjectId, projectApiPath, projectRpcPath } from '../../../packages/contracts/src/project-file.ts';
+import {PROJECT_READER_UPDATE_REQUIRED} from '../../../packages/contracts/src/project-reader-requirements.ts';
 import { desktopAppDirectories } from '../../server/src/project-host/directories.ts';
 import { ensurePrivateDirectory, validatePrivateDirectory, validateManagedFile, readPrivateFile, removePrivateFile, writePrivateFileAtomic, createPrivateTemporaryDirectory } from '@mioon/contracts/private-storage';
 import type {ReadPrivateFileOptions} from '@mioon/contracts/private-storage';
@@ -88,6 +89,10 @@ import type { WindowsProjectVolumeReader } from './project-location-probe.ts';
 import { projectLocationDecision } from './project-location-policy.ts';
 import {createProjectLocationHelp} from './project-location-help.ts';
 import {createAssetRelinkHost} from './asset-relink-host.ts';
+import {FCP_EXPORT_NATIVE_CHANNEL} from '../../../packages/contracts/src/fcp-export-native.ts';
+import {createFcpExportHost} from './fcp-export-host.ts';
+import {fcpNativeInvalid, fcpNativeUnavailable} from '../../../packages/contracts/src/project-entry-fcp-bridge.ts';
+import {finalCutInstalled, openInFinalCut} from './fcp-export-macos.ts';
 import {NATIVE_ASSET_MEDIA_CHANNEL} from '../../../packages/contracts/src/asset-media-native.ts';
 import type {DesktopStartReport} from './smoke-checks.ts';
 import {DESKTOP_UPDATE_CHANNEL, DESKTOP_UPDATE_EVENT} from '../../../packages/contracts/src/desktop-update.ts';
@@ -239,6 +244,7 @@ let workspaceNativeHost:WorkspaceNativeHost|null=null;
 let projectEntryHost:ReturnType<typeof createProjectEntryDesktopHost<IpcMainInvokeEvent,BrowserWindow>>|null=null;
 let assetImportHost:ReturnType<typeof createAssetImportHost<IpcMainInvokeEvent>>|null=null;
 let assetRelinkHost:ReturnType<typeof createAssetRelinkHost<IpcMainInvokeEvent,BrowserWindow>>|null=null;
+let fcpExportHost: {handle(event: IpcMainInvokeEvent, input: unknown): Promise<unknown>} | null = null;
 let trayHost: ReturnType<typeof createDesktopTray> | null = null;
 let trayOperation: {action: TrayAction; settingsSlot: ProjectWindowSettingsSlot; intent: number; promise: Promise<void>} | null = null, trayIntent = 0;
 const nativeDialogs = new Set<{window: BrowserWindow}>();
@@ -465,7 +471,14 @@ function projectFileFailureText(code: string, reason?: 'read-only') {
 }
 async function showProjectFileFailure(context: DesktopWindowContext, name: string, code: string, reason?: 'read-only') {
   const parent = windowHost?.preferredWindow(BrowserWindow.getFocusedWindow());
-  if (ownsWindow(parent, context)) await showOwnedDialog(parent, context, {type: 'warning', message: nt('native.openProjectFileFailed'),
+  if (!ownsWindow(parent, context)) return;
+  if (code === PROJECT_READER_UPDATE_REQUIRED) {
+    const action = await showOwnedDialog(parent, context, {type: 'warning', message: nt('projectFile.open.readerUpdate.title'),
+      detail: nt('projectFile.open.readerUpdate.body'), buttons: [nt('projectFile.open.newer.checkUpdate'), nt('native.acknowledge')], cancelId: 1});
+    if (action === 0 && ownsWindow(parent, context)) await checkUpdateFromMenu();
+    return;
+  }
+  await showOwnedDialog(parent, context, {type: 'warning', message: nt('native.openProjectFileFailed'),
     detail: nt(projectFileFailureText(code, reason), {name}), buttons: [nt('native.acknowledge')]});
 }
 // Cold and hot OS intents use one sequential queue, attached only after a trusted backend is ready.
@@ -961,6 +974,32 @@ async function start(projectsToRestore?: readonly RestartProject[]): Promise<Des
     });
     const relink=ownedRelinkHost;
     context.startup.signal.addEventListener('abort',()=>{relink.dispose();if(assetRelinkHost===relink)assetRelinkHost=null;},{once:true});
+    if (process.platform === 'darwin') {
+      const fcp = fcpExportHost = createFcpExportHost({
+        backend: ownedBackend.projectEntries.nativeFcpExport,
+        signal: context.startup.signal,
+        ownerForEvent: (event: IpcMainInvokeEvent) => {
+          const window = ownedWindowHost.windowForContents(event.sender), document = ownedWindowHost.ownerForContents(event.sender);
+          if (windowHost !== ownedWindowHost || nativeDialogs.size !== 0 || !window
+            || document?.role !== 'editor' || !document.projectId
+            || event.senderFrame !== window.webContents.mainFrame || event.senderFrame !== document.frame
+            || event.senderFrame?.url !== document.url) return null;
+          const selected = nativeOwner(window);
+          if (!selected?.isCurrent()) return null;
+          return {...selected, projectId: document.projectId, isCurrent: () => selected.isCurrent()
+            && windowHost === ownedWindowHost && event.senderFrame === window.webContents.mainFrame
+            && event.senderFrame === document.frame && event.senderFrame?.url === document.url};
+        },
+        chooseDirectory: owner => ownedPanel(owner, async () => {
+          const result = await dialog.showOpenDialog(owner.window, {properties: ['openDirectory', 'createDirectory']});
+          return result.canceled || result.filePaths.length !== 1 ? null : result.filePaths[0]!;
+        }),
+        revealPath: bundle => shell.showItemInFolder(bundle),
+        openInFinalCut,
+        finalCutInstalled,
+      });
+      context.startup.signal.addEventListener('abort', () => {if (fcpExportHost === fcp) fcpExportHost = null;}, {once: true});
+    }
     const historyDivergedForFile=async(file:string):Promise<{projectId:string;name:string|null}|null>=>{
       // Only a registered path can have a history decision. Keeping the catalog
       // gate here means an arbitrary selected file takes the ordinary open path.
@@ -1779,6 +1818,10 @@ if (typeof EXTERNAL_AGENTS_CHANNEL === 'string') ipcMain.handle(EXTERNAL_AGENTS_
     ?? {ok: false, error: {code: 'EXTERNAL_AGENTS_UNAVAILABLE', status: 503}};
 });
 ipcMain.handle(NATIVE_ASSET_MEDIA_CHANNEL,(event,request)=>{if(!assetRelinkHost)throw new Error('Native media selection unavailable.');return assetRelinkHost.handle(event,request);});
+if (process.platform === 'darwin') ipcMain.handle(FCP_EXPORT_NATIVE_CHANNEL, (event, ...args: unknown[]) => {
+  if (args.length !== 1) return fcpNativeInvalid();
+  return fcpExportHost?.handle(event, args[0]) ?? fcpNativeUnavailable();
+});
 ipcMain.handle(PROJECT_WINDOW_CHANNEL, (event, request) => {
   if (!windowHost) throw new Error('Native windows are not available.');
   const result = windowHost.dispatch(event, request);

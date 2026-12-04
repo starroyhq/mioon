@@ -1,6 +1,7 @@
 import React, {useRef} from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { Dialog } from '@mioon/ui/components/dialog';
+import {PROJECT_READER_UPDATE_REQUIRED} from '../../../../packages/contracts/src/project-reader-requirements.ts';
 import { WorkbenchAlert, WorkbenchButton, WorkbenchDialogContent } from '@mioon/ui/components/workbench-controls';
 import { Info, WorkbenchIcon } from '@mioon/ui/components/workbench-icons';
 import { WorkbenchTooltip } from '@mioon/ui/components/workbench-tooltip';
@@ -50,6 +51,7 @@ export interface ProjectOpenFailureDialogProps {
 export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): ReactElement {
   const { t } = useI18n();
   const { failure, action } = props;
+  const copySourceChanged = failure.code === 'PROJECT_INVALID' && failure.reason === 'unusable' && failure.copySourceChanged === true;
   const current = useRef(props); current.current = props;
   const working = action.kind === 'working', locked = Boolean(props.interactionBlocked) || working || action.kind === 'unknown';
   const name = props.projectName ?? (failure.projectFile ? stemOf(failure.projectFile) : t('projectFile.open.unknownName'));
@@ -84,6 +86,11 @@ export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): 
       title = t('projectFile.open.locked.title', { name });
       buttons = close(t('projectFile.open.locked.ok'), true);
       break;
+    case PROJECT_READER_UPDATE_REQUIRED:
+      title = t('projectFile.open.readerUpdate.title');
+      body = t('projectFile.open.readerUpdate.body');
+      buttons = <>{close(t('native.acknowledge'), !props.onCheckUpdate)}{run('update', t('projectFile.open.newer.checkUpdate'), props.onCheckUpdate, true)}</>;
+      break;
     case 'PROJECT_FORMAT_NEWER': {
       // Only the project file's own format is "this file"; history and cache are this computer's records.
       const records = failure.database !== 'project';
@@ -95,6 +102,12 @@ export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): 
       break;
     }
     case 'PROJECT_INVALID': {
+      if (copySourceChanged) {
+        title = t('projectFile.open.copySourceChanged.title');
+        body = t('projectFile.open.copySourceChanged.body');
+        buttons = <>{close(t('common.close'), !props.onRetry)}{run('retry', t('projectFile.common.retry'), props.onRetry, true)}</>;
+        break;
+      }
       title = t('projectFile.open.invalid.title', { file: failure.projectFile ? fileNameOf(failure.projectFile) : name });
       if (failure.reason === 'read-only') {
         title = t('projectFile.open.readOnly.title', {name});
@@ -146,7 +159,7 @@ export function ProjectOpenFailureDialog(props: ProjectOpenFailureDialogProps): 
   return <Dialog open={props.open} onOpenChange={next => {const value = current.current; if (!next && !value.interactionBlocked && value.action.kind !== 'working' && value.action.kind !== 'unknown') value.onClose(); }}>
     <WorkbenchDialogContent inert={props.interactionBlocked || undefined} title={title} description={body} size="confirm" showCloseButton={false} className="pf-dialog pf-open-dialog" data-testid="pf-open-dialog" data-code={failure.code} footer={buttons}>
       {props.notice && <WorkbenchAlert tone="warning" data-testid="pf-open-notice">{props.notice}</WorkbenchAlert>}
-      {action.kind === 'error' && !props.notice && <WorkbenchAlert tone="danger" data-testid="pf-open-error" icon={<WorkbenchIcon name="warning" size={16} />}>{t(`projectFile.open.failed.${action.action}`)}</WorkbenchAlert>}
+      {action.kind === 'error' && !props.notice && !copySourceChanged && <WorkbenchAlert tone="danger" data-testid="pf-open-error" icon={<WorkbenchIcon name="warning" size={16} />}>{t(`projectFile.open.failed.${action.action}`)}</WorkbenchAlert>}
       {action.kind === 'unknown' && <WorkbenchAlert tone="warning" data-testid="pf-open-unknown">{t('projectFile.open.outcomeUnknown')}{run('recheck', t('projectFile.create.recheck'), props.onRecheck, true)}</WorkbenchAlert>}
     </WorkbenchDialogContent>
   </Dialog>;

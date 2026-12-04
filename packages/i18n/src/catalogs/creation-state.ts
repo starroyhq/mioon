@@ -180,6 +180,18 @@ export const creationStateMessages = {
     "en": "This request has ended. After reviewing the record, you may explicitly create a new generation request",
     "ja": "このリクエストは終了しました。記録を確認した後、明示的に新しい生成リクエストを作成できます"
   },
+  "image.state.outputCompanionConflict": {
+    "zh-Hans": "保存位置已有同名文件的附加信息，已保留现有文件。",
+    "zh-Hant": "儲存位置已有同名檔案的附加資訊，已保留現有檔案。",
+    "en": "The destination has conflicting file metadata. Existing files were kept.",
+    "ja": "保存先に競合するファイルの付加情報があるため、既存のファイルを残しました。"
+  },
+  "image.state.outputRecoveryFailed": {
+    "zh-Hans": "无法核实原任务的文件身份。已有文件已保留，此任务无法恢复。",
+    "zh-Hant": "無法核實原工作的檔案身分。已有檔案已保留，此工作無法復原。",
+    "en": "The original task’s files could not be verified. Existing files were kept, and this task cannot be recovered.",
+    "ja": "元のタスクのファイルを確認できませんでした。既存のファイルは保持され、このタスクは復元できません。"
+  },
   "image.state.customNetworkDenied": {
     "zh-Hans": "发送前网络检查未通过。请检查自定义地址是否指向允许访问的 HTTPS 公网服务，再准备新的请求",
     "zh-Hant": "傳送前的網路檢查未通過。請確認自訂地址是否指向允許存取的 HTTPS 公網服務，再準備新請求",

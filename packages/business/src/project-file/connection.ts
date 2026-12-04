@@ -8,6 +8,8 @@ import {pathToFileURL} from 'node:url';
 import {ensurePrivateDirectory, validatePrivateDirectory, validateManagedFile, privateStorageIdentity} from '@mioon/contracts/private-storage';
 import type {Stats} from 'node:fs';
 import {AppError} from '../../../contracts/src/app-error.ts';
+import {PROJECT_READER_UPDATE_REQUIRED} from '../../../contracts/src/project-reader-requirements.ts';
+import {assertProjectReaderRequirements} from './reader-requirements.ts';
 import {isProjectId, PROJECT_CACHE_FILE, PROJECT_DATABASE_NAMES, PROJECT_FILE_EXISTS, PROJECT_HISTORY_FILE} from '../../../contracts/src/project-file.ts';
 import type {ContentStamp, ProjectHistoryAdmission, ProjectHistoryState, ProjectInvalidReason, ProjectStore as ProjectStoreContract} from '../../../contracts/src/project-file.ts';
 import type {ProjectFileIdentity} from '../../../contracts/src/project-registry.ts';
@@ -32,6 +34,7 @@ import {upgradeFormat6HistoryInside} from './schema/format6-upgrade.ts';
 import {FORMAT4_INITIAL_HISTORY_MANIFEST} from './schema/history-v11-manifest.ts';
 import {createFormat4UpgradeBackup, FORMAT4_RESTORE_ACTIVE} from './format4-backup.ts';
 import {isAppLibraryHeld} from '../app-db/connection.ts';
+import {fileIdentityKey, fileIdentityOfStats} from '../app-db/identity.ts';
 import {assertProjectTimelineGeometryProfile} from './schema/format4-geometry.ts';
 import {clearProjectProcessRevisions, HISTORY_UPGRADES} from './schema/history-upgrades.ts';
 import type {HistoryUpgrade} from './schema/history-upgrades.ts';
@@ -81,6 +84,8 @@ export interface OpenProjectConnectionOptions {
   readonly checkCopy?: ProjectCopyCheck;
   readonly format4?: Format4Options;
   readonly allowFormat6?: true;
+  /** Internal legacy conversion keeps its source descriptors until SQLite closes. */
+  readonly retainLegacyUpgradeSources?: true;
 }
 
 export interface Format4UpgradePreview extends ProjectIdentity {
@@ -127,6 +132,8 @@ export function openClosedProjectSnapshotConnection(options:{readonly projectFil
  const db=new DatabaseSync(inputs[0]![0],{...DATABASE_OPTIONS,readOnly:true});
  try{
   db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cell_size_check=ON');
+  const version = pragmaValue(db, 'main.user_version');
+  if (typeof version === 'number') assertProjectReaderRequirements(db, 'main', version);
   if(inputs[1])db.prepare('ATTACH DATABASE ? AS history').run(pathToFileURL(inputs[1][0]).href+'?mode=ro');
   for(let i=0;i<inputs.length;i++)if(identityOf(lstatSync(inputs[i]![0],{bigint:true}),inputs[i]![0])!==files[i]![0])throw invalid(inputs[i]![1],'unusable');
   registerProjectFiles(db,files);
@@ -157,6 +164,8 @@ export function openProjectCopyReplacementConnections(projectFile:string):{reado
   registerProjectFiles(writer,files);registered=true;
   reader=new DatabaseSync(file,{...DATABASE_OPTIONS,readOnly:true});
   reader.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cell_size_check=ON; BEGIN');
+  const version = pragmaValue(reader, 'main.user_version');
+  if (typeof version === 'number') assertProjectReaderRequirements(reader, 'main', version);
   if(identityOf(lstatSync(file,{bigint:true}),file)!==key)throw invalid('project','unusable');
   let closed=false;
   return {reader,close():void{if(closed)return;closed=true;close();}};
@@ -217,7 +226,7 @@ const existingFile = (file: string): string => `${pathToFileURL(file).href}?mode
  * Closing any other descriptor of such a file drops this process's POSIX locks
  * on it (SQLite's own connections share them safely), so the kernel never
  * reads a held file with fs: a second open fails before touching it. */
-const identityOf = (info: BigIntStats, file: string): string => info.ino ? `${info.dev}:${info.ino}` : `path:${file}`;
+const identityOf = (info: BigIntStats, file: string): string => info.ino ? fileIdentityKey(info) : `path:${file}`;
 type HeldFile = readonly [key: string, kind: DatabaseKind];
 
 // ---------------------------------------------------------------------------
@@ -317,6 +326,7 @@ function checkStructure(db: DatabaseSync, schema: string, kind: DatabaseKind, pr
   }
   if (versions?.count !== 1 || versions.version !== storedVersion) throw invalid(kind, 'schema-version', projectId);
   if (pragmaValue(db, `${schema}.journal_mode`) !== 'delete') throw invalid(kind, 'journal-mode', projectId);
+  if (kind === 'project' && (schema === 'main' || schema === PROJECT)) assertProjectReaderRequirements(db, schema, storedVersion);
   const {missing, unexpected, changed} = compareManifest(readSchemaManifest(db, schema), expected.entries);
   const differences = [...missing.map(name => `missing ${name}`), ...unexpected.map(name => `unexpected ${name}`), ...changed.map(name => `changed ${name}`)];
   if (differences.length) throw projectFileError('PROJECT_INVALID', {...describe(kind, 'schema', projectId), differences});
@@ -460,7 +470,10 @@ function inspectProjectFile(requested: string, maximum: ProjectFileFormat): Proj
   try {
     const before = lstatSync(projectFile,{bigint:true});
     const formatVersion = checkReadableProjectHeader(projectFile, before, maximum);
-    if (isHotJournal(`${projectFile}-journal`)) throw invalid('project','hot-journal');
+    if (isHotJournal(`${projectFile}-journal`)) {
+      if (formatVersion === FORMAT6_PROJECT_SCHEMA_VERSION) assertNoFutureReaderInHotJournal(projectFile, maximum);
+      throw invalid('project','hot-journal');
+    }
     db = new DatabaseSync(`${pathToFileURL(projectFile).href}?mode=ro`,{...DATABASE_OPTIONS,readOnly:true});
     db.exec('PRAGMA trusted_schema=OFF; PRAGMA cell_size_check=ON');
     if (pragmaValue(db,'encoding') !== 'UTF-8') throw invalid('project','encoding');
@@ -494,6 +507,39 @@ function validateRecoveryInIsolation(projectFile: string, maximum: ProjectFileFo
     if (db.prepare('PRAGMA main.foreign_key_check').get() !== undefined) throw invalid('project','foreign-key');
     return {...identity, formatVersion};
   } finally {db?.close();rmSync(directory,{recursive:true,force:true});}
+}
+
+function assertNoFutureReaderInHotJournal(projectFile: string, maximum: ProjectFileFormat): void {
+  try {validateRecoveryInIsolation(projectFile, maximum);}
+  catch (error) {
+    // Only discover compatibility here. The recovery owner still classifies
+    // journal, lock and corruption failures through its existing path.
+    if (error instanceof AppError && error.code === PROJECT_READER_UPDATE_REQUIRED) throw error;
+  }
+}
+
+/** An admission check before application code prepares local writes. A hot
+ * journal is inspected on the existing isolated copy, leaving the source intact. */
+export function assertProjectReaderRequirementsReadOnly(requested: string, profile?: ProjectReadFormatOptions): void {
+  const projectFile = path.resolve(requested);
+  const maximum = projectFormatMaximum(profile);
+  let db: DatabaseSync | undefined;
+  try {
+    const before = lstatSync(projectFile, {bigint:true});
+    const format = checkReadableProjectHeader(projectFile, before, maximum);
+    if (format !== FORMAT6_PROJECT_SCHEMA_VERSION) return;
+    if (isHotJournal(`${projectFile}-journal`)) {
+      assertNoFutureReaderInHotJournal(projectFile, maximum);
+      return;
+    }
+    db = new DatabaseSync(`${pathToFileURL(projectFile).href}?mode=ro`, {...DATABASE_OPTIONS, readOnly:true});
+    db.exec('PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA cell_size_check=ON');
+    assertProjectReaderRequirements(db, 'main', format);
+    const after = lstatSync(projectFile, {bigint:true});
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size
+      || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw invalid('project','unusable');
+  } catch (error) {throw openFailure(error, 'project');}
+  finally {db?.close();}
 }
 
 /** The catalog process has no live project connections. Copy from the verified
@@ -647,6 +693,15 @@ export function openStagedProjectConnection(options: StagedProjectConnectionOpti
   return openConnection({projectFile:options.projectFile,locate:()=>options.location,format4:options.format4,allowFormat6:options.allowFormat6},{...options,historyFile});
 }
 
+type UpgradeBackupSources = Readonly<{project: number; history: number}>;
+const legacyUpgradeSources = new WeakMap<DatabaseSync, UpgradeBackupSources>();
+
+export function lockedLegacyUpgradeSources(db: DatabaseSync): UpgradeBackupSources {
+  const sources = legacyUpgradeSources.get(db);
+  if (!sources || !db.isOpen || db.isTransaction) throw new TypeError('Backup requires the locked legacy source pair');
+  return sources;
+}
+
 interface AttachedDatabases {
   readonly db: DatabaseSync;
   readonly historyState: ProjectHistoryState;
@@ -705,7 +760,7 @@ export function withFormat4RestoreLocks<T>(inputs: readonly Format4RestoreLockIn
     for (const [index, {file, database, identity}] of inputs.entries()) {
       active = database;
       if (projectFileOwnerKind(keys[index]!) !== undefined ||
-        isAppLibraryHeld({dev: String(identity.dev), ino: String(identity.ino)})) throw projectFileError('PROJECT_LOCKED', describe(database, 'locked'));
+        isAppLibraryHeld(fileIdentityOfStats(identity))) throw projectFileError('PROJECT_LOCKED', describe(database, 'locked'));
       if (!identity.isFile() || identity.nlink !== 1n) throw invalid(database, 'not-a-regular-file');
       const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
       descriptors.set(file, fd);
@@ -778,6 +833,7 @@ export function clearLockedFormat4RestoreCache(db: DatabaseSync): void {
 function attachDatabases(
   projectFile: string, projectKey: string, identity: ProjectFormatIdentity, historyFile: string, cacheFile: string,
   staged?: StagedProjectConnectionOptions, format4?: Format4Options, approvedWithoutHistory?: Format4UpgradePreview,
+  retainLegacyUpgradeSources = false,
 ): AttachedDatabases {
   const {projectId} = identity;
   let database: DatabaseKind = 'history';
@@ -790,14 +846,24 @@ function attachDatabases(
     if (!isRegularFileOrMissing(historyFile)) throw invalid('history', 'not-a-regular-file', projectId);
     const priorHistory = lstatSync(historyFile, {bigint: true, throwIfNoEntry: false});
     if (priorHistory && projectFileOwnerKind(identityOf(priorHistory, historyFile)) !== undefined) throw projectFileError('PROJECT_LOCKED', describe('history', 'locked', projectId));
-    const historySource = mayUpgrade && priorHistory && priorHistory.size > 0n
+    let historySource = (mayUpgrade || retainLegacyUpgradeSources) && priorHistory && priorHistory.size > 0n
       ? pinBackupDescriptor(historyFile, identityOf(priorHistory, historyFile), 'history') : undefined;
     if (historySource !== undefined) backupDescriptors.push(historySource);
     if (!staged) assertNoFormat4Restore(path.dirname(historyFile), projectId);
     const db = openDatabase(historyFile);
     opened = db;
-    lock(db);
+    if (!retainLegacyUpgradeSources) lock(db);
     const historyKey = identityOf(lstatSync(historyFile, {bigint: true}), historyFile);
+    if (retainLegacyUpgradeSources && historySource === undefined) {
+      // Opening SQLite creates a missing history file. Pin it before taking
+      // its native lock, including when the upgrade must initialize it.
+      historySource = pinBackupDescriptor(historyFile, historyKey, 'history');
+      backupDescriptors.push(historySource);
+    }
+    if (retainLegacyUpgradeSources) {
+      lock(db);
+      if (identityOf(lstatSync(historyFile, {bigint: true}), historyFile) !== historyKey) throw invalid('history', 'unusable', projectId);
+    }
     if (priorHistory && historyKey !== identityOf(priorHistory, historyFile)) throw invalid('history', 'unusable', projectId);
     const fresh = isEmpty(db, HISTORY);
     let upgrade: HistoryUpgrade | undefined;
@@ -809,7 +875,7 @@ function attachDatabases(
       if (states[0].projectId !== projectId) throw invalid('history', 'project-mismatch', projectId);
     }
     database = 'project';
-    const projectSource = mayUpgrade ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
+    const projectSource = mayUpgrade || retainLegacyUpgradeSources ? pinBackupDescriptor(projectFile, projectKey, 'project') : undefined;
     if (projectSource !== undefined) backupDescriptors.push(projectSource);
     db.prepare(`ATTACH DATABASE ? AS ${PROJECT}`).run(existingFile(projectFile));
     lock(db);
@@ -1002,7 +1068,10 @@ function attachDatabases(
     const directory = validatePrivateDirectory(path.dirname(historyFile));
     const history = validateManagedFile(historyFile, {root: path.dirname(historyFile)});
     if (!directory || !history) throw invalid('history', 'unusable', projectId);
-    if (history.ino && `${history.dev}:${history.ino}` !== held[1]![0]) throw invalid('history', 'unusable', projectId);
+    const currentHistory = lstatSync(historyFile, {bigint: true});
+    if (!currentHistory.isFile() || identityOf(currentHistory, historyFile) !== held[1]![0]) throw invalid('history', 'unusable', projectId);
+    if (retainLegacyUpgradeSources && projectSource !== undefined && historySource !== undefined)
+      legacyUpgradeSources.set(db, {project: projectSource, history: historySource});
     return {db, held, backupDescriptors, historyIdentity: {directory: privateStorageIdentity(directory), db: privateStorageIdentity(history), birthtimeMs: history.birthtimeMs}, historyState: historyAdmission.state, historyAdmission};
   } catch (error) {
     try { opened?.close(); } catch {}
@@ -1051,7 +1120,7 @@ function movedAlone(projectFile: string, projectKey: string): boolean {
 export function openProjectConnection(options: OpenProjectConnectionOptions): ProjectConnection {
   return openConnection(options);
 }
-function openConnection({projectFile: requested, locate, checkCopy, format4, allowFormat6}: OpenProjectConnectionOptions, staged?: StagedProjectConnectionOptions): ProjectConnection {
+function openConnection({projectFile: requested, locate, checkCopy, format4, allowFormat6, retainLegacyUpgradeSources}: OpenProjectConnectionOptions, staged?: StagedProjectConnectionOptions): ProjectConnection {
   const projectFile = path.resolve(requested);
   let info: BigIntStats | undefined;
   try {
@@ -1086,7 +1155,7 @@ function openConnection({projectFile: requested, locate, checkCopy, format4, all
     approvedWithoutHistory = preview;
   }
   for (const directory of [localDir, cacheDir, tempDir]) ensurePrivateDirectory(directory, {create: true});
-  const {db, held: files, backupDescriptors, historyState, historyAdmission, historyIdentity} = attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory);
+  const {db, held: files, backupDescriptors, historyState, historyAdmission, historyIdentity} = attachDatabases(projectFile, projectKey, identity, historyFile, path.join(cacheDir, PROJECT_CACHE_FILE), staged, format4, approvedWithoutHistory, retainLegacyUpgradeSources);
   const {directory: directoryIdentity, db: historyFileIdentity, birthtimeMs: historyBirthtime} = historyIdentity;
   let closed = false;
   const close = () => {
@@ -1154,7 +1223,7 @@ const recoveryOf = (error: unknown): ProjectFileRecovery => {
  * probe to a helper process, whose connection registry is independent. */
 export function projectFileRecoveryForHeld(identity: ProjectFileIdentity): ProjectFileRecovery | undefined {
   if (identity.ino === '0') return undefined;
-  const held = projectFileOwnerKind(`${identity.dev}:${identity.ino}`);
+  const held = projectFileOwnerKind(fileIdentityKey(identity));
   if (held === 'project') return {state: 'open-here'};
   if (held !== undefined) return {state: 'invalid', reason: 'not-a-project-file'};
   return undefined;
@@ -1218,7 +1287,7 @@ export function recoverProjectFile(requested: string, format4?: ProjectReadForma
     if (!sameContentStamp(readProjectIdentity(db,'main'),recovered)) throw invalid('project','metadata');
     return {state: 'recovered'};
   } catch (error) {
-    if (error instanceof AppError && error.code === 'PROJECT_FORMAT_NEWER') throw error;
+    if (error instanceof AppError && (error.code === 'PROJECT_FORMAT_NEWER' || error.code === PROJECT_READER_UPDATE_REQUIRED)) throw error;
     return recoveryOf(error);
   } finally {
     db?.close();

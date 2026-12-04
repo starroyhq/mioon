@@ -3,6 +3,7 @@ import {lstatSync, realpathSync} from 'node:fs';
 import {AppError} from '../../contracts/src/app-error.ts';
 import {BACKGROUND_TASK_INDEX_LIMITS} from '../../contracts/src/project-registry.ts';
 import {parseVideoBinding} from '../../contracts/src/video-providers.ts';
+import {FCPXML_EXPORT_TASK_KIND} from '../../contracts/src/project-registry.ts';
 import type {ProjectStore} from './project-file/store.ts';
 import {assertProjectStore} from './store-runtime.ts';
 import {agentTaskJobBinding} from './agent/task-effects-v2.ts';
@@ -10,6 +11,10 @@ import {mioTable} from './agent/mio-table-layout.ts';
 import {isSqliteReadOnly, SQLITE_READONLY_DBMOVED} from './project-file/errors.ts';
 import {isIndexedBackgroundTask, MAX_ACTIVE_TIMELINE_PROCESSING_TASKS, subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
 import type {BackgroundTaskKind, BackgroundTaskRef} from './background-task-events.ts';
+import {TIMELINE_RENDER_RESPONSE_BYTES} from '../../contracts/src/timeline-acknowledgement.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
+import {timelineRecordFormatOf} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 
 export interface TaskProjection extends BackgroundTaskRef {
   readonly classification: 'running' | 'remote_unknown' | 'result_pending' | 'waiting_user' | 'terminal';
@@ -116,7 +121,10 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     CASE WHEN json_valid(data) THEN json_extract(data,'$.snapshot.capabilities.reconciliation') END AS reconciliation,
     CASE WHEN json_valid(data) AND length(CAST(json_extract(data,'$.snapshot.executionBinding') AS BLOB))<=16384
       THEN json_extract(data,'$.snapshot.executionBinding') END AS executionBinding`;
-  const columns = (kind: BackgroundTaskKind): string => kind === 'job' || kind === 'export' ? jsonColumns
+  const exportColumns = `${jsonColumns},
+    CASE WHEN json_valid(data) THEN json_extract(data,'$.mode') END AS mode,
+    CASE WHEN json_valid(data) THEN json_extract(data,'$.kind') END AS kind`;
+  const columns = (kind: BackgroundTaskKind): string => kind === 'job' ? jsonColumns : kind === 'export' ? exportColumns
     : kind === 'subject_variant_batch' ? 'id,projectId,state,revision'
       : kind === 'edit_task' ? 'id,projectId,status,revision,errorCode'
         : kind === 'image_task' ? 'id,projectId,state,revision,errorCode,requestId,stagedReceipt IS NOT NULL AS receipt'
@@ -150,8 +158,26 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     if (row.projectId !== store.projectId || (ref.kind === 'job' || ref.kind === 'export') && (row.jsonId !== row.id || row.jsonProjectId !== row.projectId))
       return result('waiting_user', false, 'BACKGROUND_TASK_INVALID');
     const state = String(row.status ?? row.state), errorCode = code(row.errorCode, 'BACKGROUND_TASK_REQUIRES_ATTENTION');
+    if (ref.kind === 'export' && (row.mode === FCPXML_EXPORT_TASK_KIND || row.kind === FCPXML_EXPORT_TASK_KIND)) {
+      if (row.mode !== FCPXML_EXPORT_TASK_KIND || row.kind !== FCPXML_EXPORT_TASK_KIND || revision(row.revision) === 0)
+        return result('waiting_user', false, 'BACKGROUND_TASK_INVALID');
+      if (state === 'running') return result('running', true);
+      if (['done', 'failed', 'cancelled'].includes(state)) return result('terminal', false);
+      return result('waiting_user', false, 'BACKGROUND_TASK_INVALID');
+    }
     let value: TaskProjection;
     if (ref.kind === 'job' || ref.kind === 'export') {
+      // Historical limit refusals are terminal for recovery and leases. Their
+      // queued/running bytes and original request receipt remain untouched.
+      if(ref.kind==='export'&&row.mode==='timeline'&&['queued','running'].includes(state)&&isSequenceTimelineFormat(timelineRecordFormatOf(db))){
+        const raw=db.prepare("SELECT data FROM exports WHERE id=? AND projectId=? AND typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND ?")
+          .get(ref.taskId,store.projectId,TIMELINE_RENDER_RESPONSE_BYTES);
+        if(typeof raw?.data==='string'){
+          let record:unknown;
+          try{record=JSON.parse(raw.data);}catch{/* The ordinary invalid-task path remains authoritative. */}
+          if(retainedFormat5RenderLimit(db,record,{id:ref.taskId,projectId:store.projectId}))return result('terminal',false,'TIMELINE_LIMIT');
+        }
+      }
       if (state === 'succeeded' || state === 'failed') return result('terminal', false);
       if (state === 'cancelled') return ref.kind === 'job' && row.cancelScope === 'local_only' && (row.providerJobId || Number(row.submissionCount) > 0)
         ? result(row.phase === 'output_review_required' ? 'waiting_user' : 'remote_unknown', false, errorCode) : result('terminal', false);
@@ -271,7 +297,10 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
       COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('succeeded','failed','cancelled') OR
       (json_extract(data,'$.status')='cancelled' AND json_extract(data,'$.cancelScope')='local_only' AND
         (json_extract(data,'$.providerJobId') IS NOT NULL OR COALESCE(json_extract(data,'$.submissionCount'),0)>0)) ELSE 1 END`
-      : kind === 'export' ? "COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.status') END,'invalid') NOT IN ('succeeded','failed','cancelled')"
+      : kind === 'export' ? `CASE WHEN json_valid(data) THEN CASE
+        WHEN json_extract(data,'$.mode') IS '${FCPXML_EXPORT_TASK_KIND}' AND json_extract(data,'$.kind') IS '${FCPXML_EXPORT_TASK_KIND}'
+        THEN COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('done','failed','cancelled')
+        ELSE COALESCE(json_extract(data,'$.status'),'invalid') NOT IN ('succeeded','failed','cancelled') END ELSE 1 END`
         : kind === 'edit_task' ? "status NOT IN ('applied','not_applied')"
           : kind === 'timeline-processing' ? "state NOT IN ('ready','failed','cancelled')"
           : kind === 'subject_variant_batch' ? `state='active' AND EXISTS(SELECT 1 FROM subject_variant_items i LEFT JOIN image_tasks t

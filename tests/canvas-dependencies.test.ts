@@ -128,6 +128,57 @@ test('all matching owners, unresolved generation and persisted drafts are blocke
   assert.notEqual(f.inspect().digest, first.digest);
 });
 
+test('canvas dependencies recognize related active exports and refuse unverified rows', t => {
+  const f = fixture(t), {db, projectId, shot, otherShot} = f;
+  const storyboard = (id: string, target: string, status: string) => ({id, projectId, status,
+    snapshot: [{shotId: target, assetId: randomUUID(), versionId: randomUUID()}]});
+  const related = storyboard(randomUUID(), shot.id, 'queued');
+  const unrelated = storyboard(randomUUID(), otherShot.id, 'running');
+  const cancelled = storyboard(randomUUID(), shot.id, 'failed');
+  const completedFcp = {id: randomUUID(), projectId, requestId: randomUUID(), title: 'Cut', mode: 'fcpxml-export',
+    kind: 'fcpxml-export', status: 'done', revision: 2, createdAt: at, updatedAt: at,
+    progress: {files: 0, totalFiles: 0, bytes: 0, totalBytes: 0},
+    result: {bundleName: 'Cut.fcpxmld', displayPath: 'Cut.fcpxmld', bytes: 100, missingCount: 0}};
+  const mismatchedMarker = {...completedFcp, id: randomUUID(), mode: 'timeline'};
+  const mismatchedOwner = {...completedFcp, id: randomUUID(), projectId: randomUUID()};
+  const missingResult = {...completedFcp, id: randomUUID(), result: undefined};
+  const invalidId = {...completedFcp, id: 'DEADBEEF-0000-4000-8000-000000000001'};
+  const cleanFailure = {...missingResult, id: randomUUID(), status: 'failed', error: {code: 'NOT_WRITABLE'}};
+  const runningFcp = {...missingResult, id: randomUUID(), status: 'running'};
+  const corrupt = randomUUID();
+  const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  for (const row of [related, unrelated, cancelled, completedFcp, mismatchedMarker, mismatchedOwner, missingResult, invalidId, cleanFailure, runningFcp]) {
+    insert.run(row.id, projectId, JSON.stringify(row));
+  }
+  const badFcpIds = [
+    (data: string) => data.replace('"status":"done"', '"status":"done","status":"unknown"'),
+    (data: string) => `{"status":"succeeded",${data.slice(1)}`,
+    (data: string) => `{"requestId":"${randomUUID()}",${data.slice(1)}`,
+    (data: string) => `{"result":null,${data.slice(1)}`,
+    (data: string) => data.replace('"result":{', '"result":{"bytes":-1,'),
+    (data: string) => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`,
+    (data: string) => `{"cleanupPending":true,${data.slice(1)}`,
+  ].map(rewrite => {
+    const id = randomUUID();
+    insert.run(id, projectId, rewrite(JSON.stringify({...completedFcp, id})));
+    return id;
+  });
+  const failedCleanup = {...cleanFailure, id: randomUUID(), cleanupPending: true};
+  insert.run(failedCleanup.id, projectId, JSON.stringify(failedCleanup));
+  insert.run(corrupt, projectId, '{');
+  const read = () => db.prepare('SELECT id,data FROM exports ORDER BY id').all();
+  const before = read();
+  assert.deepEqual(new Map(f.inspect([shot]).blocked.map(({id, reason}) => [id, reason])), new Map([
+    [related.id, 'EXPORT_ACTIVE'], [mismatchedMarker.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [mismatchedOwner.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    ...badFcpIds.map(id => [id, 'CANVAS_DEPENDENCY_UNVERIFIED'] as const),
+    [missingResult.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], ['exports', 'CANVAS_DEPENDENCY_UNVERIFIED'],
+    [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+  ]));
+  assert.deepEqual(f.inspect([f.node]).blocked, []);
+  assert.deepEqual(read(), before);
+});
+
 test('a dispatched or unknown Mio tool blocks related targets while a proposal only awaiting approval does not', t => {
   const f = fixture(t), {store, db, projectId, shot, otherShot} = f;
   const journal = createMioJournal(store, {policy: () => structuredClone(DEFAULT_AGENT_TASK_POLICY)});

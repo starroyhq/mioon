@@ -59,11 +59,108 @@ test('a read-only closed project and mismatched history are snapshotted together
  unchanged(f.projectFile,projectBefore);unchanged(f.history,historyBefore);assert.deepEqual(readdirSync(f.projectDir),entries);assert.equal(existsSync(f.projectFile+'-journal'),false);
 });
 
+for(const outcome of ['flush','unsupported','unknown'] as const)test(
+ `Darwin closed-copy verifies the source when preparation is ${outcome}`,
+ {skip:process.platform!=='darwin'?'Uses macOS filesystem preparation':false},async t=>{
+ const f=fixture(t),before=evidence(f.projectFile),statfs=fs.statfsSync,fsync=fs.fsyncSync;
+ const dataType=statfs('/System/Volumes/Data').type;
+ assert.notEqual(dataType,0);
+ t.mock.method(fs,'statfsSync',(...args:Parameters<typeof statfs>)=>{
+  if(args[0]!==f.projectFile)return statfs(...args);
+  if(outcome==='unknown')throw Object.assign(Error('Volume type unavailable'),{code:'EIO'});
+  return {...statfs(...args),type:dataType===1?2:1};
+ });
+ let sourceSyncs=0;
+ t.mock.method(fs,'fsyncSync',(fd:number)=>{
+  const info=fs.fstatSync(fd,{bigint:true});
+  if(info.dev!==before.stat.dev||info.ino!==before.stat.ino)return fsync(fd);
+  sourceSyncs++;
+  if(outcome==='unsupported')throw Object.assign(Error('Sync unavailable'),{code:'ENOTSUP'});
+  fsync(fd);
+  // Apply the test's delayed timestamp at the kernel barrier without
+  // writing source bytes. The snapshot must start against this baseline.
+  fs.utimesSync(f.projectFile,before.stat.atime,Number(before.stat.mtimeMs)/1000+16);
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+ const captured=await captureClosedProjectSnapshot(f.options);
+ assert.equal(captured.identity.projectId,f.projectId);
+ assert.equal(sourceSyncs,outcome==='unknown'?0:1);
+ assert.deepEqual(readFileSync(f.projectFile),before.bytes);
+ if(outcome==='flush')assert.ok(fs.lstatSync(f.projectFile,{bigint:true}).mtimeNs>before.stat.mtimeNs);
+ else unchanged(f.projectFile,before);
+});
+
+test('a real change after the macOS source flush remains a copy refusal',{
+ skip:process.platform!=='darwin'?'Uses macOS filesystem preparation':false,
+},async t=>{
+ const f=fixture(t),before=evidence(f.projectFile),statfs=fs.statfsSync;
+ const dataType=statfs('/System/Volumes/Data').type;
+ t.mock.method(fs,'statfsSync',(...args:Parameters<typeof statfs>)=>{
+  const actual=statfs(...args);
+  return args[0]===f.projectFile?{...actual,type:dataType===1?2:1}:actual;
+ });
+ syncBuiltinESMExports();
+ t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+ await assert.rejects(captureClosedProjectSnapshot({...f.options,onBoundary(phase){
+  if(phase==='project-copied')fs.utimesSync(f.projectFile,before.stat.atime,Number(before.stat.mtimeMs)/1000-16);
+ }}),{code:'PROJECT_INVALID',status:422});
+ assert.deepEqual(readFileSync(f.projectFile),before.bytes);
+ assert.deepEqual(readdirSync(f.directory),[]);
+});
+
 test('no history means no source records or shadow cache are created',async t=>{
  const f=fixture(t);rmSync(f.location.localDir,{recursive:true});rmSync(f.location.cacheDir,{recursive:true});
  const before=evidence(f.projectFile),captured=await captureClosedProjectSnapshot(f.options);
  assert.equal(captured.historyFile,null);assert.equal(existsSync(f.location.localDir),false);assert.equal(existsSync(f.location.cacheDir),false);
  unchanged(f.projectFile,before);assert.deepEqual(readdirSync(f.directory),['project.source.sqlite']);
+});
+
+for (const database of ['project', 'history'] as const) {
+ test(`closed copy reports exactly which ${database} source stat fields changed`, async t => {
+  const f = fixture(t), file = database === 'project' ? f.projectFile : f.history;
+  const project = evidence(f.projectFile), history = evidence(f.history);
+  const before = database === 'project' ? project.stat : history.stat;
+  const fields = database === 'project' ? ['dev', 'ino', 'size'] as const : ['mtimeNs', 'ctimeNs'] as const;
+  const changes = Object.fromEntries(fields.map(field => [field, before[field] + 1n]));
+  const sourceStateChanges = Object.fromEntries(fields.map(field => [field, {
+   before: String(before[field]), after: String(before[field] + 1n),
+  }]));
+  const lstat = fs.lstatSync;
+  try {
+   await assert.rejects(captureClosedProjectSnapshot({...f.options, onBoundary(phase) {
+    if (phase !== 'history-copied') return;
+    t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof lstat>) => {
+     const info = lstat(...args);
+     if (args[0] === file && info) Object.assign(info, changes, {atimeNs: before.atimeNs + 1n});
+     return info;
+    });
+    syncBuiltinESMExports();
+   }}), {
+    code: 'PROJECT_INVALID', status: 422,
+    message: database === 'project' ? '复制期间，源项目文件发生变化，请重试。' : '复制期间，源项目的本机记录发生变化，请重试。',
+    details: {database, reason: 'unusable', sourceStateChanges},
+   });
+  } finally {
+   t.mock.restoreAll();
+   syncBuiltinESMExports();
+  }
+  unchanged(f.projectFile, project);
+  unchanged(f.history, history);
+  assert.deepEqual(readdirSync(f.directory), []);
+ });
+}
+
+test('an actual source timestamp change aborts copy and leaves no staged snapshot', async t => {
+ const f = fixture(t), before = evidence(f.projectFile);
+ await assert.rejects(captureClosedProjectSnapshot({...f.options, onBoundary(phase) {
+  if (phase === 'project-copied') fs.utimesSync(f.projectFile, before.stat.atime, Number(before.stat.mtimeMs) / 1000 - 16);
+ }}), {code:'PROJECT_INVALID',status:422,message:'复制期间，源项目文件发生变化，请重试。'});
+ assert.deepEqual(readFileSync(f.projectFile), before.bytes);
+ const after=fs.lstatSync(f.projectFile,{bigint:true});
+ assert.equal(after.ino,before.stat.ino);
+ assert.notEqual(after.mtimeNs,before.stat.mtimeNs);
+ assert.deepEqual(readdirSync(f.directory),[]);
 });
 
 for(const version of [2,3,4,5,6,7,8,9] as const)test(`exact old history ${version} is copied without migration or requiring matching seen`,async t=>{

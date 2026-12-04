@@ -12,6 +12,8 @@ export {TIMELINE_RESPONSE_BYTES,TIMELINE_REPLACEMENT_RESPONSE_BYTES,TIMELINE_REN
 import {createOwnedMediaGraphReader} from './inspection.ts';
 import {readTimelineStorage,timelineStorageFormat,timelineStorageSchema} from './project-file/timeline-storage.ts';
 import {isTimelineMutationResponseFor, isTimelineRecordFor, isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
+import {timelineLimitError} from './timeline-format5-render-limits.ts';
 import {canvasActiveCondition} from './canvas-active.ts';
 import {INSPECTION_ROW_LIMITS} from './inspection-query.ts';
 import {validateSavedTimeline} from './timeline-inputs.ts';
@@ -220,10 +222,12 @@ export function createTimelineRecoveryBoundary(db: DatabaseSync,input: TimelineR
   assertTimelineAudioRoleWorkspace(db,timeline);
   assertTimelineVolumeEnvelopeWorkspace(db,timeline);
   const assets=sources(timeline);
+  // Native sequence projections can include placeholders. A legacy
+  // compensation still requires a playable source for each clip.
   validateSavedTimeline(timeline as unknown as import('./timeline-inputs.ts').TimelineRecord,{track:(value,id)=>{
    const track=value.tracks.find(track=>track.id===id);
    if(!track)throw new AppError('TRACK_NOT_FOUND','轨道不属于此时间线',404,{trackId:id});return track;
-  },asset:(_projectId,id)=>assets.get(id)!});
+  },asset:(_projectId,id)=>assets.get(id)??unavailable()});
   admitTimelineImageResponse(timeline);
   admitTimelineVolumeEnvelopeWrite(timeline);
   if(!isTimelineRecordFor(db,timeline,{projectId:input.projectId}))invalidTimeline();
@@ -344,6 +348,10 @@ export function createTimelineRecoveryBoundary(db: DatabaseSync,input: TimelineR
   if(operation===TIMELINE_LOUDNESS_APPLY_OPERATION)return loudnessRecovery.replay(text);
   if(operation==='timeline.format.set')readTimelineFormatProvenance(db,input,readTimelineReceipt(db,input,operation)?.requestHash);
   let response;try{response=JSON.parse(text);}catch{invalidTimeline();}
+  if(operation==='timeline.render'){
+   const limit=retainedFormat5RenderLimit(db,response,{projectId:input.projectId,requestId:input.requestId,input});
+   if(limit)throw timelineLimitError(limit);
+  }
   if(!isTimelineMutationResponseFor(db,operation,input,response))invalidTimeline();
   const current=read({sourceSemantics:operation!=='timeline.render'});
   if(!current)return unavailable();
