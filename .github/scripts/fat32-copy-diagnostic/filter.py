@@ -14,7 +14,7 @@ fields = {"dev", "ino", "size", "mtimeNs", "ctimeNs"}
 
 if sys.argv[1] == "kernel":
     prefix = "/mioon-fat32-copy-source-final/"
-    path = re.compile(r"/volume/projects/(?:source(?:\.displaced)?/)(Source\.mioon(?:\.displaced|-journal|-wal|-shm)?)(?=\s|$)")
+    path = re.compile(r"/volume/projects/(?:source/|\.source-displaced/)(Source\.mioon(?:\.displaced|-journal|-wal|-shm)?)(?=\s|$)")
     event = re.compile(r"^\s*(\d{2}:\d{2}:\d{2}\.\d+)\s+([-\w.\/\[\]]+)\s")
     process = re.compile(r"\s+([A-Za-z0-9_.-]+)\s*$")
     for line in sys.stdin:

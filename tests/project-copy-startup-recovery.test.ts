@@ -364,7 +364,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         assert.equal(fs.existsSync(request.projectFile), false);
         const moveDirectory=process.env.MIOON_FAT32_RENAME_MODE==='directory';
         const original=moveDirectory?sourceDirectory:source.projectFile;
-        const displaced=original+'.displaced';
+        const displaced=moveDirectory?path.join(projectsDir,'.source-displaced'):original+'.displaced';
         mark('before-rename-away',source.projectFile);
         fs.renameSync(original,displaced);
         assert.equal(fs.existsSync(source.projectFile),false);

@@ -93,7 +93,7 @@ index d14ec44d6..b4c7404ca 100644
    const copied=new DatabaseSync(projectFile,{timeout:0,defensive:true});
    let actual:ProjectBackupIdentity;
 diff --git a/tests/project-copy-startup-recovery.test.ts b/tests/project-copy-startup-recovery.test.ts
-index 6565a05ed..42bdf3f2c 100644
+index 6565a05ed..c3e79a78a 100644
 --- a/tests/project-copy-startup-recovery.test.ts
 +++ b/tests/project-copy-startup-recovery.test.ts
 @@ -5,7 +5,7 @@ import {syncBuiltinESMExports} from 'node:module';
@@ -174,7 +174,7 @@ index 6565a05ed..42bdf3f2c 100644
 -        fs.renameSync(source.projectFile, displaced);
 +        const moveDirectory=process.env.MIOON_FAT32_RENAME_MODE==='directory';
 +        const original=moveDirectory?sourceDirectory:source.projectFile;
-+        const displaced=original+'.displaced';
++        const displaced=moveDirectory?path.join(projectsDir,'.source-displaced'):original+'.displaced';
 +        mark('before-rename-away',source.projectFile);
 +        fs.renameSync(original,displaced);
 +        assert.equal(fs.existsSync(source.projectFile),false);
