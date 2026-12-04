@@ -137,6 +137,29 @@ test('FCPXML terminal rows do not occupy the bounded recoverable index on reopen
     classification: 'waiting_user', keepAlive: false, reason: 'BACKGROUND_TASK_INVALID', taskRevision: 2});
 });
 
+test('storyboard export admission and refresh require the row and body to have the same owner', t => {
+  const {store} = fixture(t, false);
+  const row = {id: randomUUID(), projectId: store.projectId, requestId: randomUUID(), status: 'queued',
+    orderedVersionIds: [], snapshot: [], assetId: null, url: null, error: null};
+  const ref = {kind: 'export' as const, taskId: row.id};
+  const select = store.db.prepare('SELECT data FROM exports WHERE id=?');
+  store.put('exports', row);
+
+  const state = createProjectBackgroundState(store);
+  const running = {...ref, classification: 'running', keepAlive: true, reason: null, taskRevision: 0};
+  assert.deepEqual(state.snapshot(), [running]);
+  assert.deepEqual(state.preview([ref]), [running]);
+
+  const corrupted = JSON.stringify({...row, projectId: randomUUID()});
+  store.db.prepare('UPDATE exports SET data=? WHERE id=?').run(corrupted, row.id);
+  const waiting = {...ref, classification: 'waiting_user', keepAlive: false, reason: 'BACKGROUND_TASK_INVALID', taskRevision: 0};
+  assert.deepEqual(state.preview([ref]), [waiting]);
+  assert.deepEqual(state.snapshot(), [running]);
+  state.refresh([ref]);
+  assert.deepEqual(state.snapshot(), [waiting]);
+  assert.equal(select.get(row.id)!.data, corrupted);
+});
+
 test('FCPXML task disclosure validates ownership and exposes only normalized task center fields', () => {
   const at = '2026-01-01T00:00:00.000Z';
   const kind = FCPXML_EXPORT_TASK_KIND, projectId = randomUUID(), id = randomUUID();

@@ -7,7 +7,7 @@ import {lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {parseProjectApiPath} from '../packages/contracts/src/project-file.ts';
-import type {LocalDeliveryEnvelope} from '../packages/contracts/src/local-delivery.ts';
+import type {LocalDeliveryCheckResult, LocalDeliveryEnvelope} from '../packages/contracts/src/local-delivery.ts';
 import type {LocalShotTextEnvelope} from '../packages/contracts/src/local-shot-text.ts';
 import {openAppLibrary, isAppLibraryHeld, projectFileIdentity} from '../packages/business/src/app-db/index.ts';
 import {createServices} from '../packages/business/src/services.ts';
@@ -433,4 +433,28 @@ for (const kind of ['delivery', 'shot-text'] as const) test(`hosted ${kind} move
     intentId: recovered.envelope.intent!.intentId, expectedIntentRevision: recovered.envelope.intentRevision});
   assert.deepEqual(repeated, recovered); assert.equal(f.relocations(), 1); assert.equal(dispatched, 1); assert.equal(redispatched, 0);
   assert.equal(f.store.db.prepare(`SELECT data FROM main.${table} ORDER BY ordinal`).get()!.data, terminalBytes);
+
+  if (kind === 'delivery') await t.test('checking the saved delivery projects only its owned export status', async () => {
+    const {id: exportId} = recovered.response as {id: string};
+    const checkInput = {projectId, intentId: recovered.envelope.intent!.intentId};
+    const check = () => f.json<LocalDeliveryCheckResult>('/local-delivery/check', 'POST', {...authority(recovered.envelope), ...checkInput});
+    const readExport = () => f.store.db.prepare('SELECT data FROM exports WHERE id=?').get(exportId)?.data;
+    const original = readExport(); assert.ok(typeof original === 'string');
+    const setExport = (data: string) => f.store.db.prepare('UPDATE exports SET data=? WHERE id=?').run(data, exportId);
+    const changes = () => f.store.db.prepare('SELECT total_changes() AS n').get()!.n;
+    const assertCheck = async (expected: LocalDeliveryCheckResult) => {
+      const before = changes();
+      assert.deepEqual(await check(), expected);
+      assert.equal(changes(), before, 'looking up the delivery never writes or redispatches');
+    };
+    try {
+      await assertCheck({status: 'accepted', ...checkInput, exportId, exportStatus: 'queued'});
+      const failed = {...JSON.parse(original) as Record<string, unknown>, status: 'failed', error: {code: 'EXPORT_FAILED', message: 'Synthetic worker detail', retryable: true}};
+      setExport(JSON.stringify(failed));
+      await assertCheck({status: 'accepted', ...checkInput, exportId, exportStatus: 'failed', errorCode: 'EXPORT_FAILED'});
+      setExport(JSON.stringify({...failed, requestId: randomUUID()}));
+      await assertCheck({status: 'unavailable', ...checkInput});
+      assert.equal(redispatched, 0);
+    } finally {setExport(original);}
+  });
 });
