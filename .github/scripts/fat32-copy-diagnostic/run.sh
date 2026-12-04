@@ -82,21 +82,22 @@ fi
 ) &
 mount_pid=$!
 
-for ((i=1; i<=56; i++)); do
+for ((i=1; i<=48; i++)); do
   label=$(printf '%02d' "$i")
   raw="$run/sample-$label.log"
   mode=main
   source_tree="$repo"
   if (( i % 2 == 0 )); then mode=exact-410; source_tree="$historical"; fi
   format=FAT32
-  if (( i % 7 == 0 )); then format=exFAT; fi
   trace_level=boundary
-  if (( (i - 1) / 2 % 2 == 1 )); then trace_level=detailed; fi
-  mode="$mode-$format-$trace_level"
+  if (( (i - 1) / 4 % 2 == 1 )); then trace_level=detailed; fi
+  rename_mode=file
+  if (( (i - 1) / 2 % 2 == 1 )); then rename_mode=directory; fi
+  mode="$mode-$format-$rename_mode-$trace_level"
   touch "$out/capture-$label.jsonl"
   printf 'sample=%s\tmode=%s\tstart_utc=%s\n' "$label" "$mode" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$out/windows.tsv"
   status=0
-  (cd "$source_tree" && /usr/bin/env "MIOON_FAT32_STAT_TRACE=$out/capture-$label.jsonl" "MIOON_FAT32_STAT_MODE=$trace_level" node --test --test-concurrency=1 --test-reporter=tap --test-timeout=120000 \
+  (cd "$source_tree" && /usr/bin/env "MIOON_FAT32_STAT_TRACE=$out/capture-$label.jsonl" "MIOON_FAT32_STAT_MODE=$trace_level" "MIOON_FAT32_RENAME_MODE=$rename_mode" node --test --test-concurrency=1 --test-reporter=tap --test-timeout=120000 \
     --test-name-pattern="^${format} project copies publish the complete allocated file and recover the original request$" \
     tests/project-copy-startup-recovery.test.ts) > "$raw" 2>&1 || status=$?
   printf 'sample=%s\tend_utc=%s\n' "$label" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$out/windows.tsv"

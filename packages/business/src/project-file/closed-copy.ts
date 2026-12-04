@@ -108,7 +108,7 @@ function assertSameCopySourceState(database: 'project' | 'history', before: BigI
 }
 function traceCopySource(phase: string, file: string, info?: BigIntStats): void {
  const trace = process.env.MIOON_FAT32_STAT_TRACE;
- if (!trace || !file.includes('/mioon-fat32-copy-source-final/') || !file.endsWith('/projects/Source.mioon')) return;
+ if (!trace || !file.includes('/mioon-fat32-copy-source-final/') || !file.endsWith('/Source.mioon')) return;
  if (!info && process.env.MIOON_FAT32_STAT_MODE !== 'detailed') return;
  const actual = info ?? lstatSync(file,{bigint:true,throwIfNoEntry:false});
  appendFileSync(trace, JSON.stringify({phase,pid:process.pid,epochMs:Date.now(),stat:actual ? {

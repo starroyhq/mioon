@@ -5,7 +5,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import {spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {copyIdentity, createCopyRecords} from '../apps/server/src/project-host/copy-records.ts';
 import {createCopyActionRecords} from '../apps/server/src/project-host/copy-action-records.ts';
@@ -233,7 +233,11 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     const mark = (phase: string, sourceFile?: string, workerPid?: number) => {
       if (!trace) return;
       const info = sourceFile && fs.lstatSync(sourceFile,{bigint:true,throwIfNoEntry:false});
-      fs.appendFileSync(trace,JSON.stringify({phase,pid:process.pid,workerPid,epochMs:Date.now(),stat:info ? {
+      const epochMs=Date.now();
+      const hash=sourceFile && info && process.env.MIOON_FAT32_STAT_MODE==='detailed'
+        && /^(?:before-rename-away|after-rename-back|after-boot-recovery|after-final-copy-to)$/u.test(phase)
+        ? createHash('sha256').update(fs.readFileSync(sourceFile)).digest('hex') : undefined;
+      fs.appendFileSync(trace,JSON.stringify({phase,pid:process.pid,workerPid,epochMs,hash,stat:info ? {
         dev:String(info.dev),ino:String(info.ino),size:String(info.size),birthtimeNs:String(info.birthtimeNs),
         mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs)
       } : null})+'\n');
@@ -241,6 +245,8 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     const {root, mount} = volume;
     const projectsDir = path.join(mount, 'projects'), targets = path.join(mount, 'copies');
     fs.mkdirSync(projectsDir); fs.mkdirSync(targets);
+    const sourceDirectory=path.join(projectsDir,'source');
+    fs.mkdirSync(sourceDirectory);
     const dataDir = path.join(root, 'app');
     const options: ServerOptions = {dataDir, projectsDir, port: 0, token,
       localDraftChannel: 'development', projectFormatForTest: 5};
@@ -258,7 +264,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     try {
       let native = await launch();
       mark('before-source-create');
-      const source = await native.create({projectFile: path.join(projectsDir, 'Source.mioon'), name: 'Portable source'});
+      const source = await native.create({projectFile: path.join(sourceDirectory, 'Source.mioon'), name: 'Portable source'});
       mark('after-source-create',source.projectFile);
       const sourceStat = fs.lstatSync(source.projectFile, {bigint: true});
       assert.ok(sourceStat.size > 0n);
@@ -356,10 +362,13 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         assert.equal(partial.phase, 'captured'); assert.ok(partial.fatStage?.file); assert.ok(partial.stageDirectory);
         assert.equal(fs.statSync(path.join(partial.stageDirectory, 'project.mioon')).size, 64 * 1024);
         assert.equal(fs.existsSync(request.projectFile), false);
-        const displaced = source.projectFile + '.displaced';
+        const moveDirectory=process.env.MIOON_FAT32_RENAME_MODE==='directory';
+        const original=moveDirectory?sourceDirectory:source.projectFile;
+        const displaced=original+'.displaced';
         mark('before-rename-away',source.projectFile);
-        fs.renameSync(source.projectFile, displaced);
-        mark('after-rename-away',displaced);
+        fs.renameSync(original,displaced);
+        assert.equal(fs.existsSync(source.projectFile),false);
+        mark('after-rename-away',moveDirectory?path.join(displaced,'Source.mioon'):displaced);
         try {
           native = await launch();
           const invoke = () => family === 'duplicate' ? native.duplicate!(duplicateInput) : native.copyTo!(copyToInput);
@@ -368,7 +377,7 @@ for (const format of ['exFAT', 'FAT32'] as const) {
           assert.deepEqual(await invoke(), result);
           assert.equal(fs.existsSync(partial.stageDirectory), false, 'recovery clears only the exact half-written private stage');
           await close();
-        } finally {fs.renameSync(displaced, source.projectFile);mark('after-rename-back',source.projectFile);}
+        } finally {fs.renameSync(displaced,original);mark('after-rename-back',source.projectFile);}
       }
 
       mark('before-final-server-close',source.projectFile);
