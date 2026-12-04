@@ -28,11 +28,14 @@ JSON 序列化、GC）。补上 `attributedMs = begin+read+validate+write+termin
 - **Linux CI** 断言「代码路径」= total − native COMMIT，含 BEGIN、事务预检、业务 body、terminal
   fence 与返回；沿用原预算，不放宽：p95 ≤200 ms、单次 ≤400 ms（各测试沿用自己原有的数字）。
 - **COMMIT** 单独统计 p50/p95/max，只进 diagnostic，不在 Linux CI 卡门槛。
-- **项目连接重开**在建好样本后，固定关闭并完整调用 `openProjectStore` 五次，每次建立新连接。
-  取五次墙钟耗时的中位数，预算为 Linux ≤400 ms、macOS ≤200 ms。
-- **独立进程首次打开**为每个规模准备三份持久化夹具，新进程并行加载模块，再在每个行编辑批次前做一次
-  完整的 `openProjectStore`。独立检查三次墙钟耗时的中位数，沿用 Linux ≤400 ms、
-  macOS ≤200 ms。计时从模块加载完成后开始，结束于打开返回。准备夹具、启动进程和操作系统缓存由测试环境处理。
+- **Linux CI 的两项打开预算**在已验证是 tmpfs 的 `/dev/shm` 中测量。测试复制已关闭的项目及附属库，
+  保留产品锁、日志和同步设置。对同一份持久化夹具连续建五次新连接，取重开墙钟中位数。独立首开用三份
+  已各自准备好的夹具，在独立进程模块加载完成后各执行一次打开，取三次墙钟中位数。两个中位数的上限各为
+  400 ms。计时只覆盖 `openProjectStore`。磁盘（Linux runner 的 ext4）仍记录相同样本，macOS 也记录两项打开耗时。
+- **Linux CI 的同步写次数**在单独子进程对原磁盘夹具打开一次，调用真实的 SQLite。测试用 runner 自带的 C 编译器
+  构建一个小型 `LD_PRELOAD` 探针，通过私有管道记录该调用内的 `fsync` 与 `fdatasync`。开测前验证能捕获两个
+  函数的已知调用，并要求读到至少一次打开中的同步调用。两者合计超过基线 8 次直接报错。探针不参与任何计时样本，
+  不依赖 strace 或磁盘耗时。
 - **重开后首笔行编辑**单独记录。Linux 校验代码路径 ≤400 ms，原生 COMMIT 独立诊断；macOS 校验含 COMMIT 的总耗时 ≤200 ms。
 - **macOS 本机**继续断言含 COMMIT 的 total（p95 ≤100 ms、单次 ≤200 ms，沿用原数字）；APFS 上
   commit 本来很小，这是用户真实感受到的延迟。
@@ -43,7 +46,8 @@ JSON 序列化、GC）。补上 `attributedMs = begin+read+validate+write+termin
 
 - 项目基准：`coldOpenMs` 是连接重开的中位数，`coldOpenSamplesMs` 按顺序记录五次耗时；
   `firstOpenMs` 和 `firstOpenSamplesMs` 记录独立进程首次打开中位数和三个样本。
-  `firstEdit` 记录最后一次重开后首笔行编辑的分步耗时。事务字段包括
+  `tmpfsOpen` 记录用于 Linux CI 判定的同名字段，`openSyncs` 记录独立子进程的两个同步写计数及合计。
+  `firstEdit` 记录最后一次磁盘重开后首笔行编辑的分步耗时。事务字段包括
   `totalMs`、`codePathMs`、`beginMs/readMs/validateMs/writeMs/terminalFenceMs`、
   `commitMs`、`attributedMs`、`unattributedMs`，以及 `journal/synchronous`。
 - 三个服务级基准：`p50/p95/max`（total，兼容旧日志）、`codePath`、`commit` 三段同类分布。

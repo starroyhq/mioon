@@ -128,6 +128,27 @@ test('all matching owners, unresolved generation and persisted drafts are blocke
   assert.notEqual(f.inspect().digest, first.digest);
 });
 
+test('canvas dependencies recognize related active exports and refuse unverified rows', t => {
+  const f = fixture(t), {db, projectId, shot, otherShot} = f;
+  const storyboard = (id: string, target: string, status: string) => ({id, projectId, status,
+    snapshot: [{shotId: target, assetId: randomUUID(), versionId: randomUUID()}]});
+  const related = storyboard(randomUUID(), shot.id, 'queued');
+  const unrelated = storyboard(randomUUID(), otherShot.id, 'running');
+  const cancelled = storyboard(randomUUID(), shot.id, 'failed');
+  const completedFcp = {id: randomUUID(), projectId, mode: 'fcpxml-export', kind: 'fcpxml-export', status: 'done'};
+  const corrupt = randomUUID();
+  const insert = db.prepare('INSERT INTO exports (id,projectId,data) VALUES (?,?,?)');
+  for (const row of [related, unrelated, cancelled, completedFcp]) insert.run(row.id, projectId, JSON.stringify(row));
+  insert.run(corrupt, projectId, '{');
+  const read = () => db.prepare('SELECT id,data FROM exports ORDER BY id').all();
+  const before = read();
+  assert.deepEqual(new Map(f.inspect([shot]).blocked.map(({id, reason}) => [id, reason])), new Map([
+    [related.id, 'EXPORT_ACTIVE'], [completedFcp.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
+  ]));
+  assert.deepEqual(f.inspect([f.node]).blocked, []);
+  assert.deepEqual(read(), before);
+});
+
 test('a dispatched or unknown Mio tool blocks related targets while a proposal only awaiting approval does not', t => {
   const f = fixture(t), {store, db, projectId, shot, otherShot} = f;
   const journal = createMioJournal(store, {policy: () => structuredClone(DEFAULT_AGENT_TASK_POLICY)});

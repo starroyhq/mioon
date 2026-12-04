@@ -3262,11 +3262,5 @@ export const timelineDeliveryMessages = {
     "zh-Hant": "時間軸還沒有準備好匯出",
     "en": "the timeline is not ready to export",
     "ja": "タイムラインはまだ書き出せる状態ではありません"
-  },
-  "export.pending.reasonGeneric": {
-    "zh-Hans": "导出没有开始",
-    "zh-Hant": "匯出沒有開始",
-    "en": "the export did not start",
-    "ja": "書き出しは開始されませんでした"
   }
 } as const satisfies MessageCatalog;

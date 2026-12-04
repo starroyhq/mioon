@@ -791,11 +791,42 @@ test('stopping retires only bound unstarted video image frame and export work an
  await f.execute('image.generate',{name:'Queued image',prompt:'Synthetic',providerId:'mock',model:'mock-image-v1',options:{...IMAGE_FIXED_OPTIONS}});
  await f.execute('frame.extract',{sourceAssetId:id,sourceHash:sha256,sourceFrame:0});
  const timeline=await f.services.call('timeline.get',{projectId:f.projectId});if(!record(timeline)||!Array.isArray(timeline.tracks)||!record(timeline.tracks[0]))throw Error('Invalid timeline');
- await f.services.call('timeline.clip.add',{projectId:f.projectId,requestId:randomUUID(),expectedRevision:1,assetId:id,trackId:timeline.tracks[0].id,startFrame:0,durationFrames:1});await f.execute('timeline.render',{expectedRevision:2,purpose:'export'});
+ await f.services.call('timeline.clip.add',{projectId:f.projectId,requestId:randomUUID(),expectedRevision:1,assetId:id,trackId:timeline.tracks[0].id,startFrame:0,durationFrames:1});
+ const input={expectedRevision:2,purpose:'export'};
+ const {step}=await f.execute('timeline.render',input);
+ assert.ok(record(step.result)&&typeof step.result.id==='string');
+ const exportId=step.result.id;
+ const unbound=await f.services.call('timeline.render',{...input,projectId:f.projectId,requestId:randomUUID()});
+ assert.ok(record(unbound)&&typeof unbound.id==='string');
+ const exportRow=f.store.db.prepare('SELECT data FROM exports WHERE id=?');
+ const selectedBefore=exportRow.get(exportId);
+ const unboundBefore=exportRow.get(unbound.id);
  assert.equal(f.journal.snapshot(f.run.id).backgroundPending,true);f.journal.transition(f.run.id,f.journal.run(f.run.id).revision,'paused','user');stopAgentTaskJobs(f.store.db,f.run.id);assert.equal(f.journal.snapshot(f.run.id).backgroundPending,true,'pause preserves all original queued requests');
+ assert.deepEqual(exportRow.get(exportId),selectedBefore);
  f.journal.transition(f.run.id,f.journal.run(f.run.id).revision,'stopped');stopAgentTaskJobs(f.store.db,f.run.id);
- assert.equal((f.store.list('jobs',f.projectId)[0] as Record<string,unknown>).status,'cancelled');const cancelledExport=f.store.list('exports',f.projectId)[0] as Record<string,unknown>;assert.equal(cancelledExport.status,'failed');assert.ok(record(cancelledExport.error));assert.equal(cancelledExport.error.code,'EXPORT_CANCELLED');assert.equal(f.store.db.prepare('SELECT state FROM image_tasks').get()!.state,'cancelled_before_dispatch');assert.equal(f.store.db.prepare('SELECT state FROM frame_tasks').get()!.state,'cancelled_before_start');assert.equal(f.journal.snapshot(f.run.id).backgroundPending,false);
+ assert.equal((f.store.list('jobs',f.projectId)[0] as Record<string,unknown>).status,'cancelled');const cancelledExport=f.store.get('exports',exportId) as Record<string,unknown>;assert.equal(cancelledExport.status,'failed');assert.ok(record(cancelledExport.error));assert.equal(cancelledExport.error.code,'EXPORT_CANCELLED');assert.equal(f.store.db.prepare('SELECT state FROM image_tasks').get()!.state,'cancelled_before_dispatch');assert.equal(f.store.db.prepare('SELECT state FROM frame_tasks').get()!.state,'cancelled_before_start');assert.equal(f.journal.snapshot(f.run.id).backgroundPending,false);
+ assert.deepEqual(exportRow.get(unbound.id),unboundBefore,'admission outside Mio does not grant cancellation');
+ const other=f.journal.create({requestId:randomUUID(),projectId:f.projectId,text:'Another run with a queued export',configuration:mioFixtureConfiguration}).run;
+ const foreign=(await f.execute('timeline.render',input,{runId:other.id})).step.result;
+ assert.ok(record(foreign)&&typeof foreign.id==='string');
+ const foreignBefore=exportRow.get(foreign.id);
  const saved=JSON.stringify(f.journal.snapshot(f.run.id));stopAgentTaskJobs(f.store.db,f.run.id);assert.equal(JSON.stringify(f.journal.snapshot(f.run.id)),saved,'same stopped run does not repeat cancellation receipts');assert.equal(f.store.list('assets',f.projectId).length,1);
+ assert.deepEqual(exportRow.get(foreign.id),foreignBefore,'a repeated stop never cancels the next run');
+
+ const corruptId=randomUUID();
+ f.store.db.exec('SAVEPOINT corrupt_export');
+ try {
+  f.store.db.prepare('INSERT INTO exports(id,projectId,data) VALUES(?,?,?)').run(corruptId,f.projectId,'{"status":"queued"');
+  f.store.db.prepare(`INSERT INTO mio_job_origins(kind,jobId,runId,stepId,projectId,requestId,operation)
+    SELECT kind,?,runId,stepId,projectId,requestId,operation FROM mio_job_origins WHERE kind='export' AND jobId=?`).run(corruptId,exportId);
+  const corruptBefore=exportRow.get(corruptId);
+  assert.ok(corruptBefore);
+  stopAgentTaskJobs(f.store.db,f.run.id);
+  assert.deepEqual(exportRow.get(corruptId),corruptBefore,'invalid JSON never grants cancellation');
+ } finally {
+  f.store.db.exec('ROLLBACK TO corrupt_export');
+  f.store.db.exec('RELEASE corrupt_export');
+ }
 });
 test('stopping an already dispatched image preserves its late product and completes pending only after result persistence',async t=>{
  let enter:()=>void=()=>{},release:()=>void=()=>{};const entered=new Promise<void>(resolve=>{enter=resolve;}),barrier=new Promise<void>(resolve=>{release=resolve;});let posts=0;
@@ -816,6 +847,36 @@ test('single background rejection cancels only its accepted step and duplicate r
  assert.equal(isAgentTaskJobStopped(f.store.db,'image',String(rows[0]!.id)),true);assert.equal(isAgentTaskJobStopped(f.store.db,'image',String(rows[1]!.id)),false);
  const requests=f.store.db.prepare('SELECT count(*) AS n FROM image_requests').get()!.n,changes=f.journal.snapshot(f.run.id).changes.length;
  stopAgentTaskJobs(f.store.db,f.run.id,first.step.id);assert.equal(f.store.db.prepare('SELECT count(*) AS n FROM image_requests').get()!.n,requests);assert.equal(f.journal.snapshot(f.run.id).changes.length,changes);assert.equal(f.store.db.prepare('SELECT state FROM image_tasks WHERE requestId=?').get(second.step.id)!.state,'queued');
+
+ const bytes=mp4HeaderFixture('Synthetic export source for a denied step'),assetId=randomUUID(),relativePath=`media/${assetId}.mp4`;
+ await writeFile(path.join(f.root,relativePath),bytes,{mode:0o600});
+ f.store.put('assets',{id:assetId,projectId:f.projectId,name:'Export source.mp4',mimeType:'video/mp4',relativePath,
+  sha256:createHash('sha256').update(bytes).digest('hex'),sizeBytes:bytes.length,width:32,height:32,duration:2,
+  hasVideo:true,hasAudio:false,provenance:'user-import',createdAt:new Date().toISOString()});
+ const timeline=await f.services.call('timeline.get',{projectId:f.projectId});
+ if(!record(timeline)||!Array.isArray(timeline.tracks)||!record(timeline.tracks[0]))throw Error('Invalid timeline');
+ await f.services.call('timeline.clip.add',{projectId:f.projectId,requestId:randomUUID(),expectedRevision:1,
+  assetId,trackId:timeline.tracks[0].id,startFrame:0,durationFrames:1});
+ const exportInput={expectedRevision:2,purpose:'export'};
+ const {step:selected}=await f.execute('timeline.render',exportInput),{step:sibling}=await f.execute('timeline.render',exportInput);
+ assert.ok(record(selected.result)&&typeof selected.result.id==='string');
+ assert.ok(record(sibling.result)&&typeof sibling.result.id==='string');
+ const runningId=randomUUID();
+ const selectedRecord=f.store.get('exports',selected.result.id);
+ assert.ok(record(selectedRecord));
+ f.store.db.prepare('INSERT INTO exports(id,projectId,data) VALUES(?,?,?)')
+  .run(runningId,f.projectId,JSON.stringify({...selectedRecord,id:runningId,status:'running'}));
+ f.store.db.prepare(`INSERT INTO mio_job_origins(kind,jobId,runId,stepId,projectId,requestId,operation)
+   SELECT kind,?,runId,stepId,projectId,requestId,operation FROM mio_job_origins WHERE kind='export' AND jobId=?`).run(runningId,selected.result.id);
+ const exportRow=f.store.db.prepare('SELECT data FROM exports WHERE id=?');
+ const runningBefore=exportRow.get(runningId),siblingBefore=exportRow.get(sibling.result.id);
+ f.journal.updateStep(f.run.id,selected.id,{data:{backgroundDenied:true}});
+ stopAgentTaskJobs(f.store.db,f.run.id,selected.id);
+ const cancelled=f.store.get('exports',selected.result.id);
+ assert.ok(record(cancelled)&&record(cancelled.error));
+ assert.equal(cancelled.error.code,'EXPORT_CANCELLED');
+ assert.deepEqual(exportRow.get(sibling.result.id),siblingBefore,'another step in the same run remains queued');
+ assert.deepEqual(exportRow.get(runningId),runningBefore,'already started work survives rejection of its step');
 });
 test('existing image group accepts its own revision advance and single background approval sends the original task once',async t=>{
  let seed=true,enter:()=>void=()=>{},release:()=>void=()=>{};const entered=new Promise<void>(resolve=>{enter=resolve;}),barrier=new Promise<void>(resolve=>{release=resolve;});let posts=0;

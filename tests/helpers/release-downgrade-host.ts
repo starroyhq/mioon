@@ -20,10 +20,12 @@ import {FORMAT4_PROJECT_SCHEMA_VERSION, FORMAT5_PROJECT_SCHEMA_VERSION, createPr
 import {AppError} from '../../packages/contracts/src/app-error.ts';
 import {projectApiPath, projectRpcPath} from '../../packages/contracts/src/project-file.ts';
 import {readMioProjectImportDependencies} from '../../packages/business/src/agent/mio-project-import-dependencies.ts';
+import {createProjectBackgroundState} from '../../packages/business/src/background-task-state.ts';
 import {registeredProjectStoreForDatabase} from '../../packages/business/src/project-media-storage.ts';
 import {assertProjectStore} from '../../packages/business/src/store-runtime.ts';
 import {setProjectOutputPublicationTestHooks} from '../../packages/business/src/project-output-publication.ts';
 import {createTimelineServices} from '../../packages/business/src/timeline.ts';
+import {readTimelineExportOutput} from '../../packages/business/src/timeline-delivery-read.ts';
 import {timelineSnapshotHash} from '../../packages/business/src/timeline-preflight.ts';
 import {mediaMtimeMs} from '../../packages/business/src/media-reference/fingerprint.ts';
 import type {Format5Clip} from '../../packages/contracts/src/project-format5.ts';
@@ -866,19 +868,42 @@ export async function format5RenderLimitRoundTrip(t: TestContext, release: Relea
     } finally {store.close();}
     const readRecovered = async (host: Host) => {
       const read = await directHostRead(host, file, projectId);
+      const retainedLimit = {status: 409, code: 'TIMELINE_LIMIT', details: {
+        limit: 'durationFrames', actual: 18_001, maximum: 18_000, maxClips: 100, maxDurationFrames: 18_000,
+      }};
       const {exports} = await read<{exports: Render[]}>('project.get', {projectId});
       assert.deepEqual(exports.map(item => [item.id, item.status, item.error?.code]).sort(),
         accepted.map(record => [record.id, 'failed', 'TIMELINE_LIMIT']).sort());
       for (const [index, record] of accepted.entries()) {
+        const input = inputs[index]!;
         const target = {projectId, exportId: record.id};
-        const disclosed = await read<Render>('export.get', {exportId: record.id});
-        assert.deepEqual([disclosed.id, disclosed.status, disclosed.error?.code, disclosed.assetId],
-          [record.id, 'failed', 'TIMELINE_LIMIT', null]);
+        const disclosed = await read<Render & {url: string | null}>('export.get', {exportId: record.id});
+        assert.deepEqual([disclosed.id, disclosed.status, disclosed.error?.code, disclosed.assetId, disclosed.url],
+          [record.id, 'failed', 'TIMELINE_LIMIT', null, null]);
         assert.equal(Object.hasOwn(disclosed, 'snapshot'), false, 'the persisted oversized snapshot is never disclosed as executable');
-        await assert.rejects(read('timeline.render', inputs[index]!), {status: 409, code: 'TIMELINE_LIMIT'});
+        await assert.rejects(read('timeline.render', input), retainedLimit, 'exact replay must not claim the original request never applied');
+        await assert.rejects(read('timeline.render', {...input, expectedRevision: input.expectedRevision + 1}),
+          {status: 409, code: 'IDEMPOTENCY_CONFLICT'});
         for (const operation of ['export.activity.get', 'export.output.get', 'export.cancel'])
-          await assert.rejects(read(operation, target), {status: 409, code: 'TIMELINE_LIMIT'});
+          await assert.rejects(read(operation, target), retainedLimit);
       }
+      if (!host.prior) host.inspect(projectId, db => {
+        const store = registeredProjectStoreForDatabase(db);
+        assertProjectStore(store);
+        const background = createProjectBackgroundState(store);
+        const ref = {kind: 'export' as const, taskId: accepted[0]!.id};
+        assert.equal(background.snapshot().some(task => task.taskId === ref.taskId), false, 'startup does not index the retained queued task as unfinished');
+        const projected = background.preview([ref]).find(task => task.taskId === ref.taskId);
+        assert.ok(projected);
+        assert.deepEqual([projected.classification, projected.keepAlive, projected.reason], ['terminal', false, 'TIMELINE_LIMIT']);
+        const outputGuards = {
+          isTimelineRenderRecord: (value: unknown, input: Readonly<Record<string, unknown>>) => isTimelineRenderRecordFor(db, value, input),
+          readOwnedAsset: () => assert.fail('a retained oversized render must be rejected before resolving an output asset'),
+        };
+        assert.throws(() => readTimelineExportOutput(db, {projectId, exportId: ref.taskId}, outputGuards), retainedLimit);
+        assert.equal(readTimelineExportOutput(db, {projectId: randomUUID(), exportId: ref.taskId}, outputGuards), null,
+          'another project cannot observe the retained refusal');
+      });
       assert.deepEqual(host.inspect(projectId, renderLimitRecords), stored, 'the historical exports and immutable receipts are unchanged');
     };
     await withHost(startPrior, options, async host => {

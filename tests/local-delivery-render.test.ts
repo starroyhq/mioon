@@ -1,5 +1,5 @@
 import {testEnv} from './helpers/test-env.ts';
-import { translate } from '../packages/i18n/src/index.ts';
+import { message, translate } from '../packages/i18n/src/index.ts';
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -29,18 +29,32 @@ const fixtures = {
   unsupported: { ...base, phase: 'unsupported' },
   busy: { ...base, candidate: draft, busy: true, intent, intentPhase: 'executing', pending: true },
 };
-let rendered: { empty: string; candidate: string; conflict: string; capacity: string; unknown: string; pending: string; lostPrepare: string; unsupported: string; busy: string; retryOriginal: string; localInvalid: string; profiled: string; accepted: string; notApplied: string; };
+let rendered: Record<keyof typeof fixtures, string> & { original: Record<'network' | 'explicitUnknown' | 'lostExecute', string> };
 function assertCollapsedProvenance(html: string,testId: string){
  const opening=html.match(new RegExp(`<details\\b[^>]*data-testid="${testId}"[^>]*>`))?.[0];
  assert.ok(opening,`Missing ${testId} disclosure`);
  assert.doesNotMatch(opening,/\sopen(?:\s|=|>)/,'Technical provenance must remain collapsed even when its request summary is open');
 }
 before(() => {
+  const unconfirmed = {
+    network: {...fixtures.lostPrepare, intentError: 'Network', intentErrorDisplay: message('recovery.notice.network')},
+    explicitUnknown: {...fixtures.lostPrepare, intentError: 'Unknown', intentErrorDisplay: message('recovery.notice.unconfirmed')},
+    lostExecute: {...fixtures.pending, intentError: 'Pending', intentErrorDisplay: message('recovery.notice.pending')},
+  };
   const fixture = `import React from 'react'; import { renderToStaticMarkup } from 'react-dom/server.browser'; import DeliveryDraftRecovery from './src/DeliveryDraftRecovery.tsx';
     const fixtures = ${JSON.stringify(fixtures)}; const controller = new Proxy({}, { get() { return () => { throw new Error('Passive view invoked a controller action'); }; } });
-    export const html = Object.fromEntries(Object.entries(fixtures).map(([key, state]) => [key, renderToStaticMarkup(<DeliveryDraftRecovery state={state} controller={controller} />)]));`;
+    export const html = Object.fromEntries(Object.entries(fixtures).map(([key, state]) => [key, renderToStaticMarkup(<DeliveryDraftRecovery state={state} controller={controller} />)]));
+    html.original = Object.fromEntries(Object.entries(${JSON.stringify(unconfirmed)}).map(([key, state]) => [key, renderToStaticMarkup(<DeliveryDraftRecovery state={state} controller={controller} originalOnly />)]));`;
   const script = `import {build} from 'esbuild'; globalThis.fetch = () => { throw Error('Passive view fetched'); }; const {outputFiles} = await build({stdin:{contents:${JSON.stringify(fixture)},loader:'tsx',resolveDir:${JSON.stringify(path.join(root, 'apps/web'))}},bundle:true,format:'esm',platform:'browser',write:false,jsx:'automatic',define:{'process.env.NODE_ENV':'"production"'}}); const result = await import('data:text/javascript;base64,'+Buffer.from(outputFiles[0].text).toString('base64')); process.stdout.write(JSON.stringify(result.html)); process.exit(0);`;
   rendered = JSON.parse(execFileSync(process.execPath, ['--input-type=module'], { env: testEnv(), cwd: root, input: script, encoding: 'utf8', timeout: 30000 }));
+});
+
+test('the pending export panel offers original details without repeating the pending status', () => {
+ for (const html of Object.values(rendered.original)) {
+  assert.match(html, /查看原请求与完整参数/);
+  assert.match(html, /original-request-unchanged/);
+  assert.doesNotMatch(html, /role="alert"|仍待确认|原请求仍保留|不会自动重试/);
+ }
 });
 
 test('passive right-dock disclosure uses a labelled region with explicit draft and request storage scope', () => {

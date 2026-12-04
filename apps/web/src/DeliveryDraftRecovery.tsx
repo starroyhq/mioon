@@ -63,7 +63,7 @@ export default function DeliveryDraftRecovery({ state, controller, disabled = fa
     {!originalOnly && original?.outcome.status === 'not_applied' && !state.intentUncertain && onReexport && <Button type="button" size="sm" variant="outline" data-testid="reexport-not-applied-delivery" disabled={blocked} onClick={onReexport}>{t('recovery.delivery.reexport')}</Button>}
     {!originalOnly && (original?.outcome.status === 'pending' || state.intentUncertain) && <Button type="button" size="sm" variant="outline" data-testid="recover-original-delivery" disabled={blocked} onClick={() => { void controller.recover(); }}>{t('recovery.delivery.recover')}</Button>}
   </details>;
-  if (originalOnly) return <>{originalDetails}{state.intentError && <p role="alert">{renderMessage(state.intentErrorDisplay) || t('recovery.notice.unconfirmed')}</p>}</>;
+  if (originalOnly) return originalDetails || null;
   return <section className="notice delivery-draft-recovery" data-testid="delivery-draft-recovery" data-recovery-needed={recoveryNeeded} aria-label={t('recovery.delivery.label')}>
     <p role="status" aria-live="polite" data-testid="delivery-draft-status">{status}</p>
     <RecoveryStorageDetails domain="delivery" />

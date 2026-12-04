@@ -435,10 +435,52 @@ test('clip audio export maps real FFmpeg progress in microseconds, never a clamp
 
 test('clip audio export request replay returns the accepted row and rejects changed reuse', {timeout: 60000}, async t => {
   const f = await realSoundFixture(t, 'aac');
-  const requestId = randomUUID();
-  const first = startClipAudioExport(f.store, {projectId: f.projectId, requestId, clipId: f.clipId});
-  const replay = startClipAudioExport(f.store, {projectId: f.projectId, requestId, clipId: f.clipId});
-  assert.equal(replay.id, first.id);
-  assert.throws(() => startClipAudioExport(f.store, {projectId: f.projectId, requestId, clipId: id(31)}),
+  const input = {projectId: f.projectId, requestId: randomUUID(), clipId: f.clipId};
+  const first = startClipAudioExport(f.store, input);
+  const getInput = {projectId: f.projectId, exportId: first.id};
+  const exportRow = f.store.db.prepare('SELECT id,projectId,data FROM exports WHERE id=?');
+  const stored = exportRow.get(first.id);
+  assert.ok(stored && typeof stored.data === 'string');
+  assert.deepEqual(startClipAudioExport(f.store, input), first);
+  const {record, activity} = getClipAudioExport(f.store, getInput);
+  assert.deepEqual(record, first);
+  assert.equal(activity.stage, 'queued');
+  assert.throws(() => startClipAudioExport(f.store, {...input, clipId: id(31)}),
     {code: 'IDEMPOTENCY_CONFLICT'});
+  assert.deepEqual(exportRow.get(first.id), stored);
+
+  // JSON whitespace changes only the persisted byte length, leaving the DTO valid.
+  const limit = 4 * 1024 * 1024;
+  const atLimit = stored.data.padEnd(stored.data.length + limit - Buffer.byteLength(stored.data));
+  assert.equal(Buffer.byteLength(atLimit), limit);
+  const cases = [
+    {name: '4 MiB of valid JSON', data: atLimit, accepted: true},
+    {name: '4 MiB plus one byte of valid JSON', data: `${atLimit} `, accepted: false},
+    {name: 'malformed JSON', data: '{"mode":"clip-audio"', accepted: false},
+    {name: 'wrong export kind', data: JSON.stringify({...first, mode: 'fcpxml'}), accepted: false},
+  ];
+  for (const {name, data, accepted} of cases) {
+    f.store.db.exec('SAVEPOINT clip_audio_row');
+    try {
+      f.store.db.prepare('UPDATE exports SET data=? WHERE id=?').run(data, first.id);
+      const before = f.store.db.prepare('SELECT total_changes() AS n').get()?.n;
+      if (accepted) {
+        assert.deepEqual(getClipAudioExport(f.store, getInput).record, first, name);
+        assert.deepEqual(startClipAudioExport(f.store, input), first, name);
+      } else {
+        assert.throws(() => getClipAudioExport(f.store, getInput), {code: 'NOT_FOUND', status: 404}, name);
+        assert.throws(() => startClipAudioExport(f.store, input), {code: 'IDEMPOTENCY_CONFLICT', status: 409}, name);
+      }
+      assert.equal(f.store.db.prepare('SELECT total_changes() AS n').get()?.n, before, name);
+      const unchanged = exportRow.get(first.id);
+      assert.deepEqual([unchanged?.id, unchanged?.projectId], [stored.id, stored.projectId], name);
+      assert.equal(createHash('sha256').update(String(unchanged?.data)).digest('hex'),
+        createHash('sha256').update(data).digest('hex'), name);
+    } finally {
+      f.store.db.exec('ROLLBACK TO clip_audio_row');
+      f.store.db.exec('RELEASE clip_audio_row');
+    }
+  }
+  assert.deepEqual(startClipAudioExport(f.store, input), first);
+  assert.deepEqual(exportRow.get(first.id), stored);
 });
