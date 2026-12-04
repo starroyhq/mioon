@@ -387,6 +387,15 @@ test('unconfirmed preparation exposes read-only check and explicit recovery in t
   assert.equal(notExecuted.props.pendingRecovery, null);
   assert.equal(notExecuted.props.pendingRecoveryActions, null);
   assert.equal(findNode(notExecuted, 'continue-pending-export').props.variant, 'primary');
+
+  const retimed = renderPanel({...props, pendingExportCheck: {kind: 'not_executed_reason', errorCode: 'SPEED_RENDER_NOT_READY'}});
+  const reason = translate('zh-Hans', 'timeline.speed.renderNotReady');
+  assert.equal(textOf(findNode(retimed.props.pendingRecovery, 'export-pending-recovery')),
+    translate('zh-Hans', 'export.pending.notExecuted', {reason}));
+
+  const unknown = renderPanel({...props, pendingExportCheck: {kind: 'not_executed_reason', errorCode: 'UNKNOWN_ERROR'}});
+  assert.equal(textOf(findNode(unknown.props.pendingRecovery, 'export-pending-recovery')),
+    translate('zh-Hans', 'export.pending.notStarted'));
 });
 
 test('primary settings precede optional recovery while recovery needing attention remains open',()=>{

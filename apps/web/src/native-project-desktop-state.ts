@@ -246,7 +246,9 @@ export function createNativeProjectDesktopController({client, identity, beforeAc
         else if (invalidSelection && mutation === 'copyTo') emit({failure: {issue: {code: 'OPEN_UNAVAILABLE', projectId: null, projectFile: null}, name: state.failure?.name ?? null, reselect: 'open-file'}});
         else {
           fail(error, state.createOpen ? 'create' : 'open', projectId);
-          if (invalidSelection && mutation === 'duplicate' && state.failure) emit({failure: {...state.failure, reselect: 'duplicate'}});
+          const failure = state.failure;
+          const sourceChanged = failure?.issue.code === 'PROJECT_INVALID' && failure.issue.copySourceChanged;
+          if ((invalidSelection || sourceChanged) && mutation === 'duplicate' && failure) emit({failure: {...failure, reselect: 'duplicate'}});
         }
       }
       return false;

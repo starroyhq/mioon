@@ -11,7 +11,7 @@ import {isSqliteReadOnly, SQLITE_READONLY_DBMOVED} from './project-file/errors.t
 import {subscribeBackgroundTaskChanges, subscribeBackgroundTaskAdmission, subscribeBackgroundTaskUncertainty} from './background-task-events.ts';
 import type {BackgroundTaskKind, BackgroundTaskRef} from './background-task-events.ts';
 import {TIMELINE_RENDER_RESPONSE_BYTES} from '../../contracts/src/timeline-acknowledgement.ts';
-import {FORMAT5_TIMELINE_FORMAT} from '../../contracts/src/timeline-replacement.ts';
+import {isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
 
@@ -159,7 +159,7 @@ export function createProjectBackgroundState(input: unknown): ProjectBackgroundS
     if (ref.kind === 'job' || ref.kind === 'export') {
       // Historical limit refusals are terminal for recovery and leases. Their
       // queued/running bytes and original request receipt remain untouched.
-      if(ref.kind==='export'&&row.mode==='timeline'&&['queued','running'].includes(state)&&timelineRecordFormatOf(db)===FORMAT5_TIMELINE_FORMAT){
+      if(ref.kind==='export'&&row.mode==='timeline'&&['queued','running'].includes(state)&&isSequenceTimelineFormat(timelineRecordFormatOf(db))){
         const raw=db.prepare("SELECT data FROM exports WHERE id=? AND projectId=? AND typeof(data)='text' AND length(CAST(data AS BLOB)) BETWEEN 1 AND ?")
           .get(ref.taskId,store.projectId,TIMELINE_RENDER_RESPONSE_BYTES);
         if(typeof raw?.data==='string'){

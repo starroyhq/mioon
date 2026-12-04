@@ -1,7 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {isTimelineRenderRecord} from '../../contracts/src/timeline-acknowledgement.ts';
 import {timelineRenderDeliveryFields} from '../../contracts/src/timeline-delivery.ts';
-import {FORMAT5_TIMELINE_FORMAT} from '../../contracts/src/timeline-replacement.ts';
+import {FORMAT5_TIMELINE_FORMAT, isSequenceTimelineFormat} from '../../contracts/src/timeline-replacement.ts';
 import {format5RenderRecordLimit, timelineLimitError, type TimelineLimitIssue} from './timeline-format5-render-limits.ts';
 import {timelineRecordFormatOf} from './timeline-record-format.ts';
 
@@ -18,7 +18,8 @@ export function retainedFormat5RenderLimit(db: Pick<DatabaseSync, 'prepare'>, va
       (identity.id !== undefined && value.id !== identity.id) ||
       (identity.projectId !== undefined && value.projectId !== identity.projectId) ||
       (identity.requestId !== undefined && value.requestId !== identity.requestId)) return null;
-  if (timelineRecordFormatOf(db) !== FORMAT5_TIMELINE_FORMAT) return null;
+  // A format-6 upgrade keeps the original format-5 export receipts in history.
+  if (!isSequenceTimelineFormat(timelineRecordFormatOf(db))) return null;
   const issue = format5RenderRecordLimit(value);
   if (!issue) return null;
   let input: unknown;

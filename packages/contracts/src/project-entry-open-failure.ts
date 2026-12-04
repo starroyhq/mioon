@@ -8,7 +8,7 @@ export const projectEntryOpenFailureSchema = z.discriminatedUnion('code', [
   z.object({code: z.literal('PROJECT_MISSING')}).strict(),
   z.object({code: z.literal('PROJECT_LOCKED')}).strict(),
   z.object({code: z.literal('PROJECT_ACCESS_DENIED')}).strict(),
-  z.object({code: z.literal('PROJECT_INVALID'), reason: z.enum(PROJECT_INVALID_REASONS)}).strict(),
+  z.object({code: z.literal('PROJECT_INVALID'), reason: z.enum(PROJECT_INVALID_REASONS), copySourceChanged: z.literal(true).optional()}).strict(),
   z.object({code: z.literal('PROJECT_HISTORY_DIVERGED')}).strict(),
   z.object({
     code: z.literal('PROJECT_FORMAT_NEWER'), database: z.enum(['project', 'history', 'cache']),
@@ -31,6 +31,8 @@ export function projectEntryOpenFailure(error: unknown, projectId?: string): Pro
     code, database: details.database, formatVersion: details.formatVersion, supportedFormatVersion: details.supportedFormatVersion,
   } : code === 'PROJECT_INVALID' ? {
     code, reason: error.code === 'PROJECT_UNAVAILABLE' ? details.invalidReason : details.reason,
+    ...(error.code === 'PROJECT_INVALID' && error.status === 422 && details.reason === 'unusable'
+      && details.copySourceChanged === true ? {copySourceChanged: true} : {}),
   } : {code});
   return parsed.success ? parsed.data : undefined;
 }

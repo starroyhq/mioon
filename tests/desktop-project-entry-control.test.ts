@@ -208,6 +208,17 @@ test('format projection keeps only verified complete database/version facts and 
  const projectId=randomUUID();assert.deepEqual(safeProjectEntryControlError({code:'PROJECT_FILE_MOVED',status:409,details:{projectId}}),{code:'PROJECT_FILE_MOVED',status:409,details:{projectId}});
 });
 
+test('closed copy source refusal carries only the typed change flag across both native hops',()=>{
+ const details={database:'project',reason:'unusable',sourceStateChanges:{mtimeNs:{before:'1796324174000000000',after:'1796324182000000000'}}};
+ const result=safeProjectEntryControlError({code:'PROJECT_INVALID',status:422,details});
+ assert.deepEqual(result,{code:'PROJECT_INVALID',status:422,details:{database:'project',reason:'unusable',copySourceChanged:true}});
+ assert.deepEqual(safeProjectEntryControlError(result),result);
+ assert.deepEqual(safeProjectEntryControlError({code:'PROJECT_INVALID',status:422,details:{...details,reason:'read-only'}}).details,
+  {database:'project',reason:'read-only'});
+ assert.deepEqual(safeProjectEntryControlError({code:'PROJECT_INVALID',status:422,details:{...details,sourceStateChanges:{}}}).details,
+  {database:'project',reason:'unusable'});
+});
+
 test('native source observation guards private application files and relink preserves only strict cause codes',async t=>{
  const f=await fixture(t,control=>({...control,nativeRelink:{async candidate(){throw Object.assign(new Error('private source path must never escape'),{code:'REVISION_CONFLICT',status:409});},async preview(){assert.fail();},async apply(){assert.fail();},async discard(){}}}));
  await assert.rejects(f.client.api.observeSource({projectFile:path.join(f.root,'app','app-library.db')}),{code:'PROJECT_LOCATION_INVALID'});

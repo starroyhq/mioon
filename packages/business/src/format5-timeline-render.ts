@@ -7,6 +7,7 @@
  * ticket rules before any media metadata is frozen.
  */
 import {createHash} from 'node:crypto';
+import {assertTimelineSpeedRenderable} from '../../contracts/src/timeline-speed-render.ts';
 import {AppError} from '../../contracts/src/app-error.ts';
 import type {Format5Cue, Format5Timeline} from '../../contracts/src/project-format5.ts';
 import {getFormat5TimelineIssue} from '../../contracts/src/project-format5.ts';
@@ -14,6 +15,7 @@ import type {TimelineRecord, TimelineClipRecord, TimelineSubtitleCueRecord} from
 import {freezeTimelineSnapshot} from './timeline-inputs.ts';
 import type {ManagedAssetRecord} from './timeline-inputs.ts';
 import {readFormat5TimelineRecord} from './project-file/format5-timeline.ts';
+import {timelineStorageFormat} from './project-file/timeline-storage.ts';
 import {readBoundedProjectAsset} from './asset-reference-record.ts';
 import {mediaReferenceSchema} from '../../contracts/src/media-reference.ts';
 import {format5ExportBlockersFromTimeline, type Format5ExportRange} from './format5-timeline-export.ts';
@@ -46,7 +48,7 @@ export interface Format5RenderProjection {
   readonly rangeTailId?: string;
 }
 function stripClip(clip: Format5Timeline['clips'][number]): TimelineClipRecord {
-  const {sourceState: _state, sequenceSource: _sequence, anchor: _anchor, ...legacy} = clip as TimelineClipRecord & Row;
+  const {sourceState: _state, sequenceSource: _sequence, anchor: _anchor, timing: _timing, sourceSpanFrames: _span, ...legacy} = clip as TimelineClipRecord & Row;
   return legacy as TimelineClipRecord;
 }
 function stripCue(cue: Format5Cue): TimelineSubtitleCueRecord {
@@ -126,6 +128,7 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
     throw new AppError('REVISION_CONFLICT', '时间线已有新版本，请重新读取后再修改', 409,
       {expectedRevision: options.expectedRevision, currentRevision: timeline.revision});
   }
+  assertTimelineSpeedRenderable(timeline);
   const {legacy, rangeTailId} = format5RenderShape(timeline, range);
   if (options?.assertRenderLimits) assertShapeLimits(legacy, options.proof);
   const assets = new Map<string, ManagedAssetRecord>();
@@ -152,8 +155,9 @@ export function readFormat5RenderProjection(store: ProjectStore, range: Format5E
 export function readFormat5AudioProjection(store: ProjectStore): {legacy: TimelineRecord; assets: ReadonlyMap<string, ManagedAssetRecord>} | null {
   const timeline = readFormat5TimelineRecord(store.db, 'project');
   if (!timeline) return null;
-  const issue = getFormat5TimelineIssue(timeline, {projectId: store.projectId});
+  const issue = getFormat5TimelineIssue(timeline, {projectId: store.projectId, formatVersion: timelineStorageFormat(store.db, 'project')});
   if (issue) throw new AppError('TIMELINE_SOURCE_UNAVAILABLE', '时间线数据不可用。', 409, {clipIds: issue.ids ?? []});
+  assertTimelineSpeedRenderable(timeline);
   const {mainTrack: _mainTrack, clips, subtitles, ...header} = timeline as Format5Timeline & Row;
   const ready = clips.filter(clip => clip.sourceState !== 'placeholder' && clip.assetId !== null);
   const legacyClips = ready.map(stripClip);

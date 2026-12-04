@@ -17,6 +17,12 @@ export function safeProjectEntryControlError(error:unknown){
  const code=record(error)&&(error.code==='EACCES'||error.code==='EPERM')?'PROJECT_ACCESS_DENIED':known?String(error.code):'PROJECT_ENTRY_UNAVAILABLE';
  const details:Record<string,unknown>={};
  if(record(error)&&record(error.details))for(const key of ['projectId','requestId','operation','database','reason','invalidReason','formatVersion','supportedFormatVersion'])if(Object.hasOwn(error.details,key))details[key]=error.details[key];
+ // Carry the distinction through both native hops without exposing raw stat values.
+ if(code==='PROJECT_INVALID'&&record(error)&&error.status===422&&record(error.details)&&
+    details.reason==='unusable'&&(details.database==='project'||details.database==='history')&&
+    (error.details.copySourceChanged===true||record(error.details.sourceStateChanges)&&Object.keys(error.details.sourceStateChanges).length>0)){
+  details.copySourceChanged=true;
+ }
  // Project-addressed opens wrap the strict kernel failure. Only its verified
  // database and complete version pair may become public format details.
  const format=record(error)&&error.code==='PROJECT_UNAVAILABLE'&&details.reason==='PROJECT_FORMAT_NEWER'&&record(error.cause)&&error.cause.code==='PROJECT_FORMAT_NEWER'&&record(error.cause.details)?error.cause.details:code==='PROJECT_FORMAT_NEWER'?{...details}:undefined;

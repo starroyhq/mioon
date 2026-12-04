@@ -155,7 +155,7 @@ export const MACOS_MEDIA_TEST_FILES: readonly string[] = Object.freeze([
 ]);
 
 type MacOSFocusReason = 'volume-fixture' | 'darwin-gated' | 'desktop-main' | 'media-toolchain' |
-  'process-signals' | 'keychain' | 'fcp' | 'downgrade' | 'nightly-failure';
+  'process-signals' | 'keychain' | 'fcp' | 'downgrade' | 'project-storage' | 'nightly-failure';
 type MacOSFocusEntry = {
   readonly file: string;
   readonly step: 'ci-helpers' | 'fcp' | 'project-volumes' | 'project-downgrade' | 'supplement';
@@ -181,6 +181,7 @@ export const MACOS_FOCUS_TEST_FILES: readonly MacOSFocusEntry[] = Object.freeze(
   {file: 'referenced-asset-unpublished.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'job-output-artifacts.test.ts', step: 'project-volumes', reason: 'volume-fixture'},
   {file: 'project-release-downgrade.test.ts', step: 'project-downgrade', reason: 'downgrade'},
+  {file: 'format6-sequence-speed.test.ts', step: 'supplement', reason: 'project-storage'},
   {file: 'source-range-transports.test.ts', step: 'supplement', reason: 'nightly-failure', nightlyRun: 46324588531},
   {file: 'comfy-module-business.test.ts', step: 'supplement', reason: 'nightly-failure', nightlyRun: 46852299612},
   {file: 'mio-run-usage.test.ts', step: 'supplement', reason: 'process-signals', nightlyRun: 45736348035},

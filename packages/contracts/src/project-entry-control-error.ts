@@ -19,6 +19,7 @@ export const projectEntryControlErrorSchema = z.object({
     database: z.enum(['project', 'history', 'cache']).optional(),
     reason: z.string().max(100).optional(),
     invalidReason: z.string().max(100).optional(),
+    copySourceChanged: z.literal(true).optional(),
     formatVersion: z.number().int().positive().optional(),
     supportedFormatVersion: z.number().int().positive().optional(),
     formatUpgrade: projectFormatUpgradePreviewSchema.optional(),

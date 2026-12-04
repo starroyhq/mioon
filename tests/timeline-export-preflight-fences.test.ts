@@ -14,6 +14,7 @@ import {readProjectContentStamp} from '../packages/business/src/project-file/con
 import {applyFormat5ConversionInside} from '../packages/business/src/project-file/format5-conversion-store.ts';
 import {readFormat5TimelineRecord} from '../packages/business/src/project-file/format5-timeline.ts';
 import {prepareTrustedFormat5Conversion} from '../packages/business/src/project-file/format5-upgrade.ts';
+import {upgradeProject5To6Inside} from '../packages/business/src/project-file/schema/format6-upgrade.ts';
 import {FORMAT4_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createProjectStore, registerProjectTransactionFence} from '../packages/business/src/project-file/store.ts';
 import {createProjectServiceApplication} from '../packages/business/src/project-service-application.ts';
@@ -27,7 +28,7 @@ import {TIMELINE_MIX_LOUDNESS_PROFILE} from '../packages/contracts/src/timeline-
 import {png} from './helpers/timeline-image-fixtures.ts';
 import {DEFAULT_TIMELINE_OUTPUT_PRESET} from '../packages/contracts/src/timeline-output-geometry.ts';
 
-async function fixture(t: test.TestContext, assetCount = 1, audible = false) {
+async function fixture(t: test.TestContext, assetCount = 1, audible = false, format6 = false) {
   const root = await mkdtemp(path.join(await realpath(tmpdir()), 'mioon-preflight-fences-'));
   let close: (() => Promise<void>) | undefined;
   t.after(async () => {
@@ -41,7 +42,10 @@ async function fixture(t: test.TestContext, assetCount = 1, audible = false) {
   close = async () => store.close();
   ensureProjectRow(store, {name: 'Cold preflight', timelinePresetId: DEFAULT_TIMELINE_OUTPUT_PRESET});
   const conversion = prepareTrustedFormat5Conversion(store);
-  store.tx(() => applyFormat5ConversionInside(store, conversion));
+  store.tx(() => {
+    applyFormat5ConversionInside(store, conversion);
+    if (format6) upgradeProject5To6Inside(store.db, 'project');
+  });
   const project = store.get('projects', projectId) as Record<string, unknown>;
   const library = openAppLibrary({dataDir: path.join(root, 'app')});
   const application = createProjectServiceApplication(library, undefined, {});
@@ -101,6 +105,21 @@ test('a sampled video only consumes its own bytes once in the cold preflight bud
   assert.equal(first.snapshotHash, repeated.snapshotHash);
   assert.deepEqual(first.checks, {totalAssets: 1, checkedAssets: 1, bytesHashed: f.sizeBytes, fullDecode: false});
   assert.deepEqual(first.checks, repeated.checks);
+});
+
+test('a format-6 range preflight binds the same snapshot as submission after a delivery rename', async t => {
+  const {store, services, timeline} = await fixture(t, 1, false, true);
+  const input = {projectId: store.projectId, expectedRevision: timeline.revision, exportRange: {startFrame: 2, endFrame: 10}};
+  const report = exportPreflightResponseSchema.parse(await services.call('timeline.export.preflight',
+    {...input, deliveryName: 'Checked'}));
+  assert.equal(report.status, 'ready', JSON.stringify(report));
+  assert.ok(report.snapshotHash);
+  const submit = {...input, requestId: randomUUID(), purpose: 'export', deliveryName: 'Renamed'};
+  await assert.rejects(() => services.call('timeline.render', {...submit, preflightSnapshotHash: '0'.repeat(64)}),
+    {code: 'PREFLIGHT_STALE', status: 409, details: {operation: 'timeline.render', projectId: store.projectId,
+      requestId: submit.requestId, mutationOutcome: 'not_applied'}});
+  const accepted = await services.call('timeline.render', {...submit, preflightSnapshotHash: report.snapshotHash}) as {status: string};
+  assert.equal(accepted.status, 'queued');
 });
 
 test('preflight reports preparation while a referenced asset is undergoing full hash preparation', async t => {

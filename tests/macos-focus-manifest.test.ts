@@ -22,12 +22,13 @@ const selected = groups.flatMap(group => group.files);
 const volumeFixture = /['"][^'"]*\/project-volume-fixture\.[mt]s['"]/u;
 const darwinGate = /(?:process\.platform|(?:os\.)?platform\(\))[^\n]*['"]darwin['"]|['"]darwin['"][^\n]*(?:process\.platform|(?:os\.)?platform\(\))/u;
 
-// Linux has no samples for these files or for setup. Use the prior macOS
-// FCP/downgrade timing and a bounded estimate for the short platform cases.
-const macOSOnlySeconds = new Map([
+// Linux has no samples for these files or for setup. Use prior macOS timing
+// or a conservative estimate until the next timing refresh includes the file.
+const macOSEstimatedSeconds = new Map([
   ['fcp-export.test.ts', 131],
   ['project-release-downgrade.test.ts', 113],
   ['project-volume-fixture.test.ts', 10],
+  ['format6-sequence-speed.test.ts', 10], // 2.8s for the synthetic SQLite suite on macOS
   ['desktop-cli-install.test.ts', 20],
   ['desktop-cli-launcher.test.ts', 20],
   ['desktop-external-agents-host.test.ts', 5],
@@ -76,8 +77,8 @@ test('the macOS focus catalog fits the full job budget', async t => {
   let estimated = setupSeconds;
   for (const group of groups) {
     const durations = group.files.map(file => {
-      const native = macOSOnlySeconds.get(file);
-      if (native !== undefined) return native;
+      const estimate = macOSEstimatedSeconds.get(file);
+      if (estimate !== undefined) return estimate;
       const linux = timings.get('tests/' + file);
       assert.ok(linux !== undefined, `Missing timing for ${file}; record a macOS estimate if it has no Linux sample`);
       return linux * 1.5;

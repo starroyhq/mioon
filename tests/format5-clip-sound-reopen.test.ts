@@ -13,6 +13,8 @@ import {createProjectServiceApplication} from '../packages/business/src/project-
 import type {ServiceApplicationPorts} from '../packages/business/src/services.ts';
 import {onMediaProcess} from '../packages/business/src/media-processes.ts';
 import {createProjectStore, openProjectStore} from '../packages/business/src/project-file/store.ts';
+import {upgradeProjectSequenceFormat} from '../packages/business/src/project-file/format5-upgrade.ts';
+import {FORMAT5_PROJECT_SCHEMA_VERSION, FORMAT6_PROJECT_SCHEMA_VERSION} from '../packages/business/src/project-file/schema/databases.ts';
 import {createTimelineServices} from '../packages/business/src/timeline.ts';
 import {timelineSnapshotHash} from '../packages/business/src/timeline-preflight.ts';
 import {validateProjectRetainedRows} from '../packages/business/src/project-retained-validation.ts';
@@ -215,7 +217,9 @@ test('a format-5 project with muted/sound-only clips, its video export and clip-
   assert.doesNotThrow(() => validateProjectRetainedRows(reopened));
 });
 
-test('a retained render over the legacy duration limit is inert, while the same row with foreign evidence is rejected', async t => {
+for (const upgrade of [false, true]) test(
+  `a retained render over the legacy duration limit is inert ${upgrade ? 'after upgrading to format 6' : 'in format 5'}`,
+  async t => {
   const root=temporary();
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const location={localDir:path.join(root,'records'),cacheDir:path.join(root,'cache'),tempDir:path.join(root,'tmp')};
@@ -249,7 +253,12 @@ test('a retained render over the legacy duration limit is inert, while the same 
   audio.assetId=ownedId;
   const frozen=store.tx(write);
   store.close();
-  const reopened=openProjectStore({projectFile,locate:()=>location});
+  const locate=()=>location;
+  const reopened=upgrade
+    ? upgradeProjectSequenceFormat(FORMAT6_PROJECT_SCHEMA_VERSION,{projectFile,locate,approveUpgrade:()=>true}).store
+    : openProjectStore({projectFile,locate});
+  const expectedFormat = upgrade ? FORMAT6_PROJECT_SCHEMA_VERSION : FORMAT5_PROJECT_SCHEMA_VERSION;
+  assert.equal(Number(reopened.db.prepare('PRAGMA project.user_version').get()?.user_version), expectedFormat);
   const {runtime}=await composeExisting(t,reopened,root);
   assert.equal(runtime.backgroundTasks.snapshot().some(task=>task.kind==='export'&&task.taskId===original.id),false);
   const worker=runtime.startWorker();
