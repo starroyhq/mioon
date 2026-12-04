@@ -29,6 +29,9 @@ const macOSEstimatedSeconds = new Map([
   ['project-release-downgrade.test.ts', 113],
   ['project-volume-fixture.test.ts', 10],
   ['format6-sequence-speed.test.ts', 10], // 2.8s for the synthetic SQLite suite on macOS
+  ['project-reader-requirements.test.ts', 5],
+  ['project-reader-requirements-copies.test.ts', 8],
+  ['project-reader-requirements-transports.test.ts', 10],
   ['desktop-cli-install.test.ts', 20],
   ['desktop-cli-launcher.test.ts', 20],
   ['desktop-external-agents-host.test.ts', 5],
