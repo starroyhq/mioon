@@ -164,12 +164,16 @@ export function mockProjectMountRead(t: Pick<TestContext, 'mock' | 'after'>,
  read: (timeout: number, signal?: AbortSignal) => string | Promise<string>, {hideStartupType = false, hideStartupDevice = false} = {}) {
  const original = childProcess.execFile;
  let calls = 0;
- const query = async (file: string, _args: string[], {timeout, signal}: {timeout: number; signal?: AbortSignal}) => {
+ const query = (file: string, _args: string[], {timeout}: {timeout: number}) => {
   assert.equal(file, '/sbin/mount', 'unexpected execFile in the mount fixture');
   calls++;
-  return {stdout: await read(timeout, signal), stderr: ''};
+  const cancellation = new AbortController();
+  const child = new childProcess.ChildProcess();
+  child.kill = () => {cancellation.abort(); return true;};
+  const result = (async () => ({stdout: await read(timeout, cancellation.signal), stderr: ''}))();
+  return Object.assign(result.finally(() => child.emit('close')), {child});
  };
- // Match execFile's promisified shape with separate stdout and stderr fields.
+ // Match execFile's promisified result and let the caller cancel the child.
  Object.defineProperty(query, promisify.custom, {value: query, configurable: true});
  Object.defineProperty(childProcess, 'execFile', {value: query});
  const statfs = fsPromises.statfs;

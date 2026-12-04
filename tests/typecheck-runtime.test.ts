@@ -12,17 +12,18 @@ import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {toolingEnvironment, verifySourceLanguages} from '../scripts/lib/local-tooling.ts';
 const root=fileURLToPath(new URL('../',import.meta.url));
 const env=toolingEnvironment(testEnv());
+const typecheckBudgetMs = 360_000;
 function command(args: readonly string[],timeout: number|undefined=30000){
  const result=spawnSync(process.execPath,args,{cwd:root,env,encoding:'utf8',timeout,maxBuffer:2*1024*1024,windowsHide:true});
  assert.equal(result.error,undefined,result.error?.message);assert.equal(result.signal,null,result.stderr);assert.equal(result.status,0,result.stderr);return result.stdout;
 }
-test('repository source policy and genuine compiler check all current included runtime sources', {timeout:270000}, async()=>{
+test('repository source policy and genuine compiler check all current included runtime sources', {timeout: typecheckBudgetMs + 30_000}, async t=>{
  await verifySourceLanguages(root);
- // Three fixed projects (foundation, browser, tests) compile serially through the
- // exact local compiler; the child budget must cover all three real compiles.
- // CI runs this file alone, yet runner speed differs up to twice: the compiles
- // took 77 s (timing median) to 118 s on green runs and passed 120 s once.
- command(['scripts/tooling.ts','typecheck'],240000);
+ // The CLI compiles four fixed projects in sequence. Six recent Linux files
+ // finished in 174–223 s, and another serial run hit the previous 240 s limit.
+ const started = performance.now();
+ try {command(['scripts/tooling.ts','typecheck'], typecheckBudgetMs);}
+ finally {t.diagnostic(`Typecheck command elapsed ${Math.round(performance.now() - started)} ms`);}
 });
 test('real CLI resolves the pnpm workspace TS implementation and retains version and schema output', async()=>{
  const resolved=fileURLToPath(import.meta.resolve('@mioon/contracts'));
