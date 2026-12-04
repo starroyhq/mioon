@@ -106,14 +106,19 @@ test('a definite refusal returns to check with navigation reopened', () => {
 });
 
 test('settled uncertainty displays recovery in the current step without encoding progress', () => {
- const recovery={type:'button',props:{'data-testid':'recover-original'}};
- const h=harness({phase:'ready',pendingExport:true,pendingRecovery:recovery});
+ const recovery={type:'details',props:{'data-testid':'original-details'}};
+ const actions=['recheck-original','recover-original'].map(testId=>({type:'button',props:{'data-testid':testId}}));
+ const h=harness({phase:'ready',pendingExport:true,pendingRecovery:recovery,pendingRecoveryActions:actions});
  for (const exportBusy of [false,true]) {
   const tree=h.render({exportBusy});
   assert.equal(find(tree,'export-workflow').props['data-step'],4);
   const result=find(tree,'export-workflow-result');
   assert.equal(nodes(result).find(node=>node.type==='h2')?.props.children,'导出结果待确认');
-  assert.ok(find(result,'recover-original'));
+  assert.ok(find(result,'original-details'));
+  const actionRow=find(result,'export-workflow-recovery-actions');
+  assert.deepEqual(nodes(actionRow).filter(node=>['button','Button'].includes(String(node.type))).map(node=>node.props['data-testid']),
+   ['export-workflow-tasks','recheck-original','recover-original']);
+  assert.equal(find(actionRow,'export-workflow-tasks').props.variant,'secondary');
   assert.equal(find(result,'export-workflow-activity'),undefined);
   assert.equal(previewAwaitingRecovery(tree),true);
  }
