@@ -21,11 +21,9 @@ const markedForScan = `(${FCPXML_EXPORT_TASK_SQL}) OR CASE WHEN ${boundedJson} T
 ) ELSE 0 END`;
 
 /** Check the original JSON before SQLite's first-key and JS's last-key
- * lookups can disagree. Pending cleanup or ambiguous evidence may never
- * make an FCP export disappear from a pending or dependency scan. */
+ * lookups can disagree. Only a validated record can settle the scan. */
 export const FCPXML_EXPORT_SCAN_STATE_SQL = `CASE WHEN ${markedForScan} THEN CASE WHEN ${boundedJson} THEN CASE WHEN
-  json_type(data,'$.cleanupPending') IS NULL
-  AND NOT EXISTS (SELECT 1 FROM json_tree(data) GROUP BY parent,key HAVING count(*)>1)
+  NOT EXISTS (SELECT 1 FROM json_tree(data) GROUP BY parent,key HAVING count(*)>1)
   THEN mioon_fcp_export_scan_state(id,projectId,data) ELSE 'unverified' END ELSE 'unverified' END END`;
 
 /** Recognize either discriminator so a damaged record cannot fall through to
@@ -71,8 +69,12 @@ export function installFcpExportScanCheck(db: DatabaseSync): void {
   db.function('mioon_fcp_export_scan_state', {deterministic: true, directOnly: true}, (id, projectId, raw) => {
     if (!isProjectId(id) || !isProjectId(projectId) || typeof raw !== 'string') return 'unverified';
     try {
-      const task = readFcpExportTaskRecord(JSON.parse(raw), {id, projectId});
-      if (!task || task.cleanupPending) return 'unverified';
+      const value: unknown = JSON.parse(raw);
+      if (!object(value) || Object.hasOwn(value, 'cleanupPending') && value.cleanupPending !== true) return 'unverified';
+      const task = readFcpExportTaskRecord(value, {id, projectId});
+      if (!task) return 'unverified';
+      // A failed export's remaining cleanup only touches the destination volume.
+      if (task.cleanupPending && task.status !== 'failed') return 'unverified';
       return task.status === 'running' ? 'running' : 'settled';
     } catch (error) {
       if (!isInvalidFcpExportRecord(error)) throw error;

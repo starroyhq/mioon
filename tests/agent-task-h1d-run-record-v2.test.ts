@@ -185,7 +185,8 @@ test('Mio projects an owned Final Cut Pro export from its saved origin and treat
     ['FCP discriminators after other discriminators', true,
       data => `{"mode":"timeline","kind":"timeline","status":"succeeded",${data.slice(1)}`],
     ['done awaiting cleanup', true, data => `{"cleanupPending":true,${data.slice(1)}`],
-    ['failed awaiting cleanup', true, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: true})],
+    ['failed awaiting cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: true})],
+    ['failed with a numeric cleanup flag', true, (_data, id) => JSON.stringify({...cleanFailed, id, cleanupPending: 1})],
     ['failed without cleanup', false, (_data, id) => JSON.stringify({...cleanFailed, id})],
     ['cancelled without cleanup', false, (_data, id) => JSON.stringify({...cleanCancelled, id})],
   ];

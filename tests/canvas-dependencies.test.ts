@@ -172,7 +172,6 @@ test('canvas dependencies recognize related active exports and refuse unverified
     [related.id, 'EXPORT_ACTIVE'], [mismatchedMarker.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
     [mismatchedOwner.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
     ...badFcpIds.map(id => [id, 'CANVAS_DEPENDENCY_UNVERIFIED'] as const),
-    [failedCleanup.id, 'CANVAS_DEPENDENCY_UNVERIFIED'],
     [missingResult.id, 'CANVAS_DEPENDENCY_UNVERIFIED'], ['exports', 'CANVAS_DEPENDENCY_UNVERIFIED'],
     [corrupt, 'CANVAS_DEPENDENCY_UNVERIFIED'],
   ]));
