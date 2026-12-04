@@ -1,14 +1,14 @@
 import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash, randomUUID} from 'node:crypto';
-import {spawnSync} from 'node:child_process';
+import {execFileSync, spawnSync} from 'node:child_process';
 import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {startServer, type ServerOptions} from './helpers/test-server.ts';
 import {testEnv} from './helpers/test-env.ts';
 import {format5RenderLimitRoundTrip, hostRecordRoundTrip, rangeRecordRoundTrip} from './helpers/release-downgrade-host.ts';
-import {prepareDowngradeRelease} from './helpers/release-downgrade-fixture.ts';
+import {prepareDowngradeRelease, previousStableReleaseTag} from './helpers/release-downgrade-fixture.ts';
 import {failProjectMountRead, projectWriteVolumeFixture} from './helpers/project-volume-fixture.ts';
 import {nativeAppleDoubleFixture, rewriteAppleDoubleFixture} from './helpers/apple-double-fixture.ts';
 import {projectOutputCompanionSchema} from '../packages/contracts/src/project-output-publication.ts';
@@ -772,6 +772,32 @@ async function registerResult(store: ReturnType<typeof openProjectStore>, publis
 }
 
 const volumes: readonly Volume[] = process.platform === 'darwin' ? ['APFS', 'unidentified APFS', 'exFAT', 'FAT32'] : ['Linux'];
+test('downgrade selects the stable tag reachable through a merge parent and skips the checkout tag', t => {
+  const folder = mkdtempSync(path.join(realpathSync(tmpdir()), 'mioon-downgrade-git-'));
+  t.after(() => rmSync(folder, {recursive: true, force: true}));
+  const git = (...args: string[]) => execFileSync('git', ['-C', folder,
+    '-c', 'user.name=Release fixture', '-c', 'user.email=fixture@example.invalid',
+    '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args], {env: testEnv()});
+  const commit = (subject: string) => git('commit', '--quiet', '--allow-empty', '-m', subject);
+
+  git('init', '--quiet', '--initial-branch=main');
+  commit('Earlier stable release');
+  git('tag', 'v0.9.0');
+  git('branch', 'feature');
+  commit('Latest stable release');
+  git('tag', 'v0.10.0');
+  commit('Prerelease');
+  git('tag', 'v0.11.0-rc.1');
+
+  git('switch', '--quiet', 'feature');
+  commit('Feature change');
+  git('merge', '--quiet', '--no-ff', '-m', 'Sync main', 'main');
+  assert.equal(previousStableReleaseTag(folder), 'v0.10.0');
+
+  git('tag', 'v0.11.0');
+  assert.equal(previousStableReleaseTag(folder), 'v0.10.0');
+});
+
 test('persisted projects and publications survive a round trip through the last stable release', {
   timeout: 8 * 60_000, skip: process.platform === 'win32' ? 'Uses APFS and FAT disk images or a Linux host' : false,
 }, async t => {

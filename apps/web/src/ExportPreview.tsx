@@ -18,7 +18,19 @@ export default function ExportPreview({ result, visible, canSelect, canGenerate,
   onRegisterMediaPause: (pause: () => void) => () => void;
 }) {
   const { t } = useI18n(), step=useExportWorkflowStep(), formal=useExportWorkflowMedia();
-  const formalRecord=formal.record, failedExport=step===4&&['failed','cancelled'].includes(String(formalRecord?.status));
+  const formalRecord = formal.record;
+  const awaitingRecovery = step === 4 && formal.awaitingRecovery;
+  const hasResult = step === 4 && formalRecord !== null;
+  const failedExport = hasResult && ['failed','cancelled'].includes(formalRecord.status);
+  const previewTitle = t(awaitingRecovery ? 'redesign.export.unknown'
+    : step === 5 ? 'redesign.export.finishedPreview'
+    : failedExport ? 'redesign.export.failedPreview'
+    : hasResult ? 'redesign.export.encodingPreview'
+    : 'redesign.export.samplePreview');
+  const placeholderKey = failedExport ? 'redesign.export.failedPreviewHelp'
+    : hasResult ? 'redesign.export.encodingPreviewHelp'
+    : step === 5 ? 'redesign.export.finishedPreviewUnavailable'
+    : 'export.sample.emptyPlayer';
   if(step>=4)result=step===5&&formal.enabled&&formalRecord?{phase:'succeeded',record:null,stale:false,url:mediaUrl(formal.projectId,formalRecord.assetId)||null}:{phase:'idle',record:null,stale:false,url:null};
   const gate = useProjectMediaReadGate();
   const readIdentity = {id: step >= 4 ? formalRecord?.assetId : result.record?.assetId, projectId: formal.projectId};
@@ -67,15 +79,15 @@ export default function ExportPreview({ result, visible, canSelect, canGenerate,
   const currentMedia=()=>{const element=video.current,binding=live.current;return (!gate||gate.canRead(readIdentity))&&element&&binding.visible&&!binding.closed&&binding.url&&element.getAttribute('src')===binding.url&&document.visibilityState!=='hidden'?element:null;};
   const time=(seconds:number)=>`${Math.floor(seconds/60).toString().padStart(2,'0')}:${Math.floor(seconds%60).toString().padStart(2,'0')}`;
   function togglePlayback(){const element=currentMedia();if(!element)return;if(element.paused){void element.play().catch(()=>{if(currentMedia()===element)setMediaError(true);});}else element.pause();}
-  return <section className="export-preview" data-testid="export-preview" aria-label={t(step===5?'redesign.export.finishedPreview':step===4?(failedExport?'redesign.export.failedPreview':'redesign.export.encodingPreview'):'redesign.export.samplePreview')}>
-    <h3>{t(step===5?'redesign.export.finishedPreview':step===4?(failedExport?'redesign.export.failedPreview':'redesign.export.encodingPreview'):'redesign.export.samplePreview')}</h3>
+  return <section className="export-preview" data-testid="export-preview" aria-label={previewTitle}>
+    <h3>{previewTitle}</h3>
     <div className="export-preview-stage">
-      {blocked && gate ? <div className="pf-media-blocked" data-testid="export-media-blocked"><MediaStatusBadge status={gate.statusFor(readIdentity)} /><MediaStatusNote status={gate.statusFor(readIdentity)} /></div> : result.phase !== 'idle' && result.url && visible && !closed ? <video ref={video} key={result.url} src={result.url} preload="metadata" playsInline onPlay={guardPlayback} onPlaying={guardPlayback} onPause={event=>{if(event.currentTarget===video.current)setPlaying(false);}} onLoadedMetadata={event=>{if(currentMedia()===event.currentTarget)setDuration(Number.isFinite(event.currentTarget.duration)?event.currentTarget.duration:0);}} onTimeUpdate={event=>{if(currentMedia()===event.currentTarget)setPlayhead(event.currentTarget.currentTime);}} onError={event=>{if(event.currentTarget===video.current&&live.current.url===event.currentTarget.getAttribute('src'))setMediaError(true);}} data-testid="export-preview-player" /> : <div className="export-preview-placeholder">
-        <p>{t(step===4?(failedExport?'redesign.export.failedPreviewHelp':'redesign.export.encodingPreviewHelp'):step===5?'redesign.export.finishedPreviewUnavailable':'export.sample.emptyPlayer')}</p>
+      {awaitingRecovery ? null : blocked && gate ? <div className="pf-media-blocked" data-testid="export-media-blocked"><MediaStatusBadge status={gate.statusFor(readIdentity)} /><MediaStatusNote status={gate.statusFor(readIdentity)} /></div> : result.phase !== 'idle' && result.url && visible && !closed ? <video ref={video} key={result.url} src={result.url} preload="metadata" playsInline onPlay={guardPlayback} onPlaying={guardPlayback} onPause={event=>{if(event.currentTarget===video.current)setPlaying(false);}} onLoadedMetadata={event=>{if(currentMedia()===event.currentTarget)setDuration(Number.isFinite(event.currentTarget.duration)?event.currentTarget.duration:0);}} onTimeUpdate={event=>{if(currentMedia()===event.currentTarget)setPlayhead(event.currentTarget.currentTime);}} onError={event=>{if(event.currentTarget===video.current&&live.current.url===event.currentTarget.getAttribute('src'))setMediaError(true);}} data-testid="export-preview-player" /> : <div className="export-preview-placeholder">
+        <p>{t(placeholderKey)}</p>
         {step<=3 && (closed && result.url ? <Button className="button primary" onClick={() => { if (actionCurrent()) setClosed(false); }}>{t('export.sample.reopen')}</Button> : <Button className="button primary" disabled={!canRequest || !visible} onClick={generateSample} data-testid="export-preview-empty-generate">{preparing && <span className="spinner" aria-hidden="true" />}{t(preparing?'redesign.export.samplePreparing':running?'redesign.export.sampleRendering':'redesign.export.generateSample')}</Button>)}
       </div>}
     </div>
-    <div className="export-player-controls"><Button variant="ghost" className="icon-button" disabled={!controlsEnabled} onClick={togglePlayback} aria-label={t(playing?'redesign.export.pause':'redesign.export.play')} data-testid="export-preview-play"><Icon name={playing?'pause':'play'} size={14}/></Button><output>{time(playhead)}</output><input type="range" aria-label={t('redesign.export.seek')} min="0" max={duration||0} step="0.1" value={Math.min(playhead,duration)} disabled={!controlsEnabled||!duration} onChange={event=>{const element=currentMedia();if(element)element.currentTime=Math.max(0,Math.min(duration,Number(event.currentTarget.value)));}}/><output>{time(duration)}</output></div>
+    {!awaitingRecovery && <div className="export-player-controls"><Button variant="ghost" className="icon-button" disabled={!controlsEnabled} onClick={togglePlayback} aria-label={t(playing?'redesign.export.pause':'redesign.export.play')} data-testid="export-preview-play"><Icon name={playing?'pause':'play'} size={14}/></Button><output>{time(playhead)}</output><input type="range" aria-label={t('redesign.export.seek')} min="0" max={duration||0} step="0.1" value={Math.min(playhead,duration)} disabled={!controlsEnabled||!duration} onChange={event=>{const element=currentMedia();if(element)element.currentTime=Math.max(0,Math.min(duration,Number(event.currentTarget.value)));}}/><output>{time(duration)}</output></div>}
     {step<=3 && <>
       <div className="export-sample-range" data-testid="export-preview-range-controls">
         <span>{t('redesign.export.sampleRange')}</span>

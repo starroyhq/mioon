@@ -4570,7 +4570,8 @@ export default function App({ nativeWindow = null, nativeProjectEntry = null }: 
           const code = outcome?.status === 'not_applied' ? outcome.code : state?.draftFailure?.code ?? state?.intentFailure?.code;
           presentedRefusal = selectedPreflight.controller.rejectSubmission(exportInput, {code});
         }
-        if (!presentedRefusal) notify(state?.intentErrorDisplay ?? state?.draftErrorDisplay ?? msg('recovery.notice.unconfirmed'), 'error');
+        // The formal export result pane already owns the pending status.
+        if (!presentedRefusal && (sample || !state?.pending)) notify(state?.intentErrorDisplay ?? state?.draftErrorDisplay ?? msg('recovery.notice.unconfirmed'), 'error');
       }
       if (result) { const matchingDelivery = !deliveryCapture || deliveryNameRef.current?.controller.acknowledge(deliveryCapture, result); if (purpose === 'preview') { updateView('activeMode', 'editing'); setPreviewKind('timeline'); } else if (!sample && matchingDelivery && deliveryPanelChoice === panelIntent.current && deliveryProjectId === currentProject.current && deliveryRangeVersion === exportCheckContext().rangeVersion) { setDeliveryAttempt({ projectId: deliveryProjectId as string, id: result.id as string }); setShowExports(false); return; } if (purpose !== 'preview' && !sample) notify(msg('shell.timelineExportStarted')); }
     } finally {
