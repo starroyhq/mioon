@@ -1,4 +1,4 @@
-import {closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readFileSync,readSync,rmSync,statfsSync} from 'node:fs';
+import {appendFileSync,closeSync,constants,fstatSync,fsyncSync,lstatSync,openSync,readFileSync,readSync,rmSync,statfsSync} from 'node:fs';
 import type {BigIntStats} from 'node:fs';
 import path from 'node:path';
 import {backup,DatabaseSync} from 'node:sqlite';
@@ -106,8 +106,21 @@ function assertSameCopySourceState(database: 'project' | 'history', before: BigI
   .map(field => [field, {before: String(before[field]), after: String(after[field])}]));
  throw projectFileError('PROJECT_INVALID', {database, reason: 'unusable', sourceStateChanges});
 }
+function traceCopySource(phase: string, file: string, info?: BigIntStats): void {
+ const trace = process.env.MIOON_FAT32_STAT_TRACE;
+ if (!trace || !file.includes('/mioon-fat32-copy-source-final/') || !file.endsWith('/projects/Source.mioon')) return;
+ if (!info && process.env.MIOON_FAT32_STAT_MODE !== 'detailed') return;
+ const actual = info ?? lstatSync(file,{bigint:true,throwIfNoEntry:false});
+ appendFileSync(trace, JSON.stringify({phase,pid:process.pid,epochMs:Date.now(),stat:actual ? {
+  birthtimeNs:String(actual.birthtimeNs),
+  ...Object.fromEntries(PROJECT_COPY_SOURCE_STATE_FIELDS.map(field=>[field,String(actual[field])]))
+ } : null})+'\n');
+}
+
 function assertCopySourceState(file: string, database: 'project' | 'history', before: BigIntStats): void {
- assertSameCopySourceState(database, before, lstatSync(file, {bigint: true}));
+ const after=lstatSync(file,{bigint:true});
+ traceCopySource('final',file,after);
+ assertSameCopySourceState(database,before,after);
 }
 
 function needsDarwinCopySourceSync(file: string): boolean {
@@ -128,6 +141,7 @@ function captureProjectMetadata(file: string, before: BigIntStats): BigIntStats 
  const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
  try {
   const opened=fstatSync(fd,{bigint:true});
+  traceCopySource('pre-fsync',file,opened);
   if(!sameFile(opened))throw invalid('project','unusable');
   assertSameCopySourceState('project',before,opened);
   // FAT can expose a deferred modification time while the backup reads the
@@ -143,6 +157,7 @@ function captureProjectMetadata(file: string, before: BigIntStats): BigIntStats 
   }
   const synced=fstatSync(fd,{bigint:true}),named=metadata(file,'project');
   if(!sameFile(synced)||!sameFile(named))throw invalid('project','unusable');
+  traceCopySource('post-fsync',file,named);
   assertSameCopySourceState('project',synced,named);
   return named;
  }finally{closeSync(fd);}
@@ -355,12 +370,14 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
  let connection:ReturnType<typeof openClosedProjectSnapshotConnection>|undefined,source:DatabaseSync|undefined,active:'project'|'history'='project';
  const created:string[]=[];
  try{
-  const observed=metadata(project,'project');
+  const observed=metadata(project,'project');traceCopySource('observed',project,observed);
   if(options.expectedProjectGeneration!==undefined&&stamp(observed)!==options.expectedProjectGeneration)
    throw new AppError('PROJECT_COPY_SOURCE_CHANGED','所选源项目内容已改变。',409);
   const before=options.expectedProjectGeneration===undefined?captureProjectMetadata(project,observed):observed;
+  traceCopySource('baseline',project,before);
   journals(project,'project');
   const inspected=inspectProjectFileReadOnly(project,options.format4);
+  traceCopySource('inspected',project);
   const history=path.resolve(options.historyFile(inspected.projectId));
   const historyInfo=lstatSync(history,{bigint:true,throwIfNoEntry:false});
   assertNoFormat4Restore(path.dirname(history),inspected.projectId);
@@ -377,12 +394,14 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
    historyHeader(history,historyBefore);
   }
   active=historyBefore?'history':'project';connection=openClosedProjectSnapshotConnection({projectFile:project,...(historyBefore?{historyFile:history}:{})});source=connection.db;
+  traceCopySource('connection-opened',project);
   active='project';source.exec('BEGIN');
   const identity=readCopiedProjectIdentity(source,PROJECT_FILE_APPLICATION_ID,Number(before.size));
   if(identity.projectId!==inspected.projectId||identity.contentSequence!==inspected.contentSequence||identity.contentToken!==inspected.contentToken)throw invalid('project','metadata');
   if(historyBefore)active='history';
   const historyIdentity=historyBefore?validateHistory(source,'history',identity.projectId,options.format4):null;
   assertNoFormat4Restore(path.dirname(history),identity.projectId);
+  traceCopySource('locked',project);
   if(options.onBoundary)await options.onBoundary('locked');
   assertAllowed();
   ensurePrivateDirectory(directory,{create:true});
@@ -393,11 +412,13 @@ export async function captureClosedProjectSnapshot(options:CaptureClosedProjectS
    catch(error){if((error as {code?:unknown})?.code==='EEXIST')throw projectFileError('PROJECT_FILE_EXISTS',{database:'project',reason:'exists'});throw error;}
   }
   active='project';await backup(source,projectFile,{source:'main'});assertAllowed();
+  traceCopySource('project-backed-up',project);
   if(options.onBoundary)await options.onBoundary('project-copied');
   if(historyFile){active='history';await backup(source,historyFile,{source:'history'});assertAllowed();if(options.onBoundary)await options.onBoundary('history-copied');}
   assertCopySourceState(project, 'project', before);
   if (historyBefore) assertCopySourceState(history, 'history', historyBefore);
   source.exec('COMMIT');connection.close();connection=undefined;source=undefined;
+  traceCopySource('connection-closed',project);
   // Only the private, complete snapshot receives the dedicated backup marker.
   const copied=new DatabaseSync(projectFile,{timeout:0,defensive:true});
   let actual:ProjectBackupIdentity;

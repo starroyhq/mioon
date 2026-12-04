@@ -229,6 +229,15 @@ for (const format of ['exFAT', 'FAT32'] as const) {
   test(`${format} project copies publish the complete allocated file and recover the original request`, {timeout: 90_000}, async t => {
     const volume = await mountProjectVolumeFixture(t, format);
     if (!volume) return;
+    const trace = process.env.MIOON_FAT32_STAT_TRACE;
+    const mark = (phase: string, sourceFile?: string, workerPid?: number) => {
+      if (!trace) return;
+      const info = sourceFile && fs.lstatSync(sourceFile,{bigint:true,throwIfNoEntry:false});
+      fs.appendFileSync(trace,JSON.stringify({phase,pid:process.pid,workerPid,epochMs:Date.now(),stat:info ? {
+        dev:String(info.dev),ino:String(info.ino),size:String(info.size),birthtimeNs:String(info.birthtimeNs),
+        mtimeNs:String(info.mtimeNs),ctimeNs:String(info.ctimeNs)
+      } : null})+'\n');
+    };
     const {root, mount} = volume;
     const projectsDir = path.join(mount, 'projects'), targets = path.join(mount, 'copies');
     fs.mkdirSync(projectsDir); fs.mkdirSync(targets);
@@ -248,7 +257,9 @@ for (const format of ['exFAT', 'FAT32'] as const) {
     };
     try {
       let native = await launch();
+      mark('before-source-create');
       const source = await native.create({projectFile: path.join(projectsDir, 'Source.mioon'), name: 'Portable source'});
+      mark('after-source-create',source.projectFile);
       const sourceStat = fs.lstatSync(source.projectFile, {bigint: true});
       assert.ok(sourceStat.size > 0n);
       assert.deepEqual(source.fileIdentity, fileIdentityOfStats(sourceStat));
@@ -292,10 +303,13 @@ for (const format of ['exFAT', 'FAT32'] as const) {
       assert.deepEqual(await native.copyTo!(copyTo), selected);
       assert.equal(inspectCopiedProjectFile(copyTo.projectFile).projectId, selected.project.projectId);
 
+      mark('before-source-acquire',source.projectFile);
       const windowId = randomUUID(); await native.acquire({projectId: source.projectId, windowId});
+      mark('after-source-acquire',source.projectFile);
       const saveAs = {...input, windowId, requestId: randomUUID(), projectFile: path.join(targets, 'Saved as.mioon')};
       const saved = await native.saveAs!(saveAs);
       assert.deepEqual(await native.saveAs!(saveAs), saved);
+      mark('before-source-release',source.projectFile);
       native.release({windowId});
       const limit = performance.now() + 10_000;
       while (isProjectFileHeld(saved.copy.project.fileIdentity)) {
@@ -331,17 +345,21 @@ for (const format of ['exFAT', 'FAT32'] as const) {
         const request = {requestId: randomUUID(), projectFile: path.join(targets, `Half-${family}.mioon`)};
         const duplicateInput = {...request, projectId: source.projectId}, copyToInput = {...request, ...observedSource};
         const worker = new URL(family === 'duplicate' ? './fixtures/project-copy-worker.ts' : './fixtures/project-copy-action-worker.ts', import.meta.url);
+        mark('before-half-worker-'+family,source.projectFile);
         const child = spawnSync(process.execPath, [worker.pathname,
           JSON.stringify({root: dataDir, input: family === 'duplicate' ? duplicateInput : copyToInput, operation: family, point: 'copy-build-chunk'})], {
           env: testEnv(), encoding: 'utf8', timeout: 40_000,
         });
         assert.equal(child.error, undefined); assert.equal(child.signal, 'SIGKILL', child.stderr);
+        mark('after-half-worker-'+family,source.projectFile,child.pid);
         const partial = readCopyIntent(dataDir, `project.${family}`, request.requestId);
         assert.equal(partial.phase, 'captured'); assert.ok(partial.fatStage?.file); assert.ok(partial.stageDirectory);
         assert.equal(fs.statSync(path.join(partial.stageDirectory, 'project.mioon')).size, 64 * 1024);
         assert.equal(fs.existsSync(request.projectFile), false);
         const displaced = source.projectFile + '.displaced';
+        mark('before-rename-away',source.projectFile);
         fs.renameSync(source.projectFile, displaced);
+        mark('after-rename-away',displaced);
         try {
           native = await launch();
           const invoke = () => family === 'duplicate' ? native.duplicate!(duplicateInput) : native.copyTo!(copyToInput);
@@ -350,31 +368,38 @@ for (const format of ['exFAT', 'FAT32'] as const) {
           assert.deepEqual(await invoke(), result);
           assert.equal(fs.existsSync(partial.stageDirectory), false, 'recovery clears only the exact half-written private stage');
           await close();
-        } finally {fs.renameSync(displaced, source.projectFile);}
+        } finally {fs.renameSync(displaced, source.projectFile);mark('after-rename-back',source.projectFile);}
       }
 
+      mark('before-final-server-close',source.projectFile);
       const crash = {...input, requestId: randomUUID(), projectFile: path.join(targets, 'Crashed.mioon')};
       await close();
+      mark('before-records-worker',source.projectFile);
       const worker = new URL('./fixtures/project-copy-worker.ts', import.meta.url);
       const child = spawnSync(process.execPath, [worker.pathname, JSON.stringify({root: dataDir, input: crash, point: 'records-published'})], {
         env: testEnv(), encoding: 'utf8', timeout: 40_000,
       });
       assert.equal(child.error, undefined); assert.equal(child.signal, 'SIGKILL', child.stderr);
+      mark('after-records-worker',source.projectFile,child.pid);
       assert.equal(fs.existsSync(crash.projectFile), false);
       const interrupted = JSON.parse(fs.readFileSync(path.join(dataDir, 'project-copies', `project.duplicate-${crash.requestId}.json`), 'utf8'));
       native = await launch();
+      mark('after-boot-recovery',source.projectFile);
       const recovered = await native.duplicate!(crash);
       assert.equal(recovered.project.projectId, interrupted.projectId); assert.equal(recovered.contentToken, interrupted.contentToken);
       assert.deepEqual(await native.duplicate!(crash), recovered);
       assert.equal(fs.existsSync(interrupted.stageDirectory), false);
 
+      mark('after-request-recovery',source.projectFile);
       stopAtCapture = true;
       const retainedStages: Array<{family: Family; requestId: string; file: string; target: string; retry: () => Promise<unknown>}> = [];
       for (const family of ['duplicate', 'copy-to'] as const) {
         const request = {requestId: randomUUID(), projectFile: path.join(targets, `Old-${family}.mioon`)};
         const retry = () => family === 'duplicate' ? native.duplicate!({...request, projectId: source.projectId})
           : native.copyTo!({...request, ...observedSource});
+        mark('before-final-copy-'+family,source.projectFile);
         await assert.rejects(retry(), /stop before the legacy FAT stage is created/u);
+        mark('after-final-copy-'+family,source.projectFile);
         const namespace = family === 'duplicate' ? 'project-copies' : 'project-copy-actions';
         const record = path.join(dataDir, namespace, `project.${family}-${request.requestId}.json`);
         const old = JSON.parse(fs.readFileSync(record, 'utf8'));
