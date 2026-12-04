@@ -8,6 +8,8 @@ import {createHash} from 'node:crypto';
 import {validAssetLocator} from './asset-reference-record.ts';
 import {AppError} from '@mioon/contracts';
 import {isTimelineRenderRecordFor} from './timeline-record-format.ts';
+import {retainedFormat5RenderLimit} from './timeline-retained-render-limit.ts';
+import {timelineLimitError} from './timeline-format5-render-limits.ts';
 import {readTimelineExportOutput} from './timeline-delivery-read.ts';
 import {readOwnedTimelineAsset} from './timeline-sources.ts';
 import {verifiedManagedHash} from './managed-media.ts';
@@ -49,7 +51,14 @@ export function createExportControlServices(store:Store,{signal}:{signal?:AbortS
       if(!clipAudioExportRecordSchema.safeParse(value).success)throw new AppError('INVALID_MEDIA','音频任务无法核对',409);
       return value;
     }
-    if(value.mode==='timeline'&&!isTimelineRenderRecordFor(store.db,value,{projectId,requestId:value.requestId,purpose:value.purpose,expectedRevision:value.timelineRevision,...timelineRenderDeliveryFields(value.snapshot)}))throw new AppError('INVALID_TIMELINE_SNAPSHOT','导出任务无法核对',409);
+    if(value.mode==='timeline'){
+      const input={projectId,requestId:value.requestId,purpose:value.purpose,expectedRevision:value.timelineRevision,...timelineRenderDeliveryFields(value.snapshot)};
+      if(!isTimelineRenderRecordFor(store.db,value,input)){
+        const limit=retainedFormat5RenderLimit(store.db,value,{id:exportId,projectId,input});
+        if(limit)throw timelineLimitError(limit);
+        throw new AppError('INVALID_TIMELINE_SNAPSHOT','导出任务无法核对',409);
+      }
+    }
     assertFloatTimelineExportRead(store.db,value,{isTimelineRenderRecord:(record,input)=>isTimelineRenderRecordFor(store.db,record,input),readOwnedAsset:(owner,id)=>readOwnedTimelineAsset(store.db,owner,id)});
     if(value.mode!=='timeline'){
       const receipt=store.db.prepare("SELECT resourceId FROM idempotency WHERE scope='export' AND requestId=?").get(String(value.requestId));

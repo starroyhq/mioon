@@ -10,6 +10,7 @@ export interface DeliveryDraftRecoveryProps {
   state: LocalDeliveryState;
   controller: LocalDeliveryController;
   disabled?: boolean;
+  originalOnly?: boolean;
   /** Returns to the normal export confirmation flow. Never creates a request. */
   onReexport?: () => void;
 }
@@ -24,7 +25,7 @@ function frozenProfile(input: LocalDeliveryRenderInput, t: ReturnType<typeof use
 
 /** Passive right-dock presentation. Every write or execution has a named,
  * explicit control; rendering this panel never restores or submits anything. */
-export default function DeliveryDraftRecovery({ state, controller, disabled = false, onReexport }: DeliveryDraftRecoveryProps) {
+export default function DeliveryDraftRecovery({ state, controller, disabled = false, originalOnly = false, onReexport }: DeliveryDraftRecoveryProps) {
   const { t, locale, formatDate, formatNumber, renderMessage } = useI18n();
   const blocked = disabled || state.busy;
   const unconfirmedPreparation = Boolean(state.retainedPreparation && state.intent?.intentId !== state.retainedPreparation.intentId);
@@ -52,6 +53,17 @@ export default function DeliveryDraftRecovery({ state, controller, disabled = fa
           : original?.outcome.status === 'accepted' ? t('recovery.delivery.accepted')
             : original?.outcome.status === 'not_applied' ? t('recovery.delivery.notApplied') : '';
   const recoveryNeeded = Boolean(state.candidate || state.baselineConflict || state.draftFailure || state.draftError || state.autosavePaused || state.intentUncertain || state.intentFailure || unconfirmedPreparation);
+  const originalDetails = originalInput && <details open={!originalOnly && (recoveryNeeded || original?.outcome.status !== 'accepted')}>
+    <summary>{t('recovery.delivery.originalDetails')}</summary>
+    <p>{t('recovery.delivery.originalName')}<strong style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{title(originalInput.deliveryName ?? '', t)}</strong></p>
+    <p className="input-hint">{t('recovery.delivery.originalProfile', { revision: originalRevision ?? '', profile: frozenProfile(originalInput, t) })}</p>
+    <ExportRangeSummary input={originalInput} label={t('recovery.delivery.originalRange')} showWhole testId="delivery-original-range" />
+    <details data-testid="delivery-intent-provenance"><summary>{t('recovery.delivery.originalDetails')}</summary><p style={{ overflowWrap: 'anywhere' }}>{t('recovery.delivery.requestDetails', { request: originalInput.requestId, timeline: originalTimelineId ?? '' })}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 'inherit' }}>{JSON.stringify(originalInput, null, 2)}</pre></details>
+    {!originalOnly && (original?.outcome.status === 'pending' || state.intentUncertain) && <p className="input-hint">{t('recovery.delivery.recoverHelp')}</p>}
+    {!originalOnly && original?.outcome.status === 'not_applied' && !state.intentUncertain && onReexport && <Button type="button" size="sm" variant="outline" data-testid="reexport-not-applied-delivery" disabled={blocked} onClick={onReexport}>{t('recovery.delivery.reexport')}</Button>}
+    {!originalOnly && (original?.outcome.status === 'pending' || state.intentUncertain) && <Button type="button" size="sm" variant="outline" data-testid="recover-original-delivery" disabled={blocked} onClick={() => { void controller.recover(); }}>{t('recovery.delivery.recover')}</Button>}
+  </details>;
+  if (originalOnly) return originalDetails || null;
   return <section className="notice delivery-draft-recovery" data-testid="delivery-draft-recovery" data-recovery-needed={recoveryNeeded} aria-label={t('recovery.delivery.label')}>
     <p role="status" aria-live="polite" data-testid="delivery-draft-status">{status}</p>
     <RecoveryStorageDetails domain="delivery" />
@@ -79,16 +91,7 @@ export default function DeliveryDraftRecovery({ state, controller, disabled = fa
     {(state.phase === 'error' || state.autosavePaused || state.intentUncertain || state.intentFailure) && <Button type="button" size="sm" variant="ghost" data-testid="reload-local-delivery" disabled={blocked} onClick={() => { void controller.load(); }}>{t('recovery.common.recheck')}</Button>}
     {(state.intentUncertain || state.intentPhase === 'preparing' || unconfirmedPreparation) && <div data-testid="delivery-original-intent">
       <p role="status" aria-live="polite">{intentLabel}</p>
-      {originalInput && <details open={recoveryNeeded || original?.outcome.status !== 'accepted'}>
-        <summary>{t('recovery.delivery.originalDetails')}</summary>
-        <p>{t('recovery.delivery.originalName')}<strong style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{title(originalInput.deliveryName ?? '', t)}</strong></p>
-        <p className="input-hint">{t('recovery.delivery.originalProfile', { revision: originalRevision ?? '', profile: frozenProfile(originalInput, t) })}</p>
-        <ExportRangeSummary input={originalInput} label={t('recovery.delivery.originalRange')} showWhole testId="delivery-original-range" />
-        <details data-testid="delivery-intent-provenance"><summary>{t('recovery.delivery.originalDetails')}</summary><p style={{ overflowWrap: 'anywhere' }}>{t('recovery.delivery.requestDetails', { request: originalInput.requestId, timeline: originalTimelineId ?? '' })}</p><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 'inherit' }}>{JSON.stringify(originalInput, null, 2)}</pre></details>
-        {(original?.outcome.status === 'pending' || state.intentUncertain) && <p className="input-hint">{t('recovery.delivery.recoverHelp')}</p>}
-        {original?.outcome.status === 'not_applied' && !state.intentUncertain && onReexport && <Button type="button" size="sm" variant="outline" data-testid="reexport-not-applied-delivery" disabled={blocked} onClick={onReexport}>{t('recovery.delivery.reexport')}</Button>}
-        {(original?.outcome.status === 'pending' || state.intentUncertain) && <Button type="button" size="sm" variant="outline" data-testid="recover-original-delivery" disabled={blocked} onClick={() => { void controller.recover(); }}>{t('recovery.delivery.recover')}</Button>}
-      </details>}
+      {originalDetails}
       {state.intentUncertain && !original && <p className="input-hint">{t('recovery.delivery.noAcknowledgement')}</p>}
     </div>}
     {state.intentFailure && <p className="input-hint" data-testid="delivery-intent-failure-kind">{state.intentFailure.kind === 'refused' && !state.pending ? t('recovery.delivery.intentRefused') : state.intentFailure.kind === 'conflict' ? t('recovery.delivery.intentConflict') : t('recovery.delivery.intentUnknown')}</p>}

@@ -30,14 +30,11 @@ jobs:
       # functional assertions in the same files still fail on this lane.
       MIOON_PERF_RECORD_ONLY: '1'
       MIOON_PERF_EVIDENCE: artifacts/macos-nightly/perf-budgets.jsonl
-      # Platform-independent checks already gated by Linux CI; the nightly lane
-      # does not repeat them (reason: identical sources, slower spawn timeout).
-      MIOON_MACOS_NIGHTLY_SKIP_TESTS: tests/typecheck-runtime.test.ts
     steps:
       - name: Checkout the nightly revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event_name == 'schedule' && 'main' || github.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -92,7 +89,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: macos-nightly-evidence-${{ github.run_id }}
+          name: macos-nightly-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             artifacts/checks-macos-0/
             artifacts/macos-nightly/

@@ -62,7 +62,7 @@ export function createLocalDeliveryHttp({delivery,signal}:{delivery:LocalDeliver
       if(Buffer.byteLength(bytes)>LOCAL_DELIVERY_LIMITS.executeResponseBytes)throw new LocalDeliveryError('LOCAL_DELIVERY_STORAGE_UNAVAILABLE');
       send(res,200,{ok:true,data:result});
     }catch(error){
-      if(res.headersSent)res.destroy();else{const safe=safeLocalDeliveryError(error);send(res,safe.status,{ok:false,error:{code:safe.code,message:safe.message,details:{},retryable:false}});}
+      if(res.headersSent)res.destroy();else{const safe=safeLocalDeliveryError(error);send(res,safe.status,{ok:false,error:{code:safe.code,message:safe.message,details:safe.details??{},retryable:false}});}
     }
     return true;
   };

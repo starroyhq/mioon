@@ -150,20 +150,18 @@ async function readSystemMounts(platform: NodeJS.Platform, signal?: AbortSignal)
   try {
     if (platform === 'darwin') {
       signal?.throwIfAborted();
-      let child: ChildProcess | undefined;
-      // execFile's killSignal applies to its deadline. Its AbortSignal also
-      // sends SIGTERM, so install our stronger cancellation first.
-      const abort = signal && addAbortListener(signal, () => {child?.kill('SIGKILL');});
+      // A mount query may ignore SIGTERM. Cancel it ourselves because
+      // execFile forwards signal to spawn without forwarding killSignal.
+      const result = promisify(execFile)('/sbin/mount', [], {encoding: 'utf8', timeout: MOUNT_TIMEOUT_MS,
+        maxBuffer: MOUNT_OUTPUT_MAX_BYTES, ...(signal ? {killSignal: 'SIGKILL'} : {})});
+      const child = result.child;
+      const abort = signal && child ? addAbortListener(signal, () => {child.kill('SIGKILL');}) : undefined;
       try {
-        const result = promisify(execFile)('/sbin/mount', [], {encoding: 'utf8', timeout: MOUNT_TIMEOUT_MS,
-          maxBuffer: MOUNT_OUTPUT_MAX_BYTES, ...(signal ? {killSignal: 'SIGKILL', signal} : {})});
-        const command = result.child;
-        if (signal && command) {
-          child = command;
+        if (signal && child) {
           if (!ownedMountCommands.size) process.once('exit', terminateMountCommands);
-          ownedMountCommands.add(command);
-          command.once('close', () => {
-            ownedMountCommands.delete(command);
+          ownedMountCommands.add(child);
+          child.once('close', () => {
+            ownedMountCommands.delete(child);
             if (!ownedMountCommands.size) process.removeListener('exit', terminateMountCommands);
           });
         }

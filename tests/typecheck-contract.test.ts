@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, {type TestContext} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -189,12 +189,14 @@ async function snapshotFiles(directory: string): Promise<Record<string, string>>
   return snapshot;
 }
 
-async function compileWithoutEmitting(directory: string, compiler: string) {
+async function compileWithoutEmitting(t: TestContext, directory: string, compiler: string) {
   const before = await snapshotFiles(directory);
+  const started = performance.now();
   const result = spawnSync(process.execPath, [compiler, '--project', path.join(directory, configName), '--pretty', 'false', '--noEmit'], {
     cwd: directory, env: {...mediaEnvironment(), },
-    encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, shell: false, windowsHide: true,
+    encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024, shell: false, windowsHide: true,
   });
+  t.diagnostic(`Contract compiler elapsed ${Math.round(performance.now() - started)} ms`);
   assert.equal(result.error, undefined, result.error?.message);
   assert.equal(result.signal, null);
   assert.deepEqual(await snapshotFiles(directory), before, 'noEmit must not create or modify any fixture file');
@@ -266,7 +268,7 @@ test('genuine compiler checks copied real source, fails an unsuppressed source m
     await cp(path.join(directory, 'packages', name), path.join(directory, 'node_modules/@mioon', name), {recursive: true});
   await cp(await realpath(path.join(root, 'packages/contracts/node_modules/zod')),
     path.join(directory, 'node_modules/zod'), {recursive: true});
-  const good = await compileWithoutEmitting(directory, compiler);
+  const good = await compileWithoutEmitting(t, directory, compiler);
   assert.equal(good.status, 0, good.stdout + good.stderr);
   assert.equal(good.stdout + good.stderr, '');
 
@@ -275,13 +277,13 @@ test('genuine compiler checks copied real source, fails an unsuppressed source m
   const original = 'deriveAgentEndpoint(configuration: AgentEndpointConfiguration): string {';
   assert.equal(source.split(original).length, 2, 'The mutation must target exactly the real function signature');
   await writeFile(file, source.replace(original, 'deriveAgentEndpoint(configuration: AgentEndpointConfiguration): number {'));
-  const bad = await compileWithoutEmitting(directory, compiler);
+  const bad = await compileWithoutEmitting(t, directory, compiler);
   assert.equal(bad.status, 2, bad.stdout + bad.stderr);
   assert.match(bad.stdout + bad.stderr, /agent-protocol\.ts\(\d+,\d+\): error TS2322:/,
     'The compiler must diagnose the actual implementation return, not just a synthetic fixture');
 
   await writeFile(file, source);
-  const recovered = await compileWithoutEmitting(directory, compiler);
+  const recovered = await compileWithoutEmitting(t, directory, compiler);
   assert.equal(recovered.status, 0, recovered.stdout + recovered.stderr);
   assert.equal(recovered.stdout + recovered.stderr, '');
 
@@ -292,14 +294,14 @@ test('genuine compiler checks copied real source, fails an unsuppressed source m
   const publicExport = 'export const EXPORT_SAMPLE_PEAK_ALGORITHM =';
   assert.equal(publicSource.split(publicExport).length, 2, 'The mutation must target exactly the real public export');
   await writeFile(publicFile, publicSource.replace(publicExport, 'const EXPORT_SAMPLE_PEAK_ALGORITHM ='));
-  const missingExport = await compileWithoutEmitting(directory, compiler);
+  const missingExport = await compileWithoutEmitting(t, directory, compiler);
   assert.equal(missingExport.status, 2, missingExport.stdout + missingExport.stderr);
   assert.match(missingExport.stdout + missingExport.stderr,
     /export-sample-peak\.consumer\.mts\(\d+,\d+\): error TS2724: [^\n]*EXPORT_SAMPLE_PEAK_ALGORITHM/,
     'The real public-subpath consumer must fail when its isolated copied module stops exporting the algorithm');
 
   await writeFile(publicFile, publicSource);
-  const publicRecovered = await compileWithoutEmitting(directory, compiler);
+  const publicRecovered = await compileWithoutEmitting(t, directory, compiler);
   assert.equal(publicRecovered.status, 0, publicRecovered.stdout + publicRecovered.stderr);
   assert.equal(publicRecovered.stdout + publicRecovered.stderr, '');
 });

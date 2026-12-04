@@ -2735,6 +2735,42 @@ export const timelineDeliveryMessages = {
     "en": "Checks did not complete",
     "ja": "チェックが完了しませんでした"
   },
+  "export.limit.duration": {
+    "zh-Hans": "时间线长 {duration}，超过 10 分钟的上限，请缩短后再试。",
+    "zh-Hant": "時間軸長 {duration}，超過 10 分鐘的上限，請縮短後再試。",
+    "en": "The timeline is {duration} long, exceeding the 10-minute limit. Shorten it and try again.",
+    "ja": "タイムラインの長さは {duration} で、上限の 10 分を超えています。短くしてから再試行してください。"
+  },
+  "export.limit.clips": {
+    "zh-Hans": "时间线有 {actual} 个片段，超过 {maximum} 个的上限。",
+    "zh-Hant": "時間軸有 {actual} 個片段，超過 {maximum} 個的上限。",
+    "en": "The timeline has {actual} clips, exceeding the limit of {maximum}.",
+    "ja": "タイムラインのクリップ数は {actual} 個で、上限の {maximum} 個を超えています。"
+  },
+  "export.limit.assets": {
+    "zh-Hans": "时间线有 {actual} 个素材，超过 {maximum} 个的上限。",
+    "zh-Hant": "時間軸有 {actual} 個素材，超過 {maximum} 個的上限。",
+    "en": "The timeline uses {actual} assets, exceeding the limit of {maximum}.",
+    "ja": "タイムラインの素材数は {actual} 個で、上限の {maximum} 個を超えています。"
+  },
+  "export.limit.subtitleCues": {
+    "zh-Hans": "时间线有 {actual} 条字幕，超过 {maximum} 条的上限。",
+    "zh-Hant": "時間軸有 {actual} 條字幕，超過 {maximum} 條的上限。",
+    "en": "The timeline has {actual} subtitle cues, exceeding the limit of {maximum}.",
+    "ja": "タイムラインの字幕数は {actual} 件で、上限の {maximum} 件を超えています。"
+  },
+  "export.limit.content": {
+    "zh-Hans": "时间线内容超出上限，请减少片段或字幕后再试。",
+    "zh-Hant": "時間軸內容超出上限，請減少片段或字幕後再試。",
+    "en": "The timeline exceeds the content limit. Remove some clips or subtitles and try again.",
+    "ja": "タイムラインの内容が上限を超えています。クリップまたは字幕を減らしてから再試行してください。"
+  },
+  "export.pending.retainedLimit": {
+    "zh-Hans": "上次导出失败。{reason}",
+    "zh-Hant": "上次匯出失敗。{reason}",
+    "en": "The last export failed. {reason}",
+    "ja": "前回の書き出しに失敗しました。{reason}"
+  },
   "export.preflight.issue.unknownError": {
     "zh-Hans": "素材或时间线检查未通过，请核对源素材与编排",
     "zh-Hant": "素材或時間軸檢查未通過，請核對來源素材與編排",
@@ -3226,11 +3262,5 @@ export const timelineDeliveryMessages = {
     "zh-Hant": "時間軸還沒有準備好匯出",
     "en": "the timeline is not ready to export",
     "ja": "タイムラインはまだ書き出せる状態ではありません"
-  },
-  "export.pending.reasonGeneric": {
-    "zh-Hans": "导出没有开始",
-    "zh-Hant": "匯出沒有開始",
-    "en": "the export did not start",
-    "ja": "書き出しは開始されませんでした"
   }
 } as const satisfies MessageCatalog;

@@ -166,9 +166,9 @@ test('the nightly workflow runs on schedule plus manual dispatch with its own co
   assert.match(full, /timeout-minutes: 150/);
   assert.match(full, /MIOON_PERF_RECORD_ONLY: '1'/);
   assert.match(full, /MIOON_PERF_EVIDENCE: artifacts\/macos-nightly\/perf-budgets\.jsonl/);
-  assert.match(full, /MIOON_MACOS_NIGHTLY_SKIP_TESTS: tests\/typecheck-runtime\.test\.ts/);
+  assert.doesNotMatch(full, /MIOON_MACOS_NIGHTLY_SKIP_TESTS/);
   assert.match(full, /performance budgets are recorded/);
-  assert.match(full, /ref: \$\{\{ github\.event_name == 'schedule' && 'main' \|\| github\.ref \}\}/);
+  assert.match(full, /ref: \$\{\{ github\.sha \}\}/);
   assert.match(full, /fetch-depth: 0/);
   assert.match(full, /persist-credentials: false/);
   assert.match(full, /node \.github\/scripts\/macos-nightly-gate\.ts/);
@@ -176,7 +176,7 @@ test('the nightly workflow runs on schedule plus manual dispatch with its own co
   assert.match(full, /uses: \.\/\.github\/actions\/macos-media-toolchain/);
   assert.match(full, /node \.github\/scripts\/macos-nightly\.ts --concurrency=3/);
   assert.match(full, /artifacts\/macos-nightly\/status\.log/);
-  assert.match(full, /name: macos-nightly-evidence-\$\{\{ github\.run_id \}\}/);
+  assert.match(full, /name: macos-nightly-evidence-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/);
   assert.match(full, /artifacts\/checks-macos-0\//);
   assert.match(full, /artifacts\/macos-media-environment\//);
 });
